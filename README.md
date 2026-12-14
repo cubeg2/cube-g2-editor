@@ -15,6 +15,24 @@ current Macs.
 > report what doesn't work, looks wrong or feels awkward — see
 > [Feedback and bug reports](#feedback-and-bug-reports).
 
+## New version planned for January 1
+
+Want it sooner? Fill in a short survey (about 2 minutes). Once 20 people have answered, I'll release it within two days.
+
+**[Fill in the survey](https://docs.google.com/forms/d/e/1FAIpQLSeoSqP36jOIYzCsFLuSn4FeuDXhBNf7V5pTh8YGOJLwOELDuQ/viewform)**
+
+What's new:
+
+- A separate Patch Mutator in every slot, as in the original editor.
+- Automatic knob assignment: Auto Assign, Fill Free Pages and the new Assign Wizard.
+- Right-click on switches and selector screens shows the list of values together with the rest of the menu.
+- Loading a patch into a slot treats the keyboard as the original editor does, with an option in Settings.
+- Undo (⌘Z) now also works from floating panels and for the patch name.
+- Select several knob assignments in Parameter Overview and clear them at once.
+- Performance: the slot you select on the Nord is now shown in the editor.
+- Morphs: more reliable copying and clearing, and no Morph Assign where the original editor has none.
+- Overlapping modules are moved apart when a patch is opened.
+
 ## Download
 
 **[Download the latest release](https://github.com/cubeg2/cube-g2-editor/releases/latest)**
