@@ -15,7 +15,7 @@ current Macs.
 > report what doesn't work, looks wrong or feels awkward — see
 > [Feedback and bug reports](#feedback-and-bug-reports).
 
-## New version planned for January 1
+## New version on the way: January 1 at the latest
 
 Want it sooner? Fill in a short survey (about 2 minutes). Once 20 people have answered, I'll release it within two days.
 
@@ -23,15 +23,19 @@ Want it sooner? Fill in a short survey (about 2 minutes). Once 20 people have an
 
 What's new:
 
+- Work with several G2s at once: choose the one you edit in the top bar, or give each its own window. Copy modules between them, and send a patch or a whole performance from one G2 to another. Do you have two G2s? Please try it and tell me how it works.
+- New Perf button next to slots A–D: it switches the G2 between Patch and Performance mode, and the editor shows the four patches of that mode.
 - A separate Patch Mutator in every slot, as in the original editor.
 - Automatic knob assignment: Auto Assign, Fill Free Pages and the new Assign Wizard.
 - Right-click on switches and selector screens shows the list of values together with the rest of the menu.
+- The editor can offer to save your patch in the G2 when you quit (Settings ▸ General, off by default).
 - Loading a patch into a slot treats the keyboard as the original editor does, with an option in Settings.
-- Undo (⌘Z) now also works from floating panels and for the patch name.
+- Undo (⌘Z) now also works from floating panels and for the patch name, and gives back the Patch or Performance mode of the G2.
 - Select several knob assignments in Parameter Overview and clear them at once.
 - Performance: the slot you select on the Nord is now shown in the editor.
 - Morphs: more reliable copying and clearing, and no Morph Assign where the original editor has none.
 - Overlapping modules are moved apart when a patch is opened.
+- The slot bar fits better on smaller screens, and View ▸ Octave Buttons shows or hides the Oct buttons.
 
 ## Download
 
