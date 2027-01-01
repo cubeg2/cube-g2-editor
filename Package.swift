@@ -12,7 +12,7 @@ let clibUsbHeaderFix: [SwiftSetting] = [.unsafeFlags(["-Xcc", "-I/opt/homebrew/i
 
 let package = Package(
     name: "G2Editor",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("15.0")],
     // Biblioteki dostępne dla innych paczek Swift (zależność po ścieżce). Programy
     // (G2EditorApp, USBProbe, PatchCheck, PatchScanner) SwiftPM wystawia sam.
     products: [

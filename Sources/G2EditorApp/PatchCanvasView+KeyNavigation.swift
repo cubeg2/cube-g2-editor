@@ -29,6 +29,12 @@ extension PatchCanvasView {
             return moveModuleFocus(direction)
         }
         guard let focus = focusedParam else { return false }
+        // ⌘↑ / ⌘↓: the same value in all selected modules of the type, like ⌘ + drag.
+        if modifiers.contains(.command) {
+            guard selectedModuleIDs.contains(focus.moduleID), direction == .up || direction == .down
+            else { return false }
+            return nudgeValue(focus, by: direction == .up ? 1 : -1)
+        }
 
         switch direction {
         case .left, .right:
@@ -145,21 +151,10 @@ extension PatchCanvasView {
             // jednolita zlewała się z modułem (Kuba, 2026-11-05). Obok focusu ramkę mają
             // wszystkie gałki ruszone na Nordzie w ostatnich sekundach: kręcone naraz
             // nie przerzucają jednej ramki tam i z powrotem.
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                let now = timeline.date
-                let phase = (now.timeIntervalSinceReferenceDate * 6).truncatingRemainder(dividingBy: 6)
-                let recent = deviceTouchedAt.filter { now.timeIntervalSince($0.value) < Self.deviceTouchHold }.keys
-                let rects = Set(recent).union([focus]).compactMap { focusRect($0) }
-                Canvas { ctx, _ in
-                    ctx.scaleBy(x: zoom, y: zoom)
-                    for rect in rects {
-                        let path = Path(roundedRect: rect.insetBy(dx: -1.5, dy: -1.5), cornerRadius: 2)
-                        ctx.stroke(path, with: .color(Color.accentColor),
-                                   style: StrokeStyle(lineWidth: 1.2, dash: [3, 3], dashPhase: -phase))
-                    }
-                }
-            }
-            .allowsHitTesting(false)
+            let rects = Set(deviceTouchedAt.keys).union([focus]).compactMap { focusRect($0) }
+            MarchingAnts(rects: rects.map { $0.insetBy(dx: -1.5, dy: -1.5) }, cornerRadius: 2, color: .accentColor,
+                         lineWidth: 1.2, dash: [3, 3], speed: 6, zoom: zoom)
+                .allowsHitTesting(false)
         }
     }
 
@@ -182,8 +177,23 @@ extension PatchCanvasView {
         let now = Date()
         deviceTouchedAt = deviceTouchedAt.filter { now.timeIntervalSince($0.value) < Self.deviceTouchHold }
         deviceTouchedAt[focus] = now
+        forgetOldDeviceTouches()
         focusedParam = focus
         activeModuleID = touch.moduleID
+    }
+
+    /// Dopóki jakaś gałka ma ramkę po ruchu na Nordzie, co pół sekundy zdejmuje te przeterminowane.
+    private func forgetOldDeviceTouches() {
+        guard deviceTouchCleanup == nil else { return }
+        deviceTouchCleanup = Task { @MainActor in
+            while !deviceTouchedAt.isEmpty {
+                try? await Task.sleep(for: .milliseconds(500))
+                let now = Date()
+                let recent = deviceTouchedAt.filter { now.timeIntervalSince($0.value) < Self.deviceTouchHold }
+                if recent.count != deviceTouchedAt.count { deviceTouchedAt = recent }
+            }
+            deviceTouchCleanup = nil
+        }
     }
 
     /// Prostokąt kontrolki z focusem w układzie canvasu.
@@ -281,9 +291,10 @@ final class CanvasArrowKeysNSView: NSView {
     private func handle(_ event: NSEvent) -> NSEvent? {
         guard let window, window.isKeyWindow, event.window === window else { return event }
         guard let direction = ArrowDirection.from(keyCode: event.keyCode) else { return event }
-        // ⌘ zostawiamy systemowi (nawigacja po menu, skróty), a ⌥↑/⌥↓ przeglądarce
-        // patchy (`PatchStepKeys` w `BanksPanel`) — kanwa ⌥ i tak niczym nie różniła.
-        guard !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.option)
+        // ⌥↑/⌥↓ zostawiamy przeglądarce patchy (`PatchStepKeys` w `BanksPanel`), a z ⌘
+        // kanwa bierze tylko ⌘↑/⌘↓ — reszta należy do systemu.
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard !flags.contains(.option), !flags.contains(.command) || flags == .command
         else { return event }
         // Lista panelu Patches i pola tekstowe nawigują strzałkami same — patrz `KeyEventScope`.
         if KeyEventScope.belongsToAnotherControl(in: window) { return event }

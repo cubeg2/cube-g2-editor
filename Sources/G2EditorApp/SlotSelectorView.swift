@@ -160,9 +160,50 @@ struct SlotSelectorView: View {
         if focused { parts.append("editing") }
         if keyboard { parts.append("keyboard") }
         parts.append("green line: notes from a DAW plugin")
-        return parts.joined(separator: " · ")
-            + " — shift-click plays or mutes it, control-click assigns the keyboard,"
-            + " drag a patch from the Patches panel here to load it into this slot."
+        return helpTip(parts.joined(separator: " · "),
+                       "Shift-click: play or mute the slot",
+                       "Control-click: keyboard on or off",
+                       "Drop a patch from the Patches panel or Finder: load it into this slot")
+    }
+}
+
+/// Perf before the slots A–D: lit while the G2 is in Performance mode, where the four slots
+/// are one performance. Blue like Voice / FX — green means "plays" on the slots next to it.
+struct PerformanceModeBarButton: View {
+    let state: PatchState
+    let device: DeviceConnection
+
+    var body: some View {
+        let on = device.status == .connected && device.performanceMode == true
+        TopBarButton(content: .text("Perf"), isOn: on,
+                     isEnabled: PerformanceModeSwitch.isAvailable(on: device))
+        {
+            PerformanceModeSwitch.set(!on, state: state, device: device)
+        }
+        .help(helpText(on: on))
+    }
+
+    private func helpText(on: Bool) -> String {
+        guard device.status == .connected else { return "Performance mode — connect a G2 to switch it" }
+        return (on ? "Performance mode is on: the four slots are saved and loaded together."
+            : "Patch mode: every slot holds its own patch.")
+            + " Click to switch the G2 to \(on ? "Patch" : "Performance") mode."
+            + " It keeps a separate set of four slots for each mode."
+    }
+}
+
+/// Performance mode from the top bar and from the menu.
+@MainActor
+enum PerformanceModeSwitch {
+    static func isAvailable(on device: DeviceConnection) -> Bool {
+        device.status == .connected && device.acceptsPatchChange
+    }
+
+    /// The other mode has four other patches, so unsaved work is asked about first.
+    static func set(_ performance: Bool, state: PatchState, device: DeviceConnection) {
+        guard isAvailable(on: device), device.performanceMode != performance,
+              UnsavedChangesGuard.shared.confirmDiscard(in: state) else { return }
+        Task { await device.setPerformanceMode(performance) }
     }
 }
 

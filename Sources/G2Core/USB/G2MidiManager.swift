@@ -104,8 +104,10 @@ public actor G2MidiManager {
     }
 
     /// Furtka dla testów: podstawia transport bez `connect()`, z regułą emulatora albo Norda.
-    func attachTransportForTesting(_ transport: G2Transport, emulatorRules: Bool = true) {
+    /// `connected` — stan jak po udanym `connect()`.
+    func attachTransportForTesting(_ transport: G2Transport, emulatorRules: Bool = true, connected: Bool = false) {
         self.transport = transport
+        if connected { state = .polling }
         drainOnlyWhenOrphaned = emulatorRules
     }
 
@@ -187,7 +189,6 @@ public actor G2MidiManager {
     /// Klucz UInt32 = slot(8) | location(8) | moduleID(8) | paramIndex(8) — każdy parametr
     /// ma własne okno, więc żaden krok żadnego sekwencera nie „wchodzi na" kroki innego.
     private var lastParamDispatch: [UInt32: Date] = [:]
-    private var lastParamPayload: [UInt32: [UInt8]] = [:]
     private var pendingParam: [UInt32: [UInt8]] = [:]
     /// Ile komunikatów pakujemy w jedną ramkę przy wgrywaniu patcha. Ostrożnie: ramka musi
     /// zmieścić się w buforze urządzenia, a przy odrzuceniu tracimy całą paczkę (jest
@@ -221,6 +222,11 @@ public actor G2MidiManager {
         notificationFilter = subCommands
     }
 
+    /// Testy: odpowiedź, jakby właśnie przyszła z urządzenia.
+    func dispatchForTesting(_ response: G2UsbProtocol.DecodedResponse) {
+        dispatch(response)
+    }
+
     private func dispatch(_ response: G2UsbProtocol.DecodedResponse) {
         guard notify != nil, let subCommand = response.subCommand else { return }
         if let notificationFilter, !notificationFilter.contains(subCommand) { return }
@@ -247,8 +253,8 @@ public actor G2MidiManager {
             // Klucz per-parametr: slot | location | moduleID | paramIndex (każdy 8 bitów).
             let paramKey = UInt32(slot) << 24 | UInt32(response.payload[0]) << 16
                 | UInt32(response.payload[1]) << 8 | UInt32(response.payload[2])
-            guard lastParamPayload[paramKey] != response.payload else { return }
-            lastParamPayload[paramKey] = response.payload
+            // Bez odsiewu powtórzeń, inaczej niż wskaźniki wyżej: tę samą wartość mógł w międzyczasie
+            // zmienić edytor, więc identyczny pakiet z Norda nadal jest nowiną dla ekranu (#230).
             let now = Date()
             guard now.timeIntervalSince(lastParamDispatch[paramKey] ?? .distantPast)
                 >= Self.visualDispatchInterval
@@ -280,6 +286,11 @@ public actor G2MidiManager {
             }
             await self?.clearVisualFlushTask()
         }
+    }
+
+    /// Knob turns held back by the 50 Hz window belong to the patch that has just been replaced (#264).
+    private func dropPendingParams(slots: Set<UInt8>) {
+        pendingParam = pendingParam.filter { !slots.contains(UInt8($0.key >> 24)) }
     }
 
     private func clearVisualFlushTask() {
@@ -578,6 +589,7 @@ public actor G2MidiManager {
         {
             slotVersions[Int(decoded.slot)] = decoded.version
         }
+        dropPendingParams(slots: [slot])
         onStep?("sendPatch koniec: slot \(slot) wgrany jedną komendą, wersja \(slotVersions[Int(slot)])")
     }
 
@@ -613,17 +625,20 @@ public actor G2MidiManager {
     ///
     /// Slot, którego nie udało się rozczytać, zostaje z poprzednią zawartością zamiast
     /// wywracać cały odczyt — pozostałe trzy są wtedy i tak świeże.
-    public func reloadAllPatches() async throws -> [G2Patch] {
+    ///
+    /// `force` — po `setPerformanceMode`: numery wersji z jego odpowiedzi są już zapamiętane,
+    /// więc porównanie z nimi uznałoby każdy slot za przeczytany, a to inny zestaw patchy.
+    public func reloadAllPatches(force: Bool = false) async throws -> [G2Patch] {
         guard transport != nil else { throw G2UsbError.notConnected }
         return try await withPollingPaused {
             try await withStreamStopped {
-                try await reloadAllPatchesNow()
+                try await reloadAllPatchesNow(force: force)
             }
         }
     }
 
     /// Sam odczyt — zakłada wstrzymany polling i zatrzymany strumień (`reloadAllPatches`).
-    private func reloadAllPatchesNow() async throws -> [G2Patch] {
+    private func reloadAllPatchesNow(force: Bool) async throws -> [G2Patch] {
         for slot in UInt8(0) ..< UInt8(G2UsbProtocol.maxSlots) {
             let previous = slotVersions[Int(slot)]
             // Numer sesji czytamy TYLKO z odpowiedzi 0x36 — po zmianie patcha na froncie
@@ -634,7 +649,7 @@ public actor G2MidiManager {
                                                   expectSub: [G2UsbProtocol.subPatchVersionResponse])
             if let payload = response?.payload, let decoded = G2UsbProtocol.decodePatchVersion(payload) {
                 slotVersions[Int(decoded.slot)] = decoded.version
-                guard decoded.version != previous else {
+                guard force || decoded.version != previous else {
                     log?("    ~ slot \(slot): session number unchanged (\(previous)) — skipping the read")
                     continue
                 }
@@ -1273,6 +1288,7 @@ public actor G2MidiManager {
                 for (slot, patch) in slotPatches.prefix(G2UsbProtocol.maxSlots).enumerated() {
                     patches[slot] = patch
                 }
+                dropPendingParams(slots: Set(0 ..< UInt8(G2UsbProtocol.maxSlots)))
                 return versions
             }
         }
@@ -1461,18 +1477,14 @@ public actor G2MidiManager {
         try sendFrame(payload)
     }
 
-    /// Kilka `SET_PARAM` jedną ramką — tak Patch Adjuster oryginału wypuszcza wszystkie
-    /// parametry jednej gałki naraz (`CPatch::ApplyDistribution` → `RealTimeBubbleOutput`).
-    /// Ta sama droga i te same zasady co `setParameterLive`: bez potwierdzenia, bez
-    /// czekania, bez pauzowania `pollTask`. Pusta lista nic nie wysyła.
-    /// **Niezweryfikowane na żywym sprzęcie.**
+    /// Several `SET_PARAM`, one frame each. Clavia's Patch Adjuster packs them behind one header
+    /// (`RealTimeBubbleOutput`), but from such an unacknowledged pack the G2 takes the first change only
+    /// (measured 2026-12-30: 1 of 46; one by one 46 of 46, #267). No answer and no waiting, as in `setParameterLive`.
     public func setParametersLive(slot: UInt8, changes: [G2ParameterChange], variation: Int) throws {
-        guard transport != nil else { throw G2UsbError.notConnected }
-        let payload = G2UsbProtocol.setParametersPayload(
-            slot: slot, version: slotVersions[Int(slot)], changes: changes, variation: variation
-        )
-        guard !payload.isEmpty else { return }
-        try sendFrame(payload)
+        for change in changes {
+            try setParameterLive(slot: slot, area: change.area, moduleID: change.moduleID,
+                                 paramIndex: change.paramIndex, value: change.value, variation: variation)
+        }
     }
 
     /// `S_ASSIGN_KNOB` (0x25) — przypina parametr do gałki panelu. Komenda dotyczy
@@ -1598,6 +1610,38 @@ public actor G2MidiManager {
         try sendFrame(payload)
     }
 
+    /// Zbiorcza zmiana morfów (`0x43` × n) w ramkach z potwierdzeniem, po `moleculeBatchSize`
+    /// w ramce — kolejność zachowana, a Nord kwituje każdą ramkę. Zerowanie morfów kasowanego
+    /// modułu MUSI dojść przed `DeleteModule`: moduł skasowany z żywym morfem psuje G2 do
+    /// wyłączenia zasilania ([[Docs/context/jan-editor-comparison]]).
+    ///
+    /// Gdy Nord nie potwierdzi (milczy albo odrzuci), ta paczka idzie jeszcze raz jako
+    /// pojedyncze realtime — drogą, którą `0x43` działa na sprzęcie od 2026-10-13. Zakresy są
+    /// bezwzględne, więc powtórka niczego nie psuje.
+    /// **Niezweryfikowane na żywym sprzęcie** (ramka z potwierdzeniem).
+    public func setMorphRanges(slot: UInt8, morphs: [G2BlockMorph]) async throws {
+        guard transport != nil else { throw G2UsbError.notConnected }
+        guard !morphs.isEmpty else { return }
+        try await withPollingPaused {
+            for start in stride(from: 0, to: morphs.count, by: Self.moleculeBatchSize) {
+                let chunk = Array(morphs[start ..< min(start + Self.moleculeBatchSize, morphs.count)])
+                let payload = G2UsbProtocol.setMorphRangesPayload(
+                    slot: slot, version: slotVersions[Int(slot)], morphs: chunk
+                )
+                if try await performWrite(payload, label: "MorphRange ×\(chunk.count) slot \(slot)") { continue }
+                log?("    ! MorphRange: acknowledged frame failed, resending ×\(chunk.count) as realtime")
+                for morph in chunk {
+                    try sendFrame(G2UsbProtocol.setMorphRangePayload(
+                        slot: slot, version: slotVersions[Int(slot)], location: morph.assignment.location,
+                        moduleID: morph.assignment.moduleID, paramIndex: morph.assignment.paramIndex,
+                        morph: morph.assignment.morph, range: morph.assignment.range,
+                        variation: morph.variation
+                    ))
+                }
+            }
+        }
+    }
+
     /// **Bufor odsłuchu Mutatora jedną paczką** — cztery sekcje (`0x4D` obszaru 2,
     /// `0x4D` Voice, `0x4D` FX, `0x65`) z jednym zestawem parametrów o numerze
     /// `variation`, w jednym komunikacie `0x4D`. Tak robi oryginał: Muta Param Dump
@@ -1639,7 +1683,7 @@ public actor G2MidiManager {
     /// ma wylądować w Nordzie od razu, bez przepisywania całego slotu. Wysyłamy dokładnie
     /// różnicę między tym, co urządzenie w slocie ma (`patches[slot]`), a tym, co widać
     /// na ekranie: `DeleteCable` → `DeleteModule` → `AddModule` → `WriteCable`, w tej
-    /// kolejności co oryginał (patrz `G2PatchDiff`).
+    /// kolejności co oryginał i w jednej ramce, jak jego bąbel (patrz `G2PatchDiff`, #277).
     ///
     /// Nowe moduły dostają na koniec `ParamDump` **ograniczony do nich samych** — molekuła
     /// `AddModule` niesie typ, pozycję, kolor i tryby, ale nie wartości parametrów, więc
@@ -1672,31 +1716,20 @@ public actor G2MidiManager {
 
         return try await withPollingPaused {
             var frames = 0
-            /// Molekuły jednego rodzaju lecą paczkami, jak bąbel oryginału: przy skasowaniu
-            /// zaznaczenia z kilkunastoma kablami pojedyncze komendy znaczyłyby kilkanaście
-            /// × ~250 ms (tyle Nord liczy przydział DSP po każdej zmianie strukturalnej).
             func send(_ molecules: [[UInt8]], _ label: String) async throws {
-                for start in stride(from: 0, to: molecules.count, by: Self.moleculeBatchSize) {
-                    let end = min(start + Self.moleculeBatchSize, molecules.count)
-                    let payload = G2UsbProtocol.batchPayload(
-                        slot: slot, version: slotVersions[Int(slot)],
-                        molecules: Array(molecules[start ..< end])
-                    )
-                    guard try await performWrite(payload, label: "\(label) ×\(end - start)") else {
-                        throw G2UsbError.badResponse("\(label): the device did not acknowledge the change")
-                    }
-                    frames += 1
+                guard !molecules.isEmpty else { return }
+                let payload = G2UsbProtocol.batchPayload(slot: slot, version: slotVersions[Int(slot)], molecules: molecules)
+                // One calculation of the whole patch may take longer than the usual 3 s.
+                guard try await performWrite(payload, label: "\(label) ×\(molecules.count)", timeout: 10) else {
+                    throw G2UsbError.badResponse("\(label): the device did not acknowledge the change")
                 }
+                frames += 1
             }
 
-            try await send(diff.cablesToDelete.map(G2UsbProtocol.deleteCableMolecule), "DeleteCable")
-            try await send(diff.modulesToDelete.map(G2UsbProtocol.deleteModuleMolecule), "DeleteModule")
-            try await send(diff.modulesToAdd.map(G2UsbProtocol.addModuleMolecule), "AddModule")
-            try await send(diff.cablesToAdd.map(G2UsbProtocol.writeCableMolecule), "WriteCable")
-            try await send(diff.modulesToUprate.map(G2UsbProtocol.setModuleUprateMolecule), "ModuleUprate")
-            try await send(diff.modulesToRename.map(G2UsbProtocol.setModuleNameMolecule), "ModuleName")
-            try await send(diff.modulesToRecolor.map(G2UsbProtocol.setModuleColorMolecule), "ModuleColor")
-            try await send(diff.modulesToMove.map(G2UsbProtocol.setModulePositionMolecule), "ModuleMove")
+            // All in one frame, as the original does: the G2 works out its DSPs again after every frame that changes the
+            // structure, and until it is done the whole slot is silent, its clock too. Deleting a sequencer took four
+            // frames, so four such pauses in a row (#277).
+            try await send(diff.structureMolecules, "Structure")
 
             if !diff.modulesToAdd.isEmpty {
                 var paramBytes: [UInt8] = []
@@ -1848,6 +1881,15 @@ public actor G2MidiManager {
     /// zajęty interfejs znaczą, że Nord JEST, tylko coś z nim nie tak — podstawienie
     /// wtedy atrapy zamieniłoby usterkę sprzętową w cichy sukces.
     private func openDevice() throws {
+        if case let .device(address) = target {
+            let chosen: G2Transport = switch address {
+            case .usb: LibUsbTransport(address: address)
+            case let .socket(path): EmulatorTransport(path: path)
+            }
+            try chosen.open()
+            transport = chosen
+            return
+        }
         // Furtka do testów: z podłączonym Nordem nie da się inaczej sprawdzić drogi
         // emulatora, bo sprzęt zawsze wygrywa. `G2_FORCE_EMULATOR=1` odwraca kolejność
         // tylko dla tego uruchomienia — aplikacja bez tej zmiennej zachowuje się normalnie.
@@ -1875,12 +1917,27 @@ public actor G2MidiManager {
         }
     }
 
+    private var target = G2ConnectionTarget.automatic
+
     private func closeDevice() {
         identity = nil
         parameterPage = nil
         globalParameterPage = nil
         transport?.close()
         transport = nil
+    }
+
+    /// Z którym G2 łączy się następne `connect()`. Trwającego połączenia nie zmienia.
+    public func setTarget(_ target: G2ConnectionTarget) {
+        self.target = target
+    }
+
+    /// Którędy podłączone jest otwarte urządzenie. `nil` bez połączenia i przy wirtualnym G2
+    /// ze wspólnego gniazda — ten nie zajmuje miejsca żadnemu Nordowi.
+    public var deviceAddress: G2DeviceAddress? {
+        if let usb = transport as? LibUsbTransport { return usb.address }
+        if case let .device(address) = target, transport != nil { return address }
+        return nil
     }
 
     /// Czy po drugiej stronie stoi atrapa (wirtualny G2), a nie prawdziwy Nord.

@@ -25,14 +25,21 @@ extension PatchCanvasView {
         // Przeciągane moduły rysujemy na końcu — zawsze na wierzchu innych modułów
         var deferred: [(module: G2Module, def: ModuleDef?, rect: CGRect)] = []
         let heights = PatchLayout.effectiveHeights(mods, def: moduleDefinition)
+        let duplicating = isDuplicatingDrag
         for (index, module) in mods.enumerated() {
             let d = moduleDefinition(module.typeID)
-            var rect = PatchLayout.moduleRect(module, height: heights[index], rowOffset: ro)
+            let home = PatchLayout.moduleRect(module, height: heights[index], rowOffset: ro)
+            var rect = home
             let dragged = moduleDrag.map {
                 $0.moduleID == module.id || $0.extraModules.contains(where: { $0.id == module.id })
             } ?? false
             if dragged, let drag = moduleDrag {
                 rect = rect.offsetBy(dx: drag.dragOffset.width, dy: drag.dragOffset.height)
+                // ⌥: oryginał zostaje na miejscu, pod myszą jedzie jego kopia.
+                if duplicating, home.insetBy(dx: -margin, dy: 0).intersects(clip) {
+                    paintModule(ctx, module: module, def: d, rect: home,
+                                useRasters: useRasters, backingScale: backingScale)
+                }
             }
             guard rect.insetBy(dx: -margin, dy: 0).intersects(clip) else { continue }
             if dragged {
@@ -54,7 +61,7 @@ extension PatchCanvasView {
                 let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                                   rowOffset: ro, allModules: mods)
                 guard rect.intersects(clip) else { continue }
-                ctx.fill(Path(rect), with: .color(UIColor.canvasBackground.opacity(0.55)))
+                ctx.fill(Path(rect), with: .color(theme.background(area).opacity(0.55)))
             }
         }
         // Porównanie wariacji — mgiełka i turkus nad gotowymi obrazkami modułów.
@@ -152,7 +159,8 @@ extension PatchCanvasView {
                 $0.moduleID == module.id ? .init(codeRef: $0.codeRef, isUp: $0.isUp) : nil
             },
             knobStyle: knobStyle,
-            panelShading: panelShading
+            panelShading: panelShading,
+            theme: theme.identity
         )
     }
 
@@ -163,7 +171,7 @@ extension PatchCanvasView {
     func moduleOriginForDraw(_ module: G2Module) -> CGPoint {
         var origin = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                             rowOffset: rowOffset).origin
-        if let drag = moduleDrag,
+        if let drag = moduleDrag, !isDuplicatingDrag,
            drag.moduleID == module.id || drag.extraModules.contains(where: { $0.id == module.id })
         {
             origin.x += drag.dragOffset.width
@@ -172,11 +180,12 @@ extension PatchCanvasView {
         return origin
     }
 
-    func connectorCenterForDraw(module: G2Module, connIndex: Int, isOutput: Bool) -> CGPoint {
+    /// `rowOffset`: podany raz przez pętlę po kablach, bez szukania najwyższego modułu dla każdego końca.
+    func connectorCenterForDraw(module: G2Module, connIndex: Int, isOutput: Bool, rowOffset: Int? = nil) -> CGPoint {
         var pt = PatchLayout.connectorCenter(module: module, def: moduleDefinition(module.typeID),
                                              connIndex: connIndex, isOutput: isOutput,
-                                             rowOffset: rowOffset)
-        if let drag = moduleDrag,
+                                             rowOffset: rowOffset ?? self.rowOffset)
+        if let drag = moduleDrag, !isDuplicatingDrag,
            drag.moduleID == module.id || drag.extraModules.contains(where: { $0.id == module.id })
         {
             pt.x += drag.dragOffset.width
@@ -187,13 +196,11 @@ extension PatchCanvasView {
 
     // MARK: - Selection helpers
 
-    /// Kreski przesuwają się wzdłuż obwodu ("marching ants") — ta sama przerywana ramka
-    /// co przy zaznaczaniu (`drawRubberBand`), tylko żywa. `dashPhase` przesuwa wzór;
-    /// wartość ujemna daje ruch zgodny z kierunkiem rysowania ścieżki (w prawo górą).
-    func drawSelectionFrames(_ ctx: GraphicsContext, dashPhase: CGFloat) {
+    /// Ramki zaznaczonych modułów (pt kanwy); w trakcie przeciągania jadą za myszą.
+    func selectionFrameRects() -> [CGRect] {
         let ro = rowOffset
         let mods = modules
-        for module in mods where selectedModuleIDs.contains(module.id) {
+        return mods.filter { selectedModuleIDs.contains($0.id) }.map { module in
             var rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
             if let drag = moduleDrag,
@@ -201,9 +208,7 @@ extension PatchCanvasView {
             {
                 rect = rect.offsetBy(dx: drag.dragOffset.width, dy: drag.dragOffset.height)
             }
-            ctx.stroke(Path(rect.insetBy(dx: -1.0, dy: -1.0)),
-                       with: .color(Color.white.opacity(0.9)),
-                       style: StrokeStyle(lineWidth: 0.8, dash: [3, 2], dashPhase: dashPhase))
+            return rect.insetBy(dx: -1.0, dy: -1.0)
         }
     }
 
@@ -212,8 +217,8 @@ extension PatchCanvasView {
         let rect = CGRect(x: min(start.x, current.x), y: min(start.y, current.y),
                           width: abs(current.x - start.x), height: abs(current.y - start.y))
         guard rect.width > 1 || rect.height > 1 else { return }
-        ctx.fill(Path(rect), with: .color(Color.white.opacity(0.05)))
-        ctx.stroke(Path(rect), with: .color(Color.white.opacity(0.75)),
+        ctx.fill(Path(rect), with: .color(theme.selectionFrame.opacity(0.05)))
+        ctx.stroke(Path(rect), with: .color(theme.selectionFrame.opacity(0.75)),
                    style: StrokeStyle(lineWidth: 0.5, dash: [3, 2]))
     }
 
@@ -228,6 +233,12 @@ extension PatchCanvasView {
         return result
     }
 
+    /// Tło modułu: w Classic szary panel albo kolor modułu, w ciemnych wyglądach panel
+    /// motywu (kolor modułu wchodzi przez `CanvasTheme.tinted`).
+    private func panelColor(_ module: G2Module, def: ModuleDef?) -> Color {
+        theme.look.isLight ? moduleHeaderColor(module, def: def) : theme.panelFill.opacity(theme.panelOpacity)
+    }
+
     /// Rysuje jeden moduł wektorowo. ⚠️ Każdy nowy odczyt stanu widoku tutaj (albo w
     /// funkcjach wołanych stąd) musi trafić do `ModuleRasterKey`, bo wynik ląduje w
     /// pamięci obrazków (`ModuleRasterCache`) i bez tego nie odświeży się.
@@ -237,6 +248,13 @@ extension PatchCanvasView {
         def: ModuleDef?,
         rect: CGRect
     ) {
+        // Dark Color: reszta rysowania dostaje kolory zabarwione kolorem tego modułu.
+        if theme.look == .darkColor, module.color != 0, !theme.isTinted {
+            var tinted = self
+            tinted.theme = theme.tinted(moduleColor: module.color)
+            tinted.drawModule(ctx, module: module, def: def, rect: rect)
+            return
+        }
         let isNameModule = (def?.shortName == "Name" || module.typeID == 126)
         // ── DRAW ORDER ────────────────────────────────────────────────────────
         // 1. CBMP bitmap  (full module rect, gray panel artwork)
@@ -274,7 +292,7 @@ extension PatchCanvasView {
             clipped.clip(to: Path(clipRect))
 
             // 1. Tło modułu — szary panel dla domyślnego koloru, kolor użytkownika gdy ustawiony
-            let bodyColor: Color = module.color == 0 ? UIColor.modulePanelGray : moduleHeaderColor(module, def: def)
+            let bodyColor = panelColor(module, def: def)
             clipped.fill(Path(rect), with: .color(bodyColor))
 
             // 2. Pasek nazwy
@@ -316,8 +334,9 @@ extension PatchCanvasView {
         let innerCorner: CGFloat = 1.0
         // Połowa długości przejścia jasne→ciemne, mierzona wzdłuż przekątnej rogu.
         let blend: CGFloat = 1.2
-        let highlight = Color.white.opacity(0.55)
-        let shadow = isActive ? UIColor.canvasBackground : Color.black.opacity(0.35)
+        let highlight = theme.borderHighlight
+        // Bez `area`: obrazek modułu jest wspólny dla VA i FX (`ModuleRasterKey`).
+        let shadow = isActive ? theme.canvasBackground : theme.borderShadow
 
         var ring = ctx
         var ringPath = Path(rect)
@@ -384,7 +403,6 @@ extension PatchCanvasView {
         module: G2Module,
         fullWidth: Bool
     ) {
-        let catColor = moduleHeaderColor(module, def: def)
         // Etykieta: custom label (jeśli ustawiona) lub shortName modułu
         let fullLabel = !module.label.isEmpty
             ? module.label
@@ -392,7 +410,7 @@ extension PatchCanvasView {
         // Zwykły moduł: nazwa ogranicza się do 8 znaków + ".." — miejsce w nagłówku
         // koliduje z ikonką i elementami panelu. Name moduł (fullWidth) wyświetla
         // pełne do 16 znaków, bo nie ma nic innego na pasku.
-        let label = fullLabel.count > 8 ? String(fullLabel.prefix(8)) + ".." : fullLabel
+        let label = ModuleNameLabel.displayName(fullLabel)
         // Name moduł: pasek wypełnia całą wysokość; zwykły moduł: tylko nagłówek
         let stripH = fullWidth ? rect.height : PatchLayout.headerH
         let fontSize = min(stripH * 0.62, UIFont.moduleName)
@@ -401,13 +419,16 @@ extension PatchCanvasView {
         let stripW = rect.width
         let stripRect = CGRect(x: rect.minX, y: rect.minY, width: stripW, height: stripH)
 
-        // Tło nagłówka — pełna szerokość
-        ctx.fill(Path(stripRect), with: .color(catColor))
+        // Tło nagłówka — pełna szerokość. W ciemnych wyglądach zwykły moduł ma je już pod
+        // spodem, a druga warstwa przezroczystego panelu dałaby jaśniejszy pasek.
+        if fullWidth || theme.look.isLight {
+            ctx.fill(Path(stripRect), with: .color(panelColor(module, def: def)))
+        }
 
         // Linia górna nagłówka (subtelny highlight)
         ctx.fill(Path(CGRect(x: stripRect.minX, y: stripRect.minY,
                              width: stripW, height: 0.5)),
-                 with: .color(.white.opacity(0.35)))
+                 with: .color(theme.headerHighlight))
 
         if fullWidth {
             // ── Name bar: bez ikonki. Pełne do 16 znaków (max wpisu), wyśrodkowane —
@@ -422,7 +443,7 @@ extension PatchCanvasView {
                 ctx.draw(
                     Text(fullLabel)
                         .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundColor(.black),
+                        .foregroundColor(theme.moduleName),
                     at: CGPoint(x: stripRect.midX, y: stripRect.minY + stripH * 0.5),
                     anchor: .center
                 )
@@ -449,7 +470,7 @@ extension PatchCanvasView {
             ctx.draw(
                 Text(label)
                     .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundColor(.black),
+                    .foregroundColor(theme.moduleName),
                 at: CGPoint(x: PatchLayout.moduleNameStartX(in: stripRect),
                             y: stripRect.minY + stripH * 0.5),
                 anchor: .leading
@@ -505,7 +526,7 @@ extension PatchCanvasView {
 
                 // Pionowe kreski oddzielające kroki — najciemniejszy odcień siatki,
                 // ten sam co czarne klawisze
-                let stepSepColor = UIColor.seqNoteBlackKey
+                let stepSepColor = theme.seqNoteBlackKey
                 for (i, nk) in sortedNoteKnobs.enumerated() {
                     guard i > 0 else { continue } // lewa krawędź = ramka gridu
                     let lx = rect.minX + nk.xPt
@@ -611,9 +632,17 @@ extension PatchCanvasView {
         let pointerValue = morph?.displayValue ?? value
         let norm = Double(max(0, min(clampedMax, pointerValue))) / Double(clampedMax)
         let center = CGPoint(x: cx, y: cy)
-        let ir = KnobFace.draw(ctx, center: center, radius: r, style: knobStyle, fraction: norm)
+        // Gałki z obrysu są niebieskie jak obcy morf, więc morfowana ma obrys w kolorze
+        // morfu i biały wskaźnik, a przy obcym także mocniej wypełniony środek.
+        var ringTheme = theme, pointerTheme = theme
         if let morph {
-            MorphIndicator.draw(ctx, cx: cx, cy: cy, faceRadius: ir, tint: morph, look: knobStyle)
+            ringTheme.outline?.knob = MorphIndicator.color(focused: morph.focused)
+            pointerTheme.outline?.knob = .white
+        }
+        let ir = KnobFace.draw(ctx, center: center, radius: r, style: knobStyle, fraction: norm, theme: ringTheme)
+        if let morph {
+            MorphIndicator.draw(ctx, cx: cx, cy: cy, faceRadius: ir, tint: morph, look: knobStyle,
+                                fill: theme.outline == nil || morph.focused ? 0.30 : 0.55)
         }
         // Kreseczki min/max (pozycja 0 = 135°, pozycja 127 = 405°=45°)
         let tickLW = max(0.4, r * 0.12)
@@ -624,11 +653,12 @@ extension PatchCanvasView {
                                   y: cy + sin(a) * (r + tickLW)))
             tick.addLine(to: CGPoint(x: cx + cos(a) * (r + r * 0.30),
                                      y: cy + sin(a) * (r + r * 0.30)))
-            ctx.stroke(tick, with: .color(.black.opacity(0.65)),
+            ctx.stroke(tick, with: .color(theme.knobTick),
                        style: StrokeStyle(lineWidth: tickLW * 1.6, lineCap: .round))
         }
         // 135° = 7:30 (lewy-dół), +270° sweep → 12:00 w połowie → 4:30 na końcu
-        KnobFace.drawPointer(ctx, center: center, radius: r, face: ir, fraction: norm, style: knobStyle)
+        KnobFace.drawPointer(ctx, center: center, radius: r, face: ir, fraction: norm, style: knobStyle,
+                             theme: pointerTheme)
     }
 
     /// Zabarwienie gałki morfem: czerwone, gdy parametr idzie za morfem z focusem
@@ -680,8 +710,9 @@ extension PatchCanvasView {
             path.addArc(tangent1End: left, tangent2End: right, radius: corner)
             path.closeSubpath()
         }
-        PanelFace.raised(ctx, triangle, fill: isActive ? UIColor.powerButtonOn : UIColor.knobResetOff,
-                         border: .black, lineWidth: 0.35, shaded: panelShading)
+        PanelFace.raised(ctx, triangle, fill: isActive ? theme.knobResetOn : theme.knobResetOff,
+                         border: .black, accent: theme.outline.map { isActive ? $0.power : $0.line.opacity(0.9) },
+                         lineWidth: 0.35, shaded: panelShading, theme: theme)
     }
 
     private func drawToggle(
@@ -689,9 +720,11 @@ extension PatchCanvasView {
         x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, value: Int
     ) {
         let r = CGRect(x: x, y: y, width: w, height: h)
-        let fill: Color = value != 0 ? UIColor.toggleOn : UIColor.toggleOff
+        let fill: Color = value != 0 ? theme.toggleOn : theme.toggleOff
         PanelFace.raised(ctx, r, cornerRadius: 1.0,
-                         fill: fill, border: .black.opacity(0.5), lineWidth: 0.5, shaded: panelShading)
+                         fill: fill, border: .black.opacity(0.5),
+                         accent: value != 0 ? theme.outline?.power : nil, lineWidth: 0.5,
+                         shaded: panelShading, theme: theme)
     }
 
     /// Pionowy slider sekwencera (Type:"Slider" i Type:"SeqSlider").
@@ -732,7 +765,7 @@ extension PatchCanvasView {
             let corner = UIMetrics.buttonCornerRadius
             // Tor fadera jest wklęsły jak ekran, nad którym stoi; uchwyt leży na nim.
             PanelFace.recessed(ctx, track, cornerRadius: corner,
-                               fill: UIColor.lcdBackground, shaded: panelShading)
+                               fill: theme.lcdBackground, shaded: panelShading, theme: theme)
         }
 
         let range = CGFloat(max(1, hiNote - loNote))
@@ -755,10 +788,10 @@ extension PatchCanvasView {
                 // Nuta poza widocznym oknem — sam kontur, w tej samej zieleni co
                 // uchwyt. Czarny gubił się na ciemnym tle siatki.
                 ctx.stroke(Path(roundedRect: thumbRect, cornerRadius: 1.0),
-                           with: .color(UIColor.lcdText), lineWidth: 0.8)
+                           with: .color(theme.lcdText), lineWidth: 0.8)
             } else {
                 ctx.fill(Path(roundedRect: thumbRect, cornerRadius: 1.0),
-                         with: .color(UIColor.lcdText))
+                         with: .color(theme.lcdText))
                 ctx.stroke(Path(roundedRect: thumbRect, cornerRadius: 1.0),
                            with: .color(.black.opacity(0.55)), lineWidth: 0.5)
             }
@@ -779,12 +812,12 @@ extension PatchCanvasView {
         if outOfRange {
             // Poza widocznym oknem — kontur w zieleni uchwytu, bez wypełnienia
             ctx.stroke(Path(roundedRect: thumbRect, cornerRadius: 1.0),
-                       with: .color(UIColor.lcdText), lineWidth: 0.8)
+                       with: .color(theme.lcdText), lineWidth: 0.8)
         } else {
             // Zielony odczytu LCD — wspólny dla siatki nut (SeqNote) i faderów
             // stojących pod ekranem (MixFader, SeqCtr, SeqLev).
             ctx.fill(Path(roundedRect: thumbRect, cornerRadius: 1.0),
-                     with: .color(UIColor.lcdText))
+                     with: .color(theme.lcdText))
             ctx.stroke(Path(roundedRect: thumbRect, cornerRadius: 1.0),
                        with: .color(.black.opacity(0.55)), lineWidth: 0.5)
         }
@@ -840,7 +873,7 @@ extension PatchCanvasView {
         let frame = Path(roundedRect: area, cornerRadius: corner)
         ctx.drawLayer { layer in
             layer.clip(to: frame)
-            layer.fill(frame, with: .color(UIColor.seqNoteKeyLine))
+            layer.fill(frame, with: .color(theme.seqNoteKeyLine))
             for n in loNote ..< hiNote {
                 let isBlack = blackKeys.contains(n % 12)
                 // Linia tylko na styku dwóch białych klawiszy (E–F, H–C) — tam, gdzie
@@ -857,13 +890,13 @@ extension PatchCanvasView {
                 let band = CGRect(x: area.minX, y: bandTop,
                                   width: area.width, height: max(0.3, bandBot - bandTop))
                 layer.fill(Path(band),
-                           with: .color(isBlack ? UIColor.seqNoteBlackKey : UIColor.seqNoteWhiteKey))
+                           with: .color(isBlack ? theme.seqNoteBlackKey : theme.seqNoteWhiteKey))
             }
         }
 
         // Ramka zewnętrzna. Siatka nut to ekran — wklęsła jak pozostałe; uchwyty nut
         // rysują się na niej. Tło z pasami leży już pod spodem, stąd `fill: nil`.
-        PanelFace.recessed(ctx, frame, fill: nil, border: UIColor.seqNoteFrame, shaded: panelShading)
+        PanelFace.recessed(ctx, frame, fill: nil, border: theme.seqNoteFrame, shaded: panelShading, theme: theme)
     }
 
     func drawSeqIncDecButton(
@@ -872,9 +905,9 @@ extension PatchCanvasView {
         highlighted: Bool = false
     ) {
         let r = CGRect(x: x, y: y, width: w, height: h)
-        let bgColor: Color = highlighted ? UIColor.buttonPressed : UIColor.buttonNeutral
+        let bgColor: Color = highlighted ? theme.buttonPressed : theme.buttonNeutral
         PanelFace.raised(ctx, r, cornerRadius: 0.5,
-                         fill: bgColor, border: .black.opacity(0.4), shaded: panelShading)
+                         fill: bgColor, border: .black.opacity(0.4), shaded: panelShading, theme: theme)
         let cx = x + w / 2, midY = y + h / 2
         // Trójkąt RÓWNOBOCZNY: wysokość = bok × √3/2, więc obie połowy liczymy z boku.
         let side = min(w, h) * 0.52
@@ -891,7 +924,7 @@ extension PatchCanvasView {
             arrow.addLine(to: CGPoint(x: cx + base, y: midY - tip))
         }
         arrow.closeSubpath()
-        ctx.fill(arrow, with: .color(Color(white: 0.25)))
+        ctx.fill(arrow, with: .color(theme.dimText(Color(white: 0.25))))
     }
 
     /// Ikona Run/Loop dla ButtonFlat z InfoFunc:9 (SeqEvent, SeqLev, SeqCtr, SeqNote).
@@ -899,7 +932,7 @@ extension PatchCanvasView {
     /// SVG viewBox 400×200 → normalizacja do content bounds każdej ikony.
     private func drawBVRunLoopIcon(_ ctx: GraphicsContext, in r: CGRect, isLoop: Bool) {
         PanelFace.raised(ctx, r, cornerRadius: UIMetrics.buttonFlatCornerRadius,
-                         fill: UIColor.buttonActive, shaded: panelShading)
+                         fill: theme.buttonActive, shaded: panelShading, theme: theme)
 
         let pad = r.height * 0.18
         // Ikona ma wąską górę (grot) i masywny dół (łuk), więc geometrycznie
@@ -947,7 +980,7 @@ extension PatchCanvasView {
             shape.addCurve(to: pt(156.10, 33.74),
                            control1: pt(208.95, 57.45), control2: pt(185.24, 33.74))
             shape.closeSubpath()
-            ctx.fill(shape, with: .color(.white))
+            ctx.fill(shape, with: .color(theme.buttonText))
 
             // Trójkąt play (polygon)
             var tri = Path()
@@ -955,7 +988,7 @@ extension PatchCanvasView {
             tri.addLine(to: pt(77.75, 83.48))
             tri.addLine(to: pt(131.19, 41.74))
             tri.closeSubpath()
-            ctx.fill(tri, with: .color(.white))
+            ctx.fill(tri, with: .color(theme.buttonText))
 
         } else {
             // ── Loop-02.svg ────────────────────────────────────────────────────────
@@ -974,21 +1007,21 @@ extension PatchCanvasView {
             tri.addLine(to: pt(155.23, 101.50))
             tri.addLine(to: pt(208.67, 59.76))
             tri.closeSubpath()
-            ctx.fill(tri, with: .color(.white))
+            ctx.fill(tri, with: .color(theme.buttonText))
 
             // Pozioma kreska →
             let hBarH = max((15.0 / 119.52) * ir.height, minPx)
             let hBarY = pt(0, 52.26).y + ((15.0 / 119.52) * ir.height - hBarH) / 2
             ctx.fill(Path(CGRect(x: pt(0, 0).x, y: hBarY,
                                  width: (187.99 / 222.13) * ir.width, height: hBarH)),
-                     with: .color(.white))
+                     with: .color(theme.buttonText))
 
             // Pionowy stop-bar |
             let vBarW = max((13.46 / 222.13) * ir.width, minPx)
             let vBarX = pt(208.67, 0).x
             ctx.fill(Path(CGRect(x: vBarX, y: pt(0, 0).y,
                                  width: vBarW, height: ir.height)),
-                     with: .color(.white))
+                     with: .color(theme.buttonText))
         }
     }
 
@@ -1032,6 +1065,36 @@ extension PatchCanvasView {
         }
     }
 
+    /// Gniazdo z samego obrysu: cienka ramka jak na przyciskach i kropka w tym samym kolorze.
+    private func drawOutlineConnector(
+        _ ctx: GraphicsContext,
+        center: CGPoint,
+        signalType: BVSignalType,
+        isOutput: Bool
+    ) {
+        let half = UIMetrics.connectorHalf
+        let lineWidth: CGFloat = 0.45
+        let dot = half * 0.36
+        let signalColor = switch signalType {
+        case .audio: UIColor.connectorAudio
+        case .logic, .logicOrControl: UIColor.connectorLogic
+        default: UIColor.connectorControl
+        }
+        let color = theme.socket(signalColor)
+        let body = CGRect(x: center.x - half, y: center.y - half, width: half * 2, height: half * 2)
+        func shape(inset: CGFloat) -> Path {
+            let rect = body.insetBy(dx: inset, dy: inset)
+            return isOutput
+                ? Path(roundedRect: rect, cornerRadius: UIMetrics.socketCornerRadius - inset)
+                : Path(ellipseIn: rect)
+        }
+        // Kreski panelu biegną do środka gniazda — tło modułu je zasłania.
+        ctx.fill(shape(inset: 0), with: .color(theme.modulePanel))
+        ctx.stroke(shape(inset: lineWidth / 2), with: .color(color), lineWidth: lineWidth)
+        ctx.fill(Path(ellipseIn: CGRect(x: center.x - dot, y: center.y - dot, width: dot * 2, height: dot * 2)),
+                 with: .color(color))
+    }
+
     /// Rysuje pojedyncze gniazdo kabla.
     /// Wejścia (Input)  = OKRĄGŁE — FillEllipse (jak w BVerhue CreateConnectorIn)
     /// Wyjścia (Output) = KWADRATOWE — FillRect (jak w BVerhue CreateConnectorOut)
@@ -1043,6 +1106,11 @@ extension PatchCanvasView {
     ) {
         let half: CGFloat = UIMetrics.connectorHalf
         let holeR: CGFloat = half * 0.35 // promień otworka (inner ellipse)
+
+        if theme.sockets == .outline {
+            drawOutlineConnector(ctx, center: center, signalType: signalType, isOutput: isOutput)
+            return
+        }
 
         // Bikolorowe typy — deleguj do osobnej funkcji
         switch signalType {
@@ -1080,6 +1148,9 @@ extension PatchCanvasView {
             darkColor = UIColor.connectorControlDark
         }
 
+        let fill = theme.socket(fillColor)
+        let edge = theme.socket(darkColor)
+
         if isOutput {
             // KWADRAT — wyjście
             let r = UIMetrics.socketCornerRadius
@@ -1092,12 +1163,12 @@ extension PatchCanvasView {
             ctx.fill(Path(roundedRect: CGRect(x: center.x - half, y: center.y - half,
                                               width: half * 2, height: half * 2),
                           cornerRadius: r),
-                     with: .color(fillColor))
+                     with: .color(fill))
             // Ciemniejszy obwód (DrawRect — symulacja ramy gniazda)
             ctx.stroke(Path(roundedRect: CGRect(x: center.x - half + 0.5, y: center.y - half + 0.5,
                                                 width: (half - 0.5) * 2, height: (half - 0.5) * 2),
                             cornerRadius: max(0, r - 0.5)),
-                       with: .color(darkColor), lineWidth: 0.5)
+                       with: .color(edge), lineWidth: 0.5)
             // Kolorowy pierścień gniazda stoi nad panelem — światło z lewej-góry jak na przyciskach.
             if panelShading { Bevel.raise(ctx, CGRect(x: center.x - half, y: center.y - half, width: half * 2, height: half * 2), cornerRadius: r) }
             // Mały okrągły otworek w centrum
@@ -1113,11 +1184,11 @@ extension PatchCanvasView {
             // Kolorowa elipsa
             ctx.fill(Path(ellipseIn: CGRect(x: center.x - half, y: center.y - half,
                                             width: half * 2, height: half * 2)),
-                     with: .color(fillColor))
+                     with: .color(fill))
             // Ciemniejszy obwód (DrawEllipse)
             ctx.stroke(Path(ellipseIn: CGRect(x: center.x - half + 0.5, y: center.y - half + 0.5,
                                               width: (half - 0.5) * 2, height: (half - 0.5) * 2)),
-                       with: .color(darkColor), lineWidth: 0.5)
+                       with: .color(edge), lineWidth: 0.5)
             // Zaokrąglenie równe połowie boku robi z prostokąta koło — ten sam `Bevel`.
             if panelShading { Bevel.raise(ctx, CGRect(x: center.x - half, y: center.y - half, width: half * 2, height: half * 2), cornerRadius: half) }
             // Mały okrągły otworek w centrum
@@ -1136,6 +1207,8 @@ extension PatchCanvasView {
         darkColor: Color,
         isOutput: Bool
     ) {
+        let (leftColor, rightColor) = (theme.socket(leftColor), theme.socket(rightColor))
+        let darkColor = theme.socket(darkColor)
         let half: CGFloat = UIMetrics.connectorHalf
         let holeR: CGFloat = half * 0.35
 
@@ -1254,7 +1327,7 @@ extension PatchCanvasView {
                     Text(conn.name)
                         .font(.system(size: fontSize, weight: .regular))
                         .fontWidth(.condensed)
-                        .foregroundColor(UIColor.textLabel),
+                        .foregroundColor(theme.textLabel),
                     at: CGPoint(x: center.x, y: center.y - half - 1.8),
                     anchor: .bottom
                 )
@@ -1324,20 +1397,21 @@ extension PatchCanvasView {
                 continue
             }
 
-            let optIdx = max(0, min(value, btn.options.count - 1))
+            // Wartość spoza zakresu (Pad = 3 w pliku) pokazujemy tak, jak gra: ostatni prawdziwy stan.
+            let optIdx = max(0, min(value, min(flatButtonStates(btn, module: module), btn.options.count) - 1))
             // BVerhue zapisuje część list ze spacją wiodącą (MixFader: `" 0dB,-6dB,-12dB"`),
             // przez którą napis siadał wyraźnie na prawo od środka przycisku.
             let label = btn.options[optIdx].trimmingCharacters(in: .whitespaces)
             let hasOff = btn.options.first?.lowercased() == "off"
             let isOff = hasOff && optIdx == 0
-            let bg: Color = isOff ? UIColor.buttonInactive : UIColor.buttonActive
+            let bg: Color = isOff ? theme.buttonInactive : theme.selectorFace ?? theme.buttonActive
 
             PanelFace.raised(ctx, btnRect, cornerRadius: UIMetrics.buttonFlatCornerRadius,
-                             fill: bg, shaded: panelShading)
+                             fill: bg, shaded: panelShading, theme: theme)
             ctx.draw(
                 Text(label)
                     .font(.system(size: UIFont.buttonLabel, weight: .bold))
-                    .foregroundColor(isOff ? Color(white: 0.20) : .white),
+                    .foregroundColor(isOff ? theme.dimText(Color(white: 0.20)) : theme.buttonText),
                 at: CGPoint(
                     x: opticalCenterX(label, in: btnRect,
                                       fontSize: UIFont.buttonLabel, weight: .bold),
@@ -1385,10 +1459,20 @@ extension PatchCanvasView {
                 let margin = UIMetrics.socketOuterMargin
                 let greenRect = powerButtonRect(module: module, button: btn, ui: ui, rect: rect)
                 let outerRect = greenRect.insetBy(dx: -margin, dy: -margin)
+                if let outline = theme.outline {
+                    // Ciemne wyglądy: ramka jak przy innych przyciskach, świeci sama ikona.
+                    PanelFace.raised(ctx, outerRect.insetBy(dx: 0.3, dy: 0.3),
+                                     cornerRadius: UIMetrics.socketCornerRadius + margin,
+                                     fill: effectiveOn ? theme.powerButtonOn : theme.powerButtonOff,
+                                     accent: effectiveOn ? outline.power : outline.line.opacity(0.9),
+                                     shaded: panelShading, theme: theme)
+                    drawPowerIcon(ctx, in: greenRect, isOn: effectiveOn)
+                    continue
+                }
                 ctx.fill(Path(roundedRect: outerRect, cornerRadius: UIMetrics.socketCornerRadius + margin),
                          with: .color(.black.opacity(0.65)))
                 ctx.fill(Path(roundedRect: greenRect, cornerRadius: UIMetrics.socketCornerRadius),
-                         with: .color(effectiveOn ? UIColor.powerButtonOn : UIColor.powerButtonOff))
+                         with: .color(effectiveOn ? theme.powerButtonOn : theme.powerButtonOff))
                 if panelShading { Bevel.raise(ctx, greenRect, cornerRadius: UIMetrics.socketCornerRadius) }
                 drawPowerIcon(ctx, in: greenRect, isOn: effectiveOn)
                 continue
@@ -1404,9 +1488,9 @@ extension PatchCanvasView {
                 let btnRect = CGRect(x: x + sequencerColumnOffset(ui: ui),
                                      y: y + (UIMetrics.buttonTextHeight - bw) / 2,
                                      width: bw, height: bw)
-                let bg: Color = isOn ? UIColor.buttonActive : UIColor.buttonInactive
+                let bg: Color = isOn ? theme.buttonActive : theme.buttonInactive
                 PanelFace.raised(ctx, btnRect, cornerRadius: 0.5,
-                                 fill: bg, border: .black.opacity(0.4), shaded: panelShading)
+                                 fill: bg, border: .black.opacity(0.4), shaded: panelShading, theme: theme)
                 continue
             }
 
@@ -1417,12 +1501,12 @@ extension PatchCanvasView {
                 ? UIMetrics.buttonFlatCornerRadius
                 : UIMetrics.socketCornerRadius
             let bg: Color = if usesFlatStyle {
-                effectiveOn ? UIColor.buttonActive : UIColor.buttonInactive
+                effectiveOn ? theme.buttonActive : theme.buttonInactive
             } else {
-                effectiveOn ? UIColor.buttonTextOn : UIColor.buttonNeutral
+                effectiveOn ? theme.buttonActive : theme.buttonNeutral
             }
             let borderOpacity = usesFlatStyle ? 0.45 : 0.4
-            let inactiveText = Color(white: usesFlatStyle ? 0.20 : 0.25)
+            let inactiveText = theme.dimText(Color(white: usesFlatStyle ? 0.20 : 0.25))
 
             // KeyQuant (152): klawiatura — te same kolory co każdy inny przycisk
             // (szary nieaktywny / niebieski `buttonTextOn` po wciśnięciu), tylko
@@ -1431,17 +1515,17 @@ extension PatchCanvasView {
             if module.typeID == 152 {
                 let keyW = max(btn.widthPt - 0.5, 4.0)
                 let keyRect = CGRect(x: x, y: y, width: keyW, height: h)
-                let keyBg: Color = effectiveOn ? UIColor.buttonTextOn : UIColor.buttonNeutral
+                let keyBg: Color = effectiveOn ? theme.buttonActive : theme.buttonNeutral
                 // Klawisz jest przyciskiem, więc wypukły jak reszta (do 2026-09-27 płaski).
                 PanelFace.raised(ctx, keyRect, cornerRadius: corner,
-                                 fill: keyBg, border: .black.opacity(0.4), shaded: panelShading)
+                                 fill: keyBg, border: .black.opacity(0.4), shaded: panelShading, theme: theme)
                 let keyFontSize: CGFloat = btn.text.count > 1 ? 3.1 : 3.7
                 ctx.draw(
                     Text(btn.text)
                         .font(.system(size: keyFontSize, weight: .bold))
                         .fontWidth(.condensed)
                         .tracking(-0.2)
-                        .foregroundColor(effectiveOn ? .white : Color(white: 0.25)),
+                        .foregroundColor(effectiveOn ? theme.buttonText : theme.dimText(Color(white: 0.25))),
                     at: CGPoint(x: keyRect.midX, y: keyRect.midY),
                     anchor: .center
                 )
@@ -1450,12 +1534,12 @@ extension PatchCanvasView {
 
             let btnRect = CGRect(x: x, y: y, width: w, height: h)
             PanelFace.raised(ctx, btnRect, cornerRadius: corner,
-                             fill: bg, border: .black.opacity(borderOpacity), shaded: panelShading)
+                             fill: bg, border: .black.opacity(borderOpacity), shaded: panelShading, theme: theme)
 
             ctx.draw(
                 Text(btn.text)
                     .font(.system(size: UIFont.buttonLabel, weight: .bold))
-                    .foregroundColor(effectiveOn ? .white : inactiveText),
+                    .foregroundColor(effectiveOn ? theme.buttonText : inactiveText),
                 at: CGPoint(
                     x: opticalCenterX(btn.text, in: btnRect,
                                       fontSize: UIFont.buttonLabel, weight: .bold),
@@ -1481,13 +1565,13 @@ extension PatchCanvasView {
                 let br = rects[i]
                 let isSelected = i == selectedPosition
 
-                let bg: Color = isSelected ? UIColor.radioSelected : UIColor.buttonInactive
+                let bg: Color = isSelected ? theme.buttonActive : theme.buttonInactive
                 PanelFace.raised(ctx, br, cornerRadius: 1.0,
-                                 fill: bg, shaded: panelShading)
+                                 fill: bg, shaded: panelShading, theme: theme)
 
                 let pad: CGFloat = 1.0
                 let iconRect = br.insetBy(dx: pad, dy: pad)
-                let iconColor: Color = isSelected ? .white : Color(white: 0.20)
+                let iconColor: Color = isSelected ? theme.buttonText : theme.dimText(Color(white: 0.20))
 
                 // LfoShpA (165): oryginał (Lfo C Graph, patrz Docs/ui/
                 // bverhue-behavior) potwierdza, że to ta sama rodzina krzywych co
@@ -1513,7 +1597,7 @@ extension PatchCanvasView {
                     ctx.draw(
                         Text(label)
                             .font(.system(size: UIFont.radioLabel, weight: .bold))
-                            .foregroundColor(isSelected ? .white : Color(white: 0.20)),
+                            .foregroundColor(isSelected ? theme.buttonText : theme.dimText(Color(white: 0.20))),
                         at: CGPoint(x: br.midX, y: br.midY),
                         anchor: .center
                     )
@@ -2182,9 +2266,9 @@ extension PatchCanvasView {
     /// wyśrodkowanie glifu niezależnie od metryk fontu systemowego. `highlighted` —
     /// podświetlenie podczas przytrzymania (patrz incDecPressGesture).
     private func drawIncDecButton(_ ctx: GraphicsContext, rect: CGRect, isPlus: Bool, highlighted: Bool = false) {
-        let bgColor: Color = highlighted ? UIColor.buttonPressed : UIColor.buttonNeutral
+        let bgColor: Color = highlighted ? theme.buttonPressed : theme.buttonNeutral
         PanelFace.raised(ctx, rect, cornerRadius: UIMetrics.buttonCornerRadius,
-                         fill: bgColor, border: .black.opacity(0.4), shaded: panelShading)
+                         fill: bgColor, border: .black.opacity(0.4), shaded: panelShading, theme: theme)
 
         let arm = min(rect.width, rect.height) * 0.5
         let cx = rect.midX, cy = rect.midY
@@ -2195,7 +2279,7 @@ extension PatchCanvasView {
             glyph.move(to: CGPoint(x: cx, y: cy - arm / 2))
             glyph.addLine(to: CGPoint(x: cx, y: cy + arm / 2))
         }
-        ctx.stroke(glyph, with: .color(UIColor.textLabel),
+        ctx.stroke(glyph, with: .color(theme.dimText(theme.textLabel)),
                    style: StrokeStyle(lineWidth: 0.8, lineCap: .round))
     }
 
@@ -2425,19 +2509,19 @@ extension PatchCanvasView {
                 // Cztery klatki atlasu Clavii odtwarzamy wektorowo tym samym
                 // rendererem, który zasila rozwiniętą listę selektora.
                 PanelFace.recessed(ctx, selRect, cornerRadius: 1.0,
-                                   fill: UIColor.lcdBackground, shaded: panelShading)
+                                   fill: theme.lcdBackground, shaded: panelShading, theme: theme)
                 drawPMDriverSelectorIcon(
                     ctx,
                     rect: selRect,
                     value: clampedVal,
-                    color: UIColor.lcdText,
+                    color: theme.lcdText,
                     accentColor: UIColor.pmDriverAccent,
                     fontSize: UIFont.lcdDisplay(boxHeight: selRect.height)
                 )
             } else if let label = g2ModeLabel(modeName: modeName, value: clampedVal) {
                 // Text-type selector (np. DelayRange) — renderuj LCD fontem
                 PanelFace.recessed(ctx, selRect, cornerRadius: 1.0,
-                                   fill: UIColor.lcdBackground, shaded: panelShading)
+                                   fill: theme.lcdBackground, shaded: panelShading, theme: theme)
                 let fontSize = UIFont.lcdDisplay(boxHeight: selRect.height)
                 drawLcdText(ctx, text: label, box: selRect, fontSize: fontSize)
             } else {
@@ -2445,7 +2529,7 @@ extension PatchCanvasView {
                 let waveInfoFunc = sel.imageCount == 8 ? 200 : sel.infoFunc
                 if isWavePartSelector(moduleTypeID: module.typeID, selector: sel) {
                     PanelFace.recessed(ctx, selRect, cornerRadius: 1.0,
-                                       fill: UIColor.lcdBackground, shaded: panelShading)
+                                       fill: theme.lcdBackground, shaded: panelShading, theme: theme)
                     let iconRect = selRect.insetBy(dx: 1, dy: 1)
                     // Ikony ZAWSZE wektorowo — bitmapa z Gen1 .txt służy nam tylko jako
                     // wzorzec kształtu (obrysowany w `drawLfoCWaveIcon`), nie jako obrazek
@@ -2456,27 +2540,27 @@ extension PatchCanvasView {
                         rect: iconRect,
                         moduleTypeID: module.typeID,
                         value: clampedVal,
-                        color: UIColor.lcdText
+                        color: theme.lcdText
                     )
                 } else if waveInfoFunc == 136 {
                     PanelFace.recessed(ctx, selRect, cornerRadius: 1.0,
-                                       fill: UIColor.lcdBackground, shaded: panelShading)
+                                       fill: theme.lcdBackground, shaded: panelShading, theme: theme)
                     let shapeType = (clampedVal + 1) % 4
                     // Wypełniony kształt nie ma obrysu, który mógłby wyjść poza pole,
                     // więc zostawiamy tylko tyle, ile zajmuje ramka ekranu (0.5pt).
                     // Poprzedni margines 1pt z każdej strony zjadał ~18% szerokości
                     // i ~33% wysokości pola — ikona wyglądała na zgubioną w ekranie.
                     drawEnvShapeIcon(ctx, rect: selRect.insetBy(dx: 0.5, dy: 0.5),
-                                     shapeType: shapeType, color: UIColor.lcdText, lw: 0.8,
+                                     shapeType: shapeType, color: theme.lcdText, lw: 0.8,
                                      solidFill: true)
                 } else {
                     // Pozostałe nieopisane selektory zachowują dotychczasowy,
                     // również wektorowy fallback — bez bitmap i bez udawania FlipFlopa.
                     PanelFace.recessed(ctx, selRect, cornerRadius: 1.0,
-                                       fill: UIColor.lcdBackground, shaded: panelShading)
+                                       fill: theme.lcdBackground, shaded: panelShading, theme: theme)
                     drawWaveIcon(ctx, rect: selRect.insetBy(dx: 2, dy: 2),
                                  infoFunc: waveInfoFunc, waveIndex: selIdx,
-                                 color: UIColor.lcdText, lw: 0.5)
+                                 color: theme.lcdText, lw: 0.5)
                 }
             }
         }
@@ -2507,7 +2591,7 @@ extension PatchCanvasView {
                          control: CGPoint(x: apexX + halfWidth, y: top))
         tab.addLine(to: CGPoint(x: apexX, y: top + height))
         tab.closeSubpath()
-        ctx.fill(tab, with: .color(.black.opacity(0.7)))
+        ctx.fill(tab, with: .color(theme.listMarker))
     }
 
     /// Wektorowe selektory schematów Logic Delay (3 tryby), FlipFlop (D/SR) i ClkDiv
@@ -2521,7 +2605,7 @@ extension PatchCanvasView {
         // Wklęsły jak pozostałe ekrany wyboru (`drawBVPartSelectors`).
         PanelFace.recessed(ctx, rect, cornerRadius: 1.0,
                            fill: logicSelectorBackgroundColor(moduleTypeID: moduleTypeID),
-                           shaded: panelShading)
+                           shaded: panelShading, theme: theme)
 
         let diagram = rect.insetBy(dx: 1.0, dy: 1.0)
         drawLogicSelectorDiagram(ctx, in: diagram, moduleTypeID: moduleTypeID, index: index)
@@ -2533,7 +2617,7 @@ extension PatchCanvasView {
     /// bliższym oglądzie referencji — wnętrze kwadratu na tym zrzucie jest ciemnozielone,
     /// nie czarne; tylko OTOCZENIE modułu (tło panelu) jest czarne.
     func logicSelectorBackgroundColor(moduleTypeID _: Int) -> Color {
-        UIColor.lcdBackground
+        theme.lcdBackground
     }
 
     /// Metryki wiersza selektora Gate (etykieta/symbol/tabela) dla danej wysokości —
@@ -2592,8 +2676,9 @@ extension PatchCanvasView {
     /// nie w punktach patcha — oraz opcjonalne podświetlenie pod kursorem).
     func drawLogicSelectorDiagram(_ ctx: GraphicsContext, in diagram: CGRect,
                                   moduleTypeID: Int, index: Int, lineWidthScale: CGFloat = 1.0,
-                                  color: Color = UIColor.lcdText)
+                                  color: Color? = nil)
     {
+        let color = color ?? theme.lcdText
         // Standardowa grubość linii — jak wszystkie inne wykresy/ikony ekranowe.
         let stroke = StrokeStyle(lineWidth: UIMetrics.graphLineWidth * lineWidthScale,
                                  lineCap: .square, lineJoin: .miter)
@@ -2665,10 +2750,10 @@ extension PatchCanvasView {
                                           lineCap: .square, lineJoin: .miter)
             ctx.stroke(pulsePath(yLow: topLow, yHigh: topHigh,
                                  rise: top.0, fall: top.1),
-                       with: .color(UIColor.lcdText.opacity(0.45)), style: inputStroke)
+                       with: .color(theme.lcdText.opacity(0.45)), style: inputStroke)
             ctx.stroke(pulsePath(yLow: bottomLow, yHigh: bottomHigh,
                                  rise: bottom.0, fall: bottom.1),
-                       with: .color(UIColor.lcdText), style: stroke)
+                       with: .color(theme.lcdText), style: stroke)
             return
         }
 
@@ -2715,10 +2800,10 @@ extension PatchCanvasView {
                                           lineCap: .square, lineJoin: .miter)
             ctx.stroke(squareWavePath(highRanges: clockRanges, yLow: topLow, yHigh: topHigh,
                                       openEnded: true),
-                       with: .color(UIColor.lcdText.opacity(0.45)), style: clockStroke)
+                       with: .color(theme.lcdText.opacity(0.45)), style: clockStroke)
             ctx.stroke(squareWavePath(highRanges: outputRanges, yLow: bottomLow, yHigh: bottomHigh,
                                       openEnded: true),
-                       with: .color(UIColor.lcdText), style: stroke)
+                       with: .color(theme.lcdText), style: stroke)
             return
         }
 
@@ -2908,9 +2993,9 @@ extension PatchCanvasView {
             let inputStroke = StrokeStyle(lineWidth: UIMetrics.graphLineWidth * 0.75 * lineWidthScale,
                                           lineCap: .square, lineJoin: .miter)
             ctx.stroke(edgeStepPath(risingEdge: index % 2 == 0),
-                       with: .color(UIColor.lcdText.opacity(0.45)), style: inputStroke)
+                       with: .color(theme.lcdText.opacity(0.45)), style: inputStroke)
             ctx.stroke(squareWavePath(highRanges: [(outputRise, outputFall)], yLow: bottomLow, yHigh: bottomHigh),
-                       with: .color(UIColor.lcdText), style: stroke)
+                       with: .color(theme.lcdText), style: stroke)
             return
         }
 
@@ -2920,8 +3005,8 @@ extension PatchCanvasView {
         let chipSize = diagram.height - chipMargin * 2
         let chip = CGRect(x: diagram.midX - chipSize / 2, y: diagram.minY + chipMargin,
                           width: chipSize, height: chipSize)
-        ctx.fill(Path(chip), with: .color(UIColor.lcdBackground))
-        ctx.stroke(Path(chip), with: .color(UIColor.lcdText), style: stroke)
+        ctx.fill(Path(chip), with: .color(theme.lcdBackground))
+        ctx.stroke(Path(chip), with: .color(theme.lcdText), style: stroke)
 
         var pins = Path()
         // Wysokości pinów liczone dokładnie tak samo jak prawdziwy przewód gniazda
@@ -2951,7 +3036,7 @@ extension PatchCanvasView {
         pins.addLine(to: CGPoint(x: diagram.maxX, y: upperY))
         pins.move(to: CGPoint(x: chip.maxX, y: lowerY))
         pins.addLine(to: CGPoint(x: diagram.maxX, y: lowerY))
-        ctx.stroke(pins, with: .color(UIColor.lcdText), style: stroke)
+        ctx.stroke(pins, with: .color(theme.lcdText), style: stroke)
 
         let labelSize = max(2.6, chip.height * 0.38)
         // Oba warianty (D/Clk i S/Clk) mają ten sam trójkąt zegara u dołu po lewej —
@@ -2965,7 +3050,7 @@ extension PatchCanvasView {
             ctx.draw(
                 Text(label)
                     .font(.system(size: size, weight: .medium))
-                    .foregroundColor(UIColor.lcdText),
+                    .foregroundColor(theme.lcdText),
                 at: point,
                 anchor: anchor
             )
@@ -2982,7 +3067,7 @@ extension PatchCanvasView {
         clockTriangle.addLine(to: CGPoint(x: chip.minX + labelInset, y: lowerY + triHeight / 2))
         clockTriangle.addLine(to: CGPoint(x: chip.minX + labelInset + triWidth, y: lowerY))
         clockTriangle.closeSubpath()
-        ctx.fill(clockTriangle, with: .color(UIColor.lcdText))
+        ctx.fill(clockTriangle, with: .color(theme.lcdText))
 
         // Prawa kolumna (oba Q) wyrównana ręcznie liczonym środkiem znaku, a nie kotwicą
         // .trailing — przy dwóch różnych rozmiarach fontu SwiftUI nie wyrównywało ich
@@ -3012,7 +3097,7 @@ extension PatchCanvasView {
         var qOverline = Path()
         qOverline.move(to: CGPoint(x: qGlyphCenterX - qBarWidth / 2, y: qBarY))
         qOverline.addLine(to: CGPoint(x: qGlyphCenterX + qBarWidth / 2, y: qBarY))
-        ctx.stroke(qOverline, with: .color(UIColor.lcdText),
+        ctx.stroke(qOverline, with: .color(theme.lcdText),
                    lineWidth: max(0.3, UIMetrics.graphLineWidth * 0.7 * lineWidthScale))
         drawChipLabel("Q", size: bottomQSize, at: CGPoint(x: qGlyphCenterX, y: qDrawY), anchor: .center)
     }
@@ -3060,7 +3145,7 @@ extension PatchCanvasView {
             let h = boxRect.height
             // Tło wyświetlacza: ciemnozielony LCD
             PanelFace.recessed(ctx, boxRect, cornerRadius: UIMetrics.buttonCornerRadius,
-                               fill: UIColor.lcdBackground, lineWidth: 0.4, shaded: panelShading)
+                               fill: theme.lcdBackground, lineWidth: 0.4, shaded: panelShading, theme: theme)
 
             // Napis liczy `G2ParameterText.fieldText` — ta sama reguła służy oknu
             // Parameter Pages i narzędziom, które opisują patch bez okna.
@@ -3102,9 +3187,10 @@ extension PatchCanvasView {
     /// liter, a nie tę żądaną.
     @discardableResult
     func drawLcdText(_ ctx: GraphicsContext, text: String, box: CGRect, fontSize: CGFloat,
-                     color: Color = UIColor.lcdText, preferredTracking: CGFloat? = nil,
+                     color: Color? = nil, preferredTracking: CGFloat? = nil,
                      centered: Bool = false, unitRatio: CGFloat = 1.0) -> CGFloat
     {
+        let color = color ?? theme.lcdText
         let fontName = "MatrixSansScreen-Regular"
         // Matrix Sans Screen: drobna korekta w dół, zmierzona piksel-po-pikselu.
         let yDescFix: CGFloat = fontSize * 0.013
@@ -3278,16 +3364,16 @@ extension PatchCanvasView {
     /// wartości (prawy klawisz): pozycja niewybrana jest szara, a wiersz listy rysuje
     /// się w skali canvasu, więc margines, promień, obrys i font muszą iść za zoomem.
     func drawPowerSizedLabelButton(_ ctx: GraphicsContext, in innerRect: CGRect, label: String,
-                                   fill: Color = UIColor.buttonActive,
-                                   textColor: Color = .white,
+                                   fill: Color? = nil,
+                                   textColor: Color? = nil,
                                    scale: CGFloat = 1)
     {
         let margin = UIMetrics.socketOuterMargin * scale
         let outerRect = innerRect.insetBy(dx: -margin, dy: -margin)
         let corner = UIMetrics.socketCornerRadius * scale + margin
         PanelFace.raised(ctx, outerRect, cornerRadius: corner,
-                         fill: fill, border: .black.opacity(0.4),
-                         lineWidth: 0.4 * scale, shaded: panelShading)
+                         fill: fill ?? theme.selectorFace ?? theme.buttonActive, border: .black.opacity(0.4),
+                         lineWidth: 0.4 * scale, shaded: panelShading, theme: theme)
         // Kerning ujemny ściąga znak +/− bliżej litery (para w pełnym rozstawie nie
         // mieści się w ~5.6pt boksie). Doliczany jest jednak także PO ostatnim znaku,
         // więc pudełko tekstu kończy się o `kerning` wcześniej niż same litery —
@@ -3299,7 +3385,7 @@ extension PatchCanvasView {
             Text(label)
                 .font(.system(size: UIFont.buttonLabel * scale, weight: .bold))
                 .kerning(kerning)
-                .foregroundColor(textColor),
+                .foregroundColor(textColor ?? theme.buttonText),
             at: CGPoint(x: innerRect.midX + kerning / 2, y: innerRect.midY),
             anchor: .center
         )

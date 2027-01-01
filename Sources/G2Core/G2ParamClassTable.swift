@@ -303,4 +303,35 @@ extension G2ParamClass {
         206: [127, 2, 1, 1, 127], // RndClkB
         208: [127, 127, 127, 127, 127, 2, 1], // RndPattern
     ]
+
+    /// Numery parametrów, których oryginał nie pozwala przypisać do morfu (bajt +0x0D opisu = 0).
+    static let notMorphable: [Int: Set<Int>] = [
+        24: [1], // LfoC
+        25: [9], // LfoShpA
+        26: [1], // LfoA
+        43: [1], // Constant
+        50: [2], // ConstSwT
+        57: [0, 2, 3], // Automate
+        62: [3], // Overdrive
+        84: [4], // EnvADR
+        108: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], // Vocoder
+        141: [0, 2], // CtrlSend
+        142: [1], // PCSend
+        143: [2], // NoteSend
+        146: [34], // SeqLev
+        147: [0, 1], // CtrlRcv
+        148: [0, 1], // NoteRcv
+        149: [0, 1, 2, 3, 4, 5], // NoteZone
+        150: [0, 1, 4], // Compress
+        152: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], // KeyQuant
+        156: [0], // NoteDet
+        157: [1], // LevConv
+        165: [0, 1], // DXRouter
+        180: [3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 17, 22], // Operator
+        188: [2], // ConstSwM
+        190: [5], // LfoB
+        199: [0], // MonoKey
+        200: [1], // RandomA
+        202: [1], // RandomB
+    ]
 }

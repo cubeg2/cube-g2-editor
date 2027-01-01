@@ -51,6 +51,40 @@ final class SequenceArpeggioTests: XCTestCase {
         XCTAssertEqual(steps([60, 67], .upDown, count: 5), [60, 67, 60, 67, 60])
     }
 
+    func testLeapingDirections() {
+        let chord = [60, 64, 67, 71]
+        XCTAssertEqual(steps(chord, .zigzag, count: 5), [60, 67, 64, 71, 67])
+        XCTAssertEqual(steps(chord, .zigzagDown, count: 5), [71, 64, 67, 60, 64])
+        XCTAssertEqual(steps(chord, .outsideIn, count: 4), [60, 71, 64, 67])
+        XCTAssertEqual(steps(chord, .insideOut, count: 4), [67, 64, 71, 60])
+        XCTAssertEqual(steps(chord, .lowBetween, count: 6), [60, 64, 60, 67, 60, 71])
+        XCTAssertEqual(steps(chord, .highBetween, count: 6), [60, 71, 64, 71, 67, 71])
+    }
+
+    func testEveryDirectionPlaysTheWholeChordInItsOwnWay() {
+        let ladder = [60, 64, 67, 72, 76, 79]
+        for direction in ArpeggioDirection.allCases where direction != .wander && direction != .random {
+            XCTAssertEqual(Set(steps([60, 64, 67], direction, octaves: 2, count: 32)), Set(ladder), direction.title)
+        }
+        XCTAssertEqual(Set(ArpeggioDirection.allCases.map { steps([60, 64, 67], $0, octaves: 2, count: 32) }).count, ArpeggioDirection.allCases.count)
+        XCTAssertEqual(Set(ArpeggioDirection.Group.allCases.flatMap(\.directions)), Set(ArpeggioDirection.allCases))
+        XCTAssertEqual(ArpeggioDirection.Group.allCases.flatMap(\.directions).count, ArpeggioDirection.allCases.count)
+        for direction in ArpeggioDirection.allCases {
+            XCTAssertEqual(steps([62], direction, count: 3), [62, 62, 62], direction.title)
+            XCTAssertEqual(Set(steps([62, 69], direction, count: 16)), [62, 69], direction.title)
+            XCTAssertEqual(steps([], direction), [], direction.title)
+        }
+    }
+
+    func testWanderGoesOneNoteAtATime() {
+        let ladder = [60, 64, 67, 72, 76, 79]
+        for seed in 1 ... 20 as ClosedRange<UInt64> {
+            let places = steps([60, 64, 67], .wander, octaves: 2, count: 32, seed: seed).compactMap(ladder.firstIndex)
+            XCTAssertEqual(places.count, 32)
+            XCTAssertTrue(zip(places, places.dropFirst()).allSatisfy { abs($0 - $1) == 1 }, "\(places)")
+        }
+    }
+
     func testOctavesStackTheChordUpwards() {
         XCTAssertEqual(steps([60, 64, 67], .up, octaves: 2, count: 7), [60, 64, 67, 72, 76, 79, 60])
         XCTAssertEqual(steps([60, 64, 67], .up, octaves: 9, count: 10).max(), 91) // three at most

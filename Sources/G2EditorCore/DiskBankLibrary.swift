@@ -219,7 +219,32 @@ public final class DiskBankLibrary {
     /// patchy z 2006 roku leży zwykle w jednym miejscu i nie przenosi się co sesję.
     public private(set) var folder: URL?
     public private(set) var items: [DiskBankItem] = [] {
-        didSet { if !installingPreparedTree { rebuildTree() } }
+        didSet {
+            listRevision += 1
+            searchIndex = nil
+            if !installingPreparedTree { rebuildTree() }
+        }
+    }
+
+    /// Wynik ostatniego szukania → `DiskBankSearch.swift`.
+    public private(set) var found: [DiskBankItem] = []
+    /// Szukanie, z którego jest `found`; nowe = nowa lista na ekranie, jak przy `FolderTree.settings`.
+    public private(set) var foundIdentity = FoundIdentity(query: "", settings: nil)
+
+    public struct FoundIdentity: Hashable, Sendable {
+        let query: String
+        let settings: TreeSettings?
+    }
+
+    /// Rośnie z każdą nową listą.
+    private(set) var listRevision = 0
+    @ObservationIgnored var searchIndex: DiskBankSearchIndex?
+
+    func show(_ result: [DiskBankItem], of request: SearchRequest) {
+        guard request.list == listRevision else { return }
+        let identity = FoundIdentity(query: request.query, settings: request.settings)
+        if foundIdentity != identity { foundIdentity = identity }
+        if found != result { found = result }
     }
 
     public private(set) var isScanning = false
@@ -231,6 +256,8 @@ public final class DiskBankLibrary {
     public static var scanCacheDirectory: URL?
 
     /// Lista z drzewem policzonym poza głównym wątkiem — `items` nie liczy go wtedy drugi raz.
+    /// Numer ostatnio zamówionego drzewa; starsze, które doliczy się później, przepada.
+    @ObservationIgnored private var treeRequest = 0
     @ObservationIgnored private var installingPreparedTree = false
 
     /// Plik podświetlony na liście — świeżo zapisany blok, żeby było widać, gdzie wylądował.
@@ -404,7 +431,7 @@ public final class DiskBankLibrary {
             message = items.isEmpty ? "No .pch2 or .prf2 files in this folder." : nil
         }
         // Zapamiętany podfolder mógł w międzyczasie zniknąć albo opustoszeć.
-        if !currentPath.isEmpty, fileCount(under: currentPath) == 0 {
+        if !currentPath.isEmpty, !items.contains(where: { ($0.relativeFolder + "/").hasPrefix(currentPath + "/") }) {
             currentPath = ""
         }
     }
@@ -429,6 +456,7 @@ public final class DiskBankLibrary {
         installingPreparedTree = false
         // W międzyczasie mógł się zmienić filtr albo kolejność — wtedy drzewo od nowa.
         if prepared.settings == treeSettings {
+            treeRequest += 1
             availableCategories = prepared.categories
             tree = prepared.tree
         } else {
@@ -733,51 +761,52 @@ public final class DiskBankLibrary {
     public nonisolated static func sorted(
         _ items: [DiskBankItem], by order: DiskBankSort, reversed: Bool = false
     ) -> [DiskBankItem] {
-        func byName(_ lhs: DiskBankItem, _ rhs: DiskBankItem) -> Bool {
-            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        arranged(items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },
+                 by: order, reversed: reversed)
+    }
+
+    /// To samo z listy, która już stoi po nazwie. Remis rozstrzyga wtedy miejsce na liście, bez porównywania nazw:
+    /// na 43 tysiącach plików to sekundy różnicy.
+    nonisolated static func arranged(
+        _ items: [DiskBankItem], by order: DiskBankSort, reversed: Bool = false
+    ) -> [DiskBankItem] {
+        /// Pozycje bez klucza stoją na końcu w OBU kierunkach.
+        func byKey(_ key: (DiskBankItem) -> (some Comparable)?) -> [DiskBankItem] {
+            let keyed = items.enumerated().map { (key: key($0.element), place: $0.offset) }
+            return keyed.sorted { lhs, rhs in
+                switch (lhs.key, rhs.key) {
+                case let (left?, right?): left != right ? (left < right) != reversed : lhs.place < rhs.place
+                case (.some, nil): true
+                case (nil, .some): false
+                case (nil, nil): lhs.place < rhs.place
+                }
+            }.map { items[$0.place] }
+        }
+        /// Miejsce każdej nazwy (tagu, kategorii) w kolejności alfabetycznej.
+        func ranks(_ names: [String]) -> [String: Int] {
+            let ordered = Set(names).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            return Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element, $0.offset) })
         }
         switch order {
         case .name:
-            return reversed ? items.sorted { byName($1, $0) } : items.sorted(by: byName)
+            return reversed ? items.reversed() : items
         case .date:
-            return items.sorted {
-                $0.modified != $1.modified ? ($0.modified > $1.modified) != reversed : byName($0, $1)
-            }
+            return byKey { -$0.modified.timeIntervalSinceReferenceDate }
         case .size:
-            return items.sorted { $0.size != $1.size ? ($0.size > $1.size) != reversed : byName($0, $1) }
-        case .tags:
-            /// Bez tagu = za tęczą w OBU kierunkach — odwrócona jest tylko tęcza; w obrębie
-            /// koloru remis rozstrzyga nazwa tagu, potem pliku.
-            func key(_ item: DiskBankItem) -> (Int, String) {
-                guard let tag = item.tags.first else { return (Int.max, "") }
-                return (tag.rainbowRank, tag.name)
-            }
-            return items.sorted {
-                let (lhs, rhs) = (key($0), key($1))
-                if lhs.0 != rhs.0 {
-                    if lhs.0 == Int.max || rhs.0 == Int.max { return lhs.0 < rhs.0 }
-                    return (lhs.0 < rhs.0) != reversed
-                }
-                let names = lhs.1.localizedStandardCompare(rhs.1)
-                return names != .orderedSame ? names == .orderedAscending : byName($0, $1)
-            }
+            return byKey { -$0.size }
         case .kind:
-            return items.sorted {
-                $0.isPerformance != $1.isPerformance ? ($1.isPerformance != reversed) : byName($0, $1)
-            }
+            return byKey { $0.isPerformance ? 1 : 0 }
         case .category:
-            /// Jak tagi: bez kategorii na końcu w OBU kierunkach, remis po nazwie pliku.
-            func key(_ item: DiskBankItem) -> String? {
-                item.category > 0 ? G2PatchCategory.name(item.category) : nil
-            }
-            return items.sorted {
-                switch (key($0), key($1)) {
-                case let (lhs?, rhs?):
-                    let order = lhs.localizedStandardCompare(rhs)
-                    return order != .orderedSame ? (order == .orderedAscending) != reversed : byName($0, $1)
-                case (.some, nil): return true
-                case (nil, .some): return false
-                case (nil, nil): return byName($0, $1)
+            let ranks = ranks(Set(items.map(\.category)).filter { $0 > 0 }.map(G2PatchCategory.name))
+            return byKey { $0.category > 0 ? ranks[G2PatchCategory.name($0.category)] : nil }
+        case .tags:
+            // Odwrócona jest tylko tęcza; w obrębie koloru rozstrzyga nazwa tagu, potem pliku.
+            let ranks = ranks(items.compactMap(\.tags.first?.name))
+            let count = ranks.count + 1
+            return byKey { item in
+                item.tags.first.map { tag in
+                    let name = ranks[tag.name] ?? 0
+                    return tag.rainbowRank * count + (reversed ? count - 1 - name : name)
                 }
             }
         }
@@ -796,14 +825,28 @@ public final class DiskBankLibrary {
     /// filtrowało i sortowało wszystko od nowa — SwiftUI woła to przy KAŻDYM
     /// przerysowaniu panelu, więc koszt mnożył się przez liczbę folderów. Zmierzone na
     /// 20 000 plików: 221 ms na przerysowanie, czyli kółeczko bez końca → #103.
-    private struct FolderTree: Sendable {
+    public struct FolderTree: Sendable {
         var children: [String: [String]] = [:]
         var files: [String: [DiskBankItem]] = [:]
         var counts: [String: Int] = [:]
+        /// Filtr i kolejność, z którymi drzewo powstało. Lista na ekranie powstaje z nimi od nowa (`.id`): SwiftUI
+        /// przestawia i usuwa wiersze po jednym, a w folderze z 17 tysiącami plików zmiana kolejności zawieszała
+        /// przez to edytor (2026-12-31).
+        public fileprivate(set) var settings: TreeSettings?
+
+        /// Podfoldery leżące BEZPOŚREDNIO w `path`, po nazwie.
+        public func subfolders(of path: String) -> [String] {
+            children[path] ?? []
+        }
+
+        /// Pliki leżące BEZPOŚREDNIO w `path` — bez tych z podfolderów, w bieżącej kolejności.
+        public func files(in path: String) -> [DiskBankItem] {
+            files[path] ?? []
+        }
     }
 
     /// To, od czego zależy drzewo poza samymi plikami: filtr i kolejność.
-    private struct TreeSettings: Sendable, Equatable {
+    public struct TreeSettings: Sendable, Hashable {
         var showsPatches: Bool
         var showsPerformances: Bool
         var categoryFilter: Int?
@@ -816,12 +859,12 @@ public final class DiskBankLibrary {
         }
     }
 
-    private var treeSettings: TreeSettings {
+    var treeSettings: TreeSettings {
         TreeSettings(showsPatches: showsPatches, showsPerformances: showsPerformances,
                      categoryFilter: categoryFilter, sortOrder: sortOrder, sortReversed: sortReversed)
     }
 
-    private var tree = FolderTree()
+    public private(set) var tree = FolderTree()
 
     /// Ścieżka i wszystkie jej nadrzędne, od katalogu głównego: `A/B` → `["", "A", "A/B"]`.
     private nonisolated static func ancestry(of path: String) -> [String] {
@@ -835,8 +878,24 @@ public final class DiskBankLibrary {
         return result
     }
 
+    /// Od tylu plików drzewo liczy się w tle, a do tego czasu widać poprzednie: dla biblioteki Kuby (83 tysiące)
+    /// to ponad pół sekundy przy każdej zmianie kolejności, filtra, nazwy i tagu (2026-12-31).
+    private nonisolated static let largeLibrary = 5000
+
     private func rebuildTree() {
-        (tree, availableCategories) = Self.buildTree(items, settings: treeSettings)
+        treeRequest += 1
+        guard items.count >= Self.largeLibrary else {
+            (tree, availableCategories) = Self.buildTree(items, settings: treeSettings)
+            return
+        }
+        let (items, settings, request) = (items, treeSettings, treeRequest)
+        Task { [weak self] in
+            let built = await Task.detached(priority: .userInitiated) {
+                Self.buildTree(items, settings: settings)
+            }.value
+            guard let self, treeRequest == request else { return }
+            (tree, availableCategories) = built
+        }
     }
 
     /// Drzewo folderów i kategorie z listy — bez stanu, więc skan liczy je w tle.
@@ -844,6 +903,7 @@ public final class DiskBankLibrary {
                                               settings: TreeSettings) -> (FolderTree, [Int])
     {
         var tree = FolderTree()
+        tree.settings = settings
         var children: [String: Set<String>] = [:]
         let categories = Set(items.map(\.category)).filter { $0 > 0 }.sorted {
             G2PatchCategory.name($0).localizedStandardCompare(G2PatchCategory.name($1)) == .orderedAscending
@@ -875,20 +935,18 @@ public final class DiskBankLibrary {
             switch (settings.sortOrder, settings.sortReversed) {
             case (.name, false): break
             case (.name, true): tree.files[folder] = files.reversed()
-            default: tree.files[folder] = sorted(files, by: settings.sortOrder, reversed: settings.sortReversed)
+            default: tree.files[folder] = arranged(files, by: settings.sortOrder, reversed: settings.sortReversed)
             }
         }
         return (tree, categories)
     }
 
-    /// Podfoldery leżące BEZPOŚREDNIO w `path`, po nazwie.
     public func subfolders(of path: String) -> [String] {
-        tree.children[path] ?? []
+        tree.subfolders(of: path)
     }
 
-    /// Pliki leżące BEZPOŚREDNIO w `path` — bez tych z podfolderów, w bieżącej kolejności.
     public func files(in path: String) -> [DiskBankItem] {
-        tree.files[path] ?? []
+        tree.files(in: path)
     }
 
     /// Ile plików leży w `path` i we wszystkim pod nim — liczba przy nazwie folderu,
@@ -902,25 +960,6 @@ public final class DiskBankLibrary {
         guard !path.isEmpty else { return nil }
         guard let slash = path.lastIndex(of: "/") else { return "" }
         return String(path[path.startIndex ..< slash])
-    }
-
-    /// Filtr po nazwie, folderze, nazwie tagu i angielskiej nazwie jego koloru (tę widać
-    /// w menu, nawet gdy w pliku tag nazywa się „Czerwony") — bez rozróżniania wielkości
-    /// liter i znaków diakrytycznych. Wynik w bieżącej kolejności.
-    public func items(matching query: String) -> [DiskBankItem] {
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        let settings = treeSettings
-        let shown = items.filter(settings.passes)
-        guard !trimmed.isEmpty else { return Self.sorted(shown, by: sortOrder, reversed: sortReversed) }
-        return Self.sorted(shown.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmed)
-                || $0.relativeFolder.localizedCaseInsensitiveContains(trimmed)
-                || $0.tags.contains {
-                    $0.name.localizedCaseInsensitiveContains(trimmed)
-                        || $0.colorName.localizedCaseInsensitiveContains(trimmed)
-                }
-                || ($0.category > 0 && G2PatchCategory.name($0.category).localizedCaseInsensitiveContains(trimmed))
-        }, by: sortOrder, reversed: sortReversed)
     }
 }
 

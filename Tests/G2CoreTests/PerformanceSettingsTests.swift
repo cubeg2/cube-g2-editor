@@ -383,6 +383,29 @@ final class PerformanceSettingsTests: XCTestCase {
         XCTAssertEqual(reparsed.section, section, "sekcja wraca w tej samej postaci")
     }
 
+    /// Nazwy slotów są zmiennej długości, więc nagłówek musi nieść długość NOWEJ treści.
+    /// Ze starą długością Nord dostawał uszkodzoną sekcję, a następna — przepisywana już
+    /// z niej — nie powstawała wcale: zakresy klawiszy i Hold przestawały dochodzić.
+    func testPerformanceHeaderSectionLengthFollowsTheSlotNames() throws {
+        let original = performanceSection()
+        var settings = try XCTUnwrap(PatchParser.parseFile(data: performanceFile()).performance)
+        for name in ["A", "Sixteen chars ok"] {
+            for index in settings.slots.indices {
+                settings.slots[index].name = name
+            }
+            let section = try XCTUnwrap(PatchParser.performanceHeaderSection(
+                originalSection: original, performance: settings
+            ))
+            XCTAssertEqual(Int(section[1]) << 8 | Int(section[2]), section.count - 3)
+
+            settings.slots[0].keyRangeLow += 1
+            let again = try XCTUnwrap(PatchParser.performanceHeaderSection(
+                originalSection: section, performance: settings
+            ), "z wysłanej sekcji powstaje następna")
+            XCTAssertEqual(again.count, section.count)
+        }
+    }
+
     /// Sekcja innego typu (albo obcięta) nie daje się przepisać — wtedy lepiej nie wysłać
     /// nic, niż wysłać do Norda zgadywane bajty.
     func testPerformanceHeaderSectionRefusesAnythingButSectionEleven() {

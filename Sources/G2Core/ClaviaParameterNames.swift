@@ -8,9 +8,10 @@
 // ze źródła `reference/nord_g2_editor/Gen1/Bin/ModuleDef.xml`. Nie edytuj ręcznie.
 //
 // Moduł 35 (Driver) ma wpis nadpisany ręcznie: XML podaje Embouch/Stiffn
-// w odwrotnej kolejności niż panel, a kanwa rysuje z panelu. Poprawiona jest
-// też literówka Clavii „Course" → „Coarse" (moduł 56). Szczegóły w
-// [[Docs/ui/parameter-pages]].
+// w odwrotnej kolejności niż panel, a kanwa rysuje z panelu. Tak samo moduł 106
+// (OscNoise): XML ma zamienione Width i WidthMod, nazwy są z wyświetlacza G2.
+// Poprawiona jest też literówka Clavii „Course" → „Coarse" (moduł 56).
+// Szczegóły w [[Docs/ui/parameter-pages]].
 
 import Foundation
 
@@ -208,7 +209,7 @@ public enum ClaviaParameterNames {
         ],
         103: ["Freq", "Gain", "BandWidth", "On/OFF", "Level"], // EqPeak
         105: ["Val"], // ValSw2-1
-        106: ["Coarse", "Fine", "KBT", "Pitch M", "Tune Md", "Width", "WidthMod", "On/OFF"], // OscNoise
+        106: ["Coarse", "Fine", "KBT", "Pitch M", "Tune Md", "Width M", "Width", "On/OFF"], // OscNoise
         108: [ // Vocoder
             "BandSel_01",
             "BandSel_02",

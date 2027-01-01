@@ -21,6 +21,13 @@ final class DSPVoiceAllocationTests: XCTestCase {
         XCTAssertEqual(result.dsps.flatMap { $0 }.count, 8 + 1 + 4 + 1 + 4)
     }
 
+    /// Cztery prawie darmowe sloty po 32 głosy: zestawów do przejrzenia jest tu najwięcej, a okno DSP Load liczy je
+    /// na głównym wątku (pół sekundy w wersji debug, 2026-12-31).
+    func testManyLightVoicesAllFit() {
+        let requests = (0 ..< 4).map { request(32, voiceRed: $0 + 1, fxRed: 10) }
+        XCTAssertEqual(DSPVoiceAllocation(requests: requests, dspCount: 8).voices, [32, 32, 32, 32])
+    }
+
     /// Głos zjada ponad połowę procesora, więc na każdym mieści się jeden.
     func testVoicesAreCutToWhatTheProcessorsHold() {
         let requests = [request(6, voiceRed: 700)]
@@ -75,19 +82,28 @@ final class DSPVoiceAllocationFirmwareTests: XCTestCase {
         return DSPVoiceAllocation(requests: requests, dspCount: dspCount).voices
     }
 
+    // `try voices(…)` stoi przed asercją: `XCTSkip` rzucony wewnątrz `XCTAssertEqual`
+    // XCTest liczy jako błąd, nie jako pominięcie.
+
     /// Bez karty slot A traci trzy z dziewięciu głosów, a slot D milczy.
     func testRadiolarianMatchesTheFirmware() throws {
-        XCTAssertEqual(try voices("NORD Wybrane/Ambient/Radiolarian.prf2", dspCount: 4), [6, 1, 1, 0])
-        XCTAssertEqual(try voices("NORD Wybrane/Ambient/Radiolarian.prf2", dspCount: 8), [9, 1, 1, 1])
+        let voices1 = try voices("NORD Wybrane/Ambient/Radiolarian.prf2", dspCount: 4)
+        let voices2 = try voices("NORD Wybrane/Ambient/Radiolarian.prf2", dspCount: 8)
+        XCTAssertEqual(voices1, [6, 1, 1, 0])
+        XCTAssertEqual(voices2, [9, 1, 1, 1])
     }
 
     func testWavetablePadMatchesTheFirmware() throws {
-        XCTAssertEqual(try voices("NORDD G2 - OK/Synth/WTabXShapeSyn_TK.prf2", dspCount: 4), [3, 0, 0, 0])
-        XCTAssertEqual(try voices("NORDD G2 - OK/Synth/WTabXShapeSyn_TK.prf2", dspCount: 8), [7, 0, 0, 0])
+        let voices1 = try voices("NORDD G2 - OK/Synth/WTabXShapeSyn_TK.prf2", dspCount: 4)
+        let voices2 = try voices("NORDD G2 - OK/Synth/WTabXShapeSyn_TK.prf2", dspCount: 8)
+        XCTAssertEqual(voices1, [3, 0, 0, 0])
+        XCTAssertEqual(voices2, [7, 0, 0, 0])
     }
 
     func testFactoryPerformanceMatchesTheFirmware() throws {
-        XCTAssertEqual(try voices("NORDD G2 - OK/Performances/04-013-001.prf2", dspCount: 4), [1, 1, 0, 0])
-        XCTAssertEqual(try voices("NORDD G2 - OK/Performances/05-004-001.prf2", dspCount: 4), [1, 1, 0, 1])
+        let voices1 = try voices("NORDD G2 - OK/Performances/04-013-001.prf2", dspCount: 4)
+        let voices2 = try voices("NORDD G2 - OK/Performances/05-004-001.prf2", dspCount: 4)
+        XCTAssertEqual(voices1, [1, 1, 0, 0])
+        XCTAssertEqual(voices2, [1, 1, 0, 1])
     }
 }

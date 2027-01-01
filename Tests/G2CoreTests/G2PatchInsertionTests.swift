@@ -259,4 +259,39 @@ final class G2PatchInsertionTests: XCTestCase {
         XCTAssertEqual(placed[5], [1, osc + op + 1], "group layout is kept")
         XCTAssertEqual(placed[3], [0, osc + op + Self.height(126)])
     }
+
+    // MARK: - Nachodzące moduły z pliku (CubeSpore Crisis, 2026-12-12)
+
+    func testRemoveOverlapsPushesOverlappingModulesDownInColumnOrder() {
+        let osc = Self.height(7)
+        var patch = G2Patch()
+        patch.voiceModules = [
+            module(1, typeID: 7, row: 0),
+            module(2, typeID: 126, row: osc - 1), // Name na dolnym rzędzie OscB
+            module(3, typeID: 7, row: osc), // OscB pod nim — teraz zachodzi na Name
+            module(4, typeID: 7, row: 1, column: 1), // inna kolumna, bez kolizji
+        ]
+
+        XCTAssertTrue(patch.removeOverlaps())
+
+        let rows = Dictionary(uniqueKeysWithValues: patch.voiceModules.map { ($0.id, $0.row) })
+        XCTAssertEqual(rows[1], 0)
+        XCTAssertEqual(rows[2], osc)
+        XCTAssertEqual(rows[3], osc + Self.height(126))
+        XCTAssertEqual(rows[4], 1)
+        XCTAssertEqual(patch.voiceModules.map(\.id), [1, 2, 3, 4], "file order is kept")
+    }
+
+    func testRemoveOverlapsLeavesCleanLayoutAndGapsAlone() {
+        var patch = G2Patch()
+        patch.fxModules = [module(1, typeID: 7, row: 0), module(2, typeID: 126, row: Self.height(7) + 3)]
+        patch.fxModules = patch.fxModules.map { var module = $0
+            module.area = .fx
+            return module
+        }
+        let before = patch.fxModules
+
+        XCTAssertFalse(patch.removeOverlaps())
+        XCTAssertEqual(patch.fxModules, before)
+    }
 }

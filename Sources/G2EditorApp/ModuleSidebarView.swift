@@ -13,6 +13,7 @@
 //
 // Drag & Drop: każdy wiersz modułu jest przeciągalny (ModuleDragItem).
 //   Drag preview i hover = podgląd modułu z ModulePreviewCache.
+// Ikonka „i" = dymki z opisem modułu (ModuleDescriptionTip), prawy przycisk = instrukcja G2.
 // Podwójny klik = dodaj moduł na domyślnej pozycji (kolumna 0, dół).
 // Przycisk serca = dodaj/usuń z ulubionych (persisted via AppStorage).
 //
@@ -34,6 +35,48 @@ extension EnvironmentValues {
     var canvasZoom: CGFloat {
         get { self[CanvasZoomKey.self] }
         set { self[CanvasZoomKey.self] = newValue }
+    }
+}
+
+// MARK: - Environment: canvasTheme
+
+/// Wygląd kanwy (Settings ▸ Display) dla wierszy i nagłówków biblioteki.
+private struct CanvasThemeKey: EnvironmentKey {
+    static let defaultValue = CanvasTheme.classic
+}
+
+private extension EnvironmentValues {
+    var canvasTheme: CanvasTheme {
+        get { self[CanvasThemeKey.self] }
+        set { self[CanvasThemeKey.self] = newValue }
+    }
+}
+
+private extension CanvasTheme {
+    /// Tło pod modułami grupy: w Classic pełny kolor grupy, w ciemnych wyglądach jego ślad.
+    func groupBackground(_ group: Color) -> Color {
+        look.isLight ? group : mixed(group, 0.16)
+    }
+
+    /// Pasek z nazwą grupy: jeden kolor od lewej do prawej, który przy górnej krawędzi
+    /// łagodnie ciemnieje (decyzja Kuby 2026-12-30: bez skosu, w każdym wyglądzie).
+    func groupHeader(_ group: Color, hovered: Bool) -> some View {
+        let classic = look.isLight
+        let shade = classic ? Color.black.opacity(0.45) : groupBackground(group)
+        return ZStack {
+            classic ? group : mixed(group, hovered ? 0.85 : 0.70)
+            LinearGradient(stops: [
+                .init(color: shade, location: 0),
+                .init(color: shade.opacity(0.84), location: 0.08),
+                .init(color: shade.opacity(0.16), location: 0.22),
+                .init(color: shade.opacity(0), location: 0.30),
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    /// Ciemna biblioteka zostaje ciemna także przy jasnym edytorze; napisy idą za jej tłem.
+    var libraryScheme: ColorScheme? {
+        libraryBackground.map { 299 * Int($0.red) + 587 * Int($0.green) + 114 * Int($0.blue) > 140_000 ? .light : .dark }
     }
 }
 
@@ -167,8 +210,10 @@ struct ModuleSidebarView: View {
     /// Zoom czytany z env — SwiftUI re-renderuje body gdy canvasZoom się zmienia,
     /// co propaguje aktualną wartość jako prop do wszystkich SidebarModuleRow.
     @Environment(\.canvasZoom) private var zoom
+    @Environment(\.colorScheme) private var systemScheme
 
     @AppStorage("g2_favorites") private var favoritesRaw: String = ""
+    @StoredCanvasTheme private var theme
 
     @State private var search: String = ""
     /// Rozwinięte kategorie i ulubione wracają po ponownym uruchomieniu takie, jak
@@ -185,6 +230,8 @@ struct ModuleSidebarView: View {
     /// jest tylko jedna. Przeciągany moduł trzyma ją otwartą do upuszczenia (prośba 2026-09-28).
     @AppStorage("g2_sidebar_auto_collapse") private var autoCollapse = true
     @State private var headerFrames = HeaderFramesBox()
+    /// Dymki z opisem modułu po najechaniu; na początku wyłączone.
+    @AppStorage(ModuleTipPanel.enabledKey) private var showDescriptions = false
 
     private static let scrollSpace = "moduleSidebarScroll"
 
@@ -269,7 +316,9 @@ struct ModuleSidebarView: View {
             }
         }
         .frame(width: viewMode == .visual ? PanelController.Panel.drawerWidth : 190)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(theme.libraryBackground?.solid ?? Color(nsColor: .windowBackgroundColor))
+        .environment(\.canvasTheme, theme)
+        .environment(\.colorScheme, theme.libraryScheme ?? systemScheme)
         .onChange(of: expandedCategories) { _, expanded in
             UserDefaults.standard.set(expanded.sorted().joined(separator: "|"), forKey: Self.expandedKey)
         }
@@ -408,7 +457,7 @@ struct ModuleSidebarView: View {
             SidebarSectionHeader(
                 title: "Favorites",
                 isExpanded: $favExpanded,
-                accentColor: .black
+                accentColor: theme.look.isLight ? .black : Color(white: 0.40)
             )
             if favExpanded {
                 ForEach(defs, id: \.id) { def in
@@ -440,7 +489,7 @@ struct ModuleSidebarView: View {
                     SidebarSectionHeader(
                         title: cat,
                         isExpanded: isExpanded,
-                        accentColor: categoryColor(cat),
+                        accentColor: ModuleBrowserPalette.color(cat),
                         alwaysAccented: true
                     )
                     .background(GeometryReader { geo in
@@ -459,7 +508,7 @@ struct ModuleSidebarView: View {
                                         ? 4 : 0)
                             }
                         }
-                        .background(viewMode == .visual ? categoryColor(cat) : Color.clear)
+                        .background(viewMode == .visual ? theme.groupBackground(ModuleBrowserPalette.color(cat)) : Color.clear)
                     }
                 }
                 .background {
@@ -478,10 +527,12 @@ struct ModuleSidebarView: View {
     // MARK: - Footer
 
     private var footer: some View {
-        HStack(spacing: 6) {
+        // Wąski widok listy: ciaśniej, żeby napis i cztery ikonki stały w jednym rzędzie.
+        HStack(spacing: viewMode == .visual ? 6 : 4) {
             Text("\(ModuleDatabase.all.count) modules")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
+                .fixedSize()
 
             Spacer()
 
@@ -538,34 +589,22 @@ struct ModuleSidebarView: View {
             .help(expandedCategories.count == allCategories.count
                 ? "Collapse all categories"
                 : "Expand all categories")
+
+            Divider().frame(height: 12)
+
+            // Dymki z krótkim opisem modułu — włącz/wyłącz
+            Button { showDescriptions.toggle() } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(showDescriptions ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(showDescriptions
+                ? "Descriptions on — point at a module to see what it does"
+                : "Descriptions off — click to see what a module does when you point at it")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-    }
-
-    // MARK: - Category colors
-
-    private func categoryColor(_ cat: String) -> Color {
-        switch cat {
-        case "In/Out": Color(red: 0.392, green: 0.392, blue: 0.392)
-        case "Note": Color(red: 0.549, green: 0.008, blue: 0.992)
-        case "Osc": Color(red: 0.792, green: 0.000, blue: 0.000)
-        case "LFO": Color(red: 0.000, green: 0.000, blue: 0.792)
-        case "Rnd": Color(red: 0.000, green: 0.588, blue: 0.902)
-        case "Env": Color(red: 0.000, green: 0.733, blue: 0.733)
-        case "Filter": Color(red: 0.000, green: 0.510, blue: 0.518)
-        case "FX": Color(red: 0.918, green: 0.392, blue: 0.690)
-        case "Delay": Color(red: 0.514, green: 0.349, blue: 1.000)
-        case "Shaper": Color(red: 0.808, green: 0.443, blue: 0.451)
-        case "Level": Color(red: 0.251, green: 0.627, blue: 0.000)
-        case "Mixer": Color(red: 1.000, green: 0.502, blue: 0.251)
-        case "Switch": Color(red: 0.400, green: 0.851, blue: 1.000)
-        case "Logic": Color(red: 0.961, green: 0.918, blue: 0.004)
-        case "Seq": Color(red: 0.996, green: 0.812, blue: 0.255)
-        case "MIDI": Color(red: 0.753, green: 0.502, blue: 0.000)
-        case "PM": Color(red: 0.200, green: 0.600, blue: 0.400)
-        default: .secondary
-        }
     }
 }
 
@@ -593,23 +632,6 @@ private struct ScrollbarFlush: NSViewRepresentable {
     func updateNSView(_: NSView, context _: Context) {}
 }
 
-// MARK: - Text outline helper
-
-private extension View {
-    /// Symuluje outline tekstu przez 8 kierunkowych cieni z radius=0.
-    func textOutline(color: Color, width: CGFloat = 0.6) -> some View {
-        self
-            .shadow(color: color, radius: 0, x: -width, y: -width)
-            .shadow(color: color, radius: 0, x: width, y: -width)
-            .shadow(color: color, radius: 0, x: -width, y: width)
-            .shadow(color: color, radius: 0, x: width, y: width)
-            .shadow(color: color, radius: 0, x: 0, y: -width)
-            .shadow(color: color, radius: 0, x: 0, y: width)
-            .shadow(color: color, radius: 0, x: -width, y: 0)
-            .shadow(color: color, radius: 0, x: width, y: 0)
-    }
-}
-
 // MARK: - Section Header
 
 struct SidebarSectionHeader: View {
@@ -621,9 +643,29 @@ struct SidebarSectionHeader: View {
     var onClear: (() -> Void)?
 
     @State private var hovered = false
+    @Environment(\.canvasTheme) private var theme
 
     private var hasAccentBackground: Bool {
         isExpanded || alwaysAccented
+    }
+
+    private static let fontSize: CGFloat = 12
+    private static let sidePadding: CGFloat = 8
+    /// Szerokość strzałki z odstępem — od niej zaczyna się nazwa.
+    private static let titleIndent: CGFloat = 15
+
+    /// Napis i strzałka na pasku. Czysta biel na ciemnym tle za bardzo się wybijała.
+    private var titleColor: Color {
+        theme.look.isLight ? .white : Color(red: 0.80, green: 0.82, blue: 0.86)
+    }
+
+    @ViewBuilder
+    private var headerBackground: some View {
+        if !hasAccentBackground {
+            Color.secondary.opacity(hovered ? 0.10 : 0.06)
+        } else {
+            theme.groupHeader(accentColor, hovered: hovered)
+        }
     }
 
     var body: some View {
@@ -631,17 +673,18 @@ struct SidebarSectionHeader: View {
             if canCollapse {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(hasAccentBackground ? .white : accentColor)
+                    .foregroundStyle(hasAccentBackground ? titleColor : accentColor)
                     .frame(width: 10)
                     .animation(.easeInOut(duration: 0.15), value: isExpanded)
             } else {
-                Spacer().frame(width: 15)
+                Spacer().frame(width: Self.titleIndent)
             }
 
             Text(title)
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(hasAccentBackground ? .white : .primary)
-                .textOutline(color: hasAccentBackground ? .black.opacity(0.75) : .clear)
+                .font(.system(size: Self.fontSize, weight: .bold))
+                .foregroundStyle(hasAccentBackground ? titleColor : .primary)
+                // Lekki cień zamiast obwódki: białe litery mają być czytelne na jasnych paskach.
+                .shadow(color: hasAccentBackground ? .black.opacity(0.4) : .clear, radius: 1, y: 0.5)
 
             Spacer()
 
@@ -659,9 +702,9 @@ struct SidebarSectionHeader: View {
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, Self.sidePadding)
         .padding(.vertical, 5)
-        .background(hasAccentBackground ? accentColor : Color.secondary.opacity(hovered ? 0.10 : 0.06))
+        .background { headerBackground }
         .contentShape(Rectangle())
         .onTapGesture {
             guard canCollapse else { return }
@@ -736,9 +779,17 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         guard !ImmediateDragNSView.anyDragging, !ImmediateDragNSView.isScrolling else { return }
         onHover?(true)
         if showHoverPreview { showHoverPanel(mouseInWindow: event.locationInWindow) }
+        scheduleTip()
+    }
+
+    /// Dymek z opisem (ikonka „i"); w widoku listy staje przy podglądzie modułu.
+    private func scheduleTip() {
+        ModuleTipPanel.schedule(typeID: typeID, from: self) { ImmediateDragNSView.sharedHoverPanel }
     }
 
     override func mouseMoved(with event: NSEvent) {
+        // Po scrollu wiersz sam podjeżdża pod kursor i `mouseEntered` jest zablokowane.
+        if !ImmediateDragNSView.anyDragging, !ImmediateDragNSView.isScrolling { scheduleTip() }
         guard showHoverPreview, ImmediateDragNSView.sharedHoverPanel != nil else { return }
         updateHoverPanelPosition(mouseInWindow: event.locationInWindow)
     }
@@ -747,12 +798,38 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         guard !ImmediateDragNSView.anyDragging else { return }
         onHover?(false)
         hideHoverPanel()
+        ModuleTipPanel.hide(ifOwnedBy: self)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { ModuleTipPanel.hide(ifOwnedBy: self) }
+    }
+
+    // MARK: Manual
+
+    override func menu(for _: NSEvent) -> NSMenu? {
+        hideHoverPanel()
+        ModuleTipPanel.hide()
+        guard let module = ModuleDatabase.module(id: typeID) else { return nil }
+        let menu = NSMenu()
+        guard let title = G2Manual.shared.menuTitle(for: module) else {
+            menu.addItem(withTitle: "Not in the G2 Manual", action: nil, keyEquivalent: "")
+            return menu
+        }
+        // Cel jest wspólny, nie ten widok: wiersz może zniknąć (zwinięta kategoria), gdy menu jest otwarte.
+        let item = NSMenuItem(title: title, action: #selector(ManualMenuTarget.open(_:)), keyEquivalent: "")
+        item.target = ManualMenuTarget.shared
+        item.tag = typeID
+        menu.addItem(item)
+        return menu
     }
 
     override func scrollWheel(with event: NSEvent) {
         // Scroll: ukryj panel i zablokuj mouseEntered przez 0.3s (czas animacji scrollu).
         // Bez blokady: nowe wiersze scrollujące pod kursor odpalaJą mouseEntered → mnożą panele.
         ImmediateDragNSView.hideSharedHoverPanel()
+        ModuleTipPanel.hide()
         ImmediateDragNSView.isScrolling = true
         ImmediateDragNSView.scrollResetWork?.cancel()
         let work = DispatchWorkItem { ImmediateDragNSView.isScrolling = false }
@@ -795,6 +872,7 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         let screenMouse = window?.convertPoint(toScreen: mouseInWindow) ?? NSEvent.mouseLocation
         // Lewy górny róg panelu = pozycja kursora (NSScreen: y=0 u dołu → odejmij wysokość)
         panel.setFrameOrigin(NSPoint(x: screenMouse.x, y: screenMouse.y - panel.frame.height))
+        ModuleTipPanel.follow(panel, from: self)
     }
 
     private func hideHoverPanel() {
@@ -820,6 +898,7 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
+        ModuleTipPanel.hide()
         if event.clickCount >= 2 {
             onDoubleClick?()
             return
@@ -1054,6 +1133,16 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
     }
 }
 
+/// Odbiorca pozycji „Open Manual" z menu pod prawym przyciskiem.
+@MainActor
+private final class ManualMenuTarget: NSObject {
+    static let shared = ManualMenuTarget()
+
+    @objc func open(_ sender: NSMenuItem) {
+        G2Manual.shared.open(module: ModuleDatabase.module(id: sender.tag))
+    }
+}
+
 private struct ImmediateDragOverlay: NSViewRepresentable {
     // zoom przekazywany jako prop (nie @Environment) — SwiftUI woła updateNSView
     // gdy prop się zmieni, co gwarantuje aktualny zoom w NSView podczas draga.
@@ -1182,25 +1271,7 @@ struct SidebarModuleRow: View {
     }
 
     private var categoryColor: Color {
-        switch def.page {
-        case "In/Out": Color(red: 0.392, green: 0.392, blue: 0.392)
-        case "Note": Color(red: 0.549, green: 0.008, blue: 0.992)
-        case "Osc": Color(red: 0.792, green: 0.000, blue: 0.000)
-        case "LFO": Color(red: 0.000, green: 0.000, blue: 0.792)
-        case "Rnd": Color(red: 0.000, green: 0.588, blue: 0.902)
-        case "Env": Color(red: 0.000, green: 0.733, blue: 0.733)
-        case "Filter": Color(red: 0.000, green: 0.510, blue: 0.518)
-        case "FX": Color(red: 0.918, green: 0.392, blue: 0.690)
-        case "Delay": Color(red: 0.514, green: 0.349, blue: 1.000)
-        case "Shaper": Color(red: 0.808, green: 0.443, blue: 0.451)
-        case "Level": Color(red: 0.251, green: 0.627, blue: 0.000)
-        case "Mixer": Color(red: 1.000, green: 0.502, blue: 0.251)
-        case "Switch": Color(red: 0.400, green: 0.851, blue: 1.000)
-        case "Logic": Color(red: 0.961, green: 0.918, blue: 0.004)
-        case "Seq": Color(red: 0.996, green: 0.812, blue: 0.255)
-        case "MIDI": Color(red: 0.753, green: 0.502, blue: 0.000)
-        default: .secondary
-        }
+        ModuleBrowserPalette.color(def.page)
     }
 }
 
@@ -1286,6 +1357,7 @@ struct VisualModuleRow: View {
     var patchLoadPreview: ((Int) -> (voice: G2PatchLoad?, fx: G2PatchLoad?))?
 
     @State private var hovered = false
+    @Environment(\.canvasTheme) private var theme
 
     var body: some View {
         let img = ModulePreviewCache.shared.image(forTypeID: def.id)
@@ -1297,7 +1369,7 @@ struct VisualModuleRow: View {
         HStack(spacing: 0) {
             // Kolorowy pasek kategorii (4pt) — lewa krawędź
             Rectangle()
-                .fill(categoryColor)
+                .fill(theme.groupBackground(categoryColor))
                 .frame(width: 4)
 
             ZStack(alignment: .topTrailing) {
@@ -1342,7 +1414,7 @@ struct VisualModuleRow: View {
 
             // Kolorowy pasek kategorii (4pt) — prawa krawędź
             Rectangle()
-                .fill(categoryColor)
+                .fill(theme.groupBackground(categoryColor))
                 .frame(width: 4)
         }
         .contentShape(Rectangle())
@@ -1367,25 +1439,7 @@ struct VisualModuleRow: View {
     }
 
     private var categoryColor: Color {
-        switch def.page {
-        case "In/Out": Color(red: 0.392, green: 0.392, blue: 0.392)
-        case "Note": Color(red: 0.549, green: 0.008, blue: 0.992)
-        case "Osc": Color(red: 0.792, green: 0.000, blue: 0.000)
-        case "LFO": Color(red: 0.000, green: 0.000, blue: 0.792)
-        case "Rnd": Color(red: 0.000, green: 0.588, blue: 0.902)
-        case "Env": Color(red: 0.000, green: 0.733, blue: 0.733)
-        case "Filter": Color(red: 0.000, green: 0.510, blue: 0.518)
-        case "FX": Color(red: 0.918, green: 0.392, blue: 0.690)
-        case "Delay": Color(red: 0.514, green: 0.349, blue: 1.000)
-        case "Shaper": Color(red: 0.808, green: 0.443, blue: 0.451)
-        case "Level": Color(red: 0.251, green: 0.627, blue: 0.000)
-        case "Mixer": Color(red: 1.000, green: 0.502, blue: 0.251)
-        case "Switch": Color(red: 0.400, green: 0.851, blue: 1.000)
-        case "Logic": Color(red: 0.961, green: 0.918, blue: 0.004)
-        case "Seq": Color(red: 0.996, green: 0.812, blue: 0.255)
-        case "MIDI": Color(red: 0.753, green: 0.502, blue: 0.000)
-        default: .secondary
-        }
+        ModuleBrowserPalette.color(def.page)
     }
 }
 

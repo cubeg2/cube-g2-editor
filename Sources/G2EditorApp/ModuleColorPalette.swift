@@ -103,3 +103,32 @@ enum ModuleColorPalette {
         return image
     }
 }
+
+/// Kolory kategorii w przeglądarce modułów (nagłówki grup, paski przy modułach, moduł
+/// przeciągany na kanwę). Te same barwy co na kanwie, tylko przygaszone — pełne nasycenie
+/// na dużych powierzchniach męczyło oczy (ankieta użytkowników, 2026-12-22).
+/// Kanwa ma własne, oryginalne kolory: `PatchCanvasView.pageColor`.
+enum ModuleBrowserPalette {
+    static func color(_ category: String) -> Color {
+        switch category {
+        case "In/Out": Color(red: 0.373, green: 0.380, blue: 0.396)
+        case "Note": Color(red: 0.478, green: 0.310, blue: 0.639)
+        case "Osc": Color(red: 0.639, green: 0.267, blue: 0.267)
+        case "LFO": Color(red: 0.267, green: 0.333, blue: 0.620)
+        case "Rnd": Color(red: 0.290, green: 0.518, blue: 0.671)
+        case "Env": Color(red: 0.247, green: 0.580, blue: 0.580)
+        case "Filter": Color(red: 0.204, green: 0.435, blue: 0.451)
+        case "FX": Color(red: 0.702, green: 0.400, blue: 0.561)
+        case "Delay": Color(red: 0.459, green: 0.396, blue: 0.682)
+        case "Shaper": Color(red: 0.627, green: 0.416, blue: 0.424)
+        case "Level": Color(red: 0.361, green: 0.541, blue: 0.271)
+        case "Mixer": Color(red: 0.737, green: 0.455, blue: 0.282)
+        case "Switch": Color(red: 0.435, green: 0.639, blue: 0.710)
+        case "Logic": Color(red: 0.651, green: 0.612, blue: 0.235)
+        case "Seq": Color(red: 0.749, green: 0.604, blue: 0.271)
+        case "MIDI": Color(red: 0.561, green: 0.416, blue: 0.188)
+        case "PM": Color(red: 0.267, green: 0.467, blue: 0.373)
+        default: .secondary
+        }
+    }
+}

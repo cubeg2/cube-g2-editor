@@ -5,7 +5,7 @@ import Foundation
 /// ze starym plikiem przepadają jego tagi. Zdejmujemy je przed zapisem i nakładamy po nim.
 ///
 /// Kopiujemy surowe bajty atrybutu, bo `URLResourceValues.tagNames` ma setter dopiero
-/// od macOS 26, a edytor celuje w 14.
+/// od macOS 26, a edytor celuje w 15.
 public enum FinderTags {
     private static let attribute = "com.apple.metadata:_kMDItemUserTags"
 

@@ -226,6 +226,37 @@ final class DiskBankLibraryTests: XCTestCase {
         XCTAssertEqual(DiskBankLibrary.sorted(items, by: .tags).map(\.name), ["c", "b", "a", "a2"])
     }
 
+    /// Szybkie układanie listy, która już stoi po nazwie, daje to samo co zwykłe sortowanie z porównywaniem nazw.
+    func testArrangingAListSortedByName() {
+        let tags = [nil, FinderTag(name: "Pilne", color: 6), FinderTag(name: "Bas", color: 6), FinderTag(name: "Bas", color: 4)]
+        let items = DiskBankLibrary.sorted((0 ..< 60).map { number in
+            DiskBankItem(url: URL(fileURLWithPath: "/x/\(number)"), name: "p\(number * 37 % 60)", isPerformance: number % 3 == 0,
+                         modified: Date(timeIntervalSince1970: Double(number % 7)), size: number % 5, relativeFolder: "",
+                         tags: tags[number % 4].map { [$0] } ?? [], category: number % 6)
+        }, by: .name)
+        func isBefore(_ lhs: DiskBankItem, _ rhs: DiskBankItem, _ order: DiskBankSort) -> Bool {
+            switch order {
+            case .name: true
+            case .date: lhs.modified >= rhs.modified
+            case .size: lhs.size >= rhs.size
+            case .kind: !lhs.isPerformance || rhs.isPerformance
+            case .category: rhs.category == 0 || (lhs.category > 0 && G2PatchCategory.name(lhs.category) <= G2PatchCategory.name(rhs.category))
+            case .tags: rhs.tags.isEmpty || (!lhs.tags.isEmpty && lhs.tags[0].rainbowRank <= rhs.tags[0].rainbowRank)
+            }
+        }
+        for order in DiskBankSort.allCases {
+            let list = DiskBankLibrary.arranged(items, by: order)
+            XCTAssertEqual(Set(list.map(\.name)).count, 60)
+            for (lhs, rhs) in zip(list, list.dropFirst()) {
+                XCTAssertTrue(isBefore(lhs, rhs, order), "\(order): \(lhs.name), \(rhs.name)")
+                if order != .tags, isBefore(rhs, lhs, order) {
+                    XCTAssertEqual(lhs.name.localizedStandardCompare(rhs.name), .orderedAscending, "\(order)")
+                }
+            }
+        }
+        XCTAssertEqual(DiskBankLibrary.arranged(items, by: .tags).prefix(15).map(\.tags[0].name), Array(repeating: "Bas", count: 15))
+    }
+
     /// Rodzaj: patche przed performance'ami; kategoria alfabetycznie (Bass przed Lead),
     /// pliki bez kategorii na końcu w obu kierunkach. Remis zawsze po nazwie.
     func testKindAndCategorySortOrders() {
@@ -455,6 +486,36 @@ final class DiskBankLibraryTests: XCTestCase {
         let library = await library()
         XCTAssertEqual(library.items(matching: "303").map(\.name), ["303", "303b"])
         XCTAssertEqual(library.items(matching: "Acid").count, 2)
+    }
+
+    /// Wielkość liter i ogonki nie grają roli, a tekst nie szuka się przez granicę nazwy i folderu.
+    func testSearchIgnoresCaseAndAccents() {
+        func item(_ name: String, _ folder: String = "") -> DiskBankItem {
+            DiskBankItem(url: URL(fileURLWithPath: "/x/\(folder)/\(name).pch2"), name: name, isPerformance: false,
+                         modified: Date(), relativeFolder: folder)
+        }
+        let index = DiskBankSearchIndex([item("Żółty Bass"), item("lead", "Basy"), item("pad")])
+        XCTAssertEqual(index.positions(of: "BAS"), [0, 1])
+        XCTAssertEqual(index.positions(of: "zoł"), [0])
+        XCTAssertEqual(index.positions(of: "pad"), [2])
+        XCTAssertEqual(index.positions(of: "leadb"), [])
+        XCTAssertEqual(index.positions(of: ""), [0, 1, 2])
+        XCTAssertEqual(DiskBankSearchIndex([]).positions(of: "a"), [])
+    }
+
+    /// Panel szuka w tle: wynik trafia do `found`, a po nowym skanie szuka się od nowa.
+    func testSearchInTheBackground() async throws {
+        let library = await library()
+        await library.search(library.searchRequest(" 303 "))
+        XCTAssertEqual(library.found.map(\.name), ["303", "303b"])
+        let before = library.searchRequest("303")
+        try FileManager.default.removeItem(at: XCTUnwrap(library.found.last).url)
+        await library.scan()
+        XCTAssertNotEqual(library.searchRequest("303"), before)
+        await library.search(library.searchRequest("303"))
+        XCTAssertEqual(library.found.map(\.name), ["303"])
+        await library.search(library.searchRequest(""))
+        XCTAssertTrue(library.found.isEmpty)
     }
 
     /// Skan urwany limitem MÓWI o tym wprost. Cicho ucięta lista wygląda jak kompletna,

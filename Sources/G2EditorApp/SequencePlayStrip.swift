@@ -1,14 +1,13 @@
 // SequencePlayStrip.swift
-// Edit tab of the Sequence Editor, above the tools: how a note sequencer plays (By itself, Follows held keys,
-// Rhythm on held keys) and its clock (which ClkGen, top bar or own tempo, step length, restart every bar).
-// Every change rewires the patch as one ⌘Z (`PatchState+AddSequencer`). Mockup "Sequence Editor Tune-Up"
-// (2026-11-26) → [[Docs/ui/sequence-editor-add-sequencer]]
+// Sequence Editor, under the top bar: how a note sequencer plays (By itself, Follows held keys, Rhythm on held keys).
+// Shown once more than one way is offered. A change rewires the patch as one ⌘Z (`PatchState+AddSequencer`).
+// → [[Docs/ui/sequence-editor-add-sequencer]]
 
 import G2Core
 import G2EditorCore
 import SwiftUI
 
-struct SequencePlayStrip: View {
+struct SequencePlayStrip: RestingPatchView {
     let state: PatchState
     let target: SequenceTarget
     /// The mode waiting for "Switch": a change rewires cables, so it is confirmed first.
@@ -20,22 +19,11 @@ struct SequencePlayStrip: View {
             .contains { $0.id == target.moduleID && $0.typeID == PatchState.noteSequencerTypeID }
     }
 
-    var body: some View {
-        if isNoteSequencer {
+    var content: some View {
+        if SequencerPlayMode.offered.count > 1, isNoteSequencer {
             let mode = state.sequencerPlayMode(slot: target.slot, area: target.area, sequencerID: target.moduleID)
-            let clock = state.sequencerClock(slot: target.slot, area: target.area, sequencerID: target.moduleID)
             VStack(alignment: .leading, spacing: 6) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 18) {
-                        if SequencerPlayMode.offered.count > 1 { plays(mode) }
-                        if let clock { clockControls(clock) }
-                        Spacer(minLength: 0)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        if SequencerPlayMode.offered.count > 1 { plays(mode) }
-                        if let clock { clockControls(clock) }
-                    }
-                }
+                plays(mode)
                 if let pending, let mode { confirmation(from: mode, to: pending) }
             }
         }
@@ -95,82 +83,5 @@ struct SequencePlayStrip: View {
             text += " and the voices come back"
         }
         return text + ". One ⌘Z undoes it."
-    }
-
-    // MARK: - Clock
-
-    private func clockModule(_ info: SequencerClockInfo) -> G2Module? {
-        guard let id = info.clockID else { return nil }
-        return state.slots[target.slot].modules(in: .voice).first { $0.id == id }
-    }
-
-    @ViewBuilder
-    private func clockControls(_ info: SequencerClockInfo) -> some View {
-        let clocks = state.slots[target.slot].modules(in: .voice).filter { $0.typeID == PatchState.clockGeneratorTypeID }
-        HStack(spacing: 6) {
-            caption("Clock")
-            Menu(info.clockName) {
-                ForEach(clocks, id: \.id) { clock in
-                    let name = clock.label.isEmpty ? "ClkGen" : clock.label
-                    Button(clock.id == info.clockID ? "✓ \(name)" : name) {
-                        state.setSequencerClock(.existing(clock.id), slot: target.slot, sequencerID: target.moduleID)
-                    }
-                }
-                Divider()
-                Button("New clock that follows the top bar") {
-                    state.setSequencerClock(.newFollowingTopBar, slot: target.slot, sequencerID: target.moduleID)
-                }
-                Button("New clock with its own tempo") {
-                    state.setSequencerClock(.newOwnTempo, slot: target.slot, sequencerID: target.moduleID)
-                }
-            }
-            .menuStyle(.button)
-            .fixedSize()
-            .disabled(info.clockID == nil)
-            .help(info.clockID == nil
-                ? "Clocked by \(info.clockName), not by a clock generator"
-                : "The clock generator that drives this sequencer")
-            if let module = clockModule(info), module.parameters.count > ClockGenSettings.swing {
-                TopBarButton(content: .text("Top bar"), isOn: info.followsTopBar, tint: SeqColor.blue) {
-                    write(module, ClockGenSettings.source, 1)
-                }
-                .help("Tempo and Run come from the top bar (Master Clock)")
-                TopBarButton(content: .text("Own tempo"), isOn: !info.followsTopBar, tint: SeqColor.blue) {
-                    write(module, ClockGenSettings.source, 0)
-                }
-                .help("The clock runs at its own tempo and ignores Run")
-                if !info.followsTopBar {
-                    SeqNumberControl(title: "Tempo", value: module.parameters[ClockGenSettings.rate], range: 0 ... 127,
-                                     state: state, display: bpmText, valueWidth: 36)
-                    {
-                        write(module, ClockGenSettings.rate, $0)
-                    }
-                }
-                Menu(info.step?.title ?? "Step") {
-                    ForEach(SequencerStep.allCases) { step in
-                        Button(step == info.step ? "✓ \(step.title)" : step.title) {
-                            state.setSequencerStep(step, slot: target.slot, sequencerID: target.moduleID)
-                        }
-                    }
-                }
-                .menuStyle(.button)
-                .fixedSize()
-                .help("Step length. 1/16 comes straight from the clock; the others add a clock divider.")
-                TopBarButton(content: .iconText("arrow.counterclockwise", "Restart every bar"),
-                             isOn: info.restartsEveryBar, tint: SeqColor.blue)
-                {
-                    state.setSequencerRestart(!info.restartsEveryBar, slot: target.slot, sequencerID: target.moduleID)
-                }
-                .help("The clock's Sync pulse sends the pattern back to step 1")
-            }
-        }
-    }
-
-    private func bpmText(_ value: Int) -> String {
-        "\(ClockGenSettings.bpm(forRate: value))"
-    }
-
-    private func write(_ module: G2Module, _ index: Int, _ value: Int) {
-        state.setParameter(slot: target.slot, moduleID: module.id, paramIndex: index, value: value, area: .voice)
     }
 }

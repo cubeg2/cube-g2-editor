@@ -16,7 +16,7 @@ import G2Core
 import G2EditorCore
 import SwiftUI
 
-struct VoiceAllocationSection: View {
+struct VoiceAllocationSection: RestingPatchView {
     let device: DeviceConnection
     let state: PatchState
 
@@ -26,7 +26,7 @@ struct VoiceAllocationSection: View {
     /// więc ponownie otwarte okno pokazuje znów sprzęt użytkownika.
     @State private var previewExpansion: Bool?
 
-    var body: some View {
+    var content: some View {
         let requests = self.requests
         let results = VoiceAllocationCache.results(for: requests)
         let showExpansion = previewExpansion ?? hasExpansion
@@ -50,7 +50,7 @@ struct VoiceAllocationSection: View {
                 .help("4 DSP: G2 without the expansion board. 8 DSP: with the expansion board, or G2X. "
                     + "Starts from Settings ▸ General ▸ Your G2.")
             }
-            processors(shown)
+            processors(shown, requests: requests)
             if let lost = lostVoices(shown) {
                 Text(lost)
                     .font(.system(size: 9))
@@ -81,11 +81,11 @@ struct VoiceAllocationSection: View {
 
     // MARK: - Procesory
 
-    private func processors(_ allocation: DSPVoiceAllocation) -> some View {
+    private func processors(_ allocation: DSPVoiceAllocation, requests: [DSPVoiceAllocation.Request]) -> some View {
         HStack(alignment: .top, spacing: 4) {
             ForEach(allocation.dsps.indices, id: \.self) { index in
                 VStack(spacing: 2) {
-                    processor(allocation, index)
+                    processor(allocation, index, requests: requests)
                     Text(String(format: "%.0f%%", allocation.loads[index].cycles))
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -96,9 +96,10 @@ struct VoiceAllocationSection: View {
     }
 
     /// Jeden DSP jako słupek: kopie od dołu, wysokość według cykli.
-    private func processor(_ allocation: DSPVoiceAllocation, _ index: Int) -> some View {
+    private func processor(_ allocation: DSPVoiceAllocation, _ index: Int,
+                           requests: [DSPVoiceAllocation.Request]) -> some View
+    {
         let copies = allocation.dsps[index]
-        let requests = self.requests
         return GeometryReader { geo in
             VStack(spacing: 1) {
                 Spacer(minLength: 0)

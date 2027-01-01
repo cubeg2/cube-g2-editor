@@ -8,8 +8,8 @@
 // nie jest osobnym źródłem, tylko rozdzielaczem: oba wejścia dostają to samo wyjście.
 //
 // Wyjściem obszaru jest moduł 2-Out / 4-Out; za ujście uchodzi też każdy moduł bez
-// wyjść (nadajniki MIDI, Name) — nie umiemy powiedzieć, że nic nie robi. Moduł z `Active`
-// wyłączonym nie gra i nic nie przepuszcza dalej. Poziomów mikserów nie oceniamy: gałka
+// wyjść (nadajniki MIDI, Name) — nie umiemy powiedzieć, że nic nie robi. Oscylator z `Active`
+// wyłączonym nie gra, a filtr czy efekt przepuszcza wtedy dźwięk bez zmian. Poziomów mikserów nie oceniamy: gałka
 // na zerze to nadal droga do wyjścia, tylko zamknięta.
 
 import Foundation
@@ -36,7 +36,7 @@ public struct G2SignalGraph: Equatable {
         case noRouteToOutput = "no route to an output module"
         /// Przycisk `Active` (On/Off) modułu jest wyłączony.
         case inactive = "module is switched off (Active)"
-        /// Sygnał dochodzi tylko przez moduł, który jest wyłączony.
+        /// Sygnał dochodzi tylko do modułu, który jest wyłączony i go nie przepuszcza.
         case behindInactiveModule = "only reaches the output through a switched-off module"
     }
 
@@ -59,29 +59,35 @@ public struct G2SignalGraph: Equatable {
         let modules = patch.modules(in: area)
         moduleIDs = modules.map(\.id)
         modulesByID = Dictionary(modules.map { ($0.id, $0) }) { first, _ in first }
-        edges = Self.resolveEdges(cables: patch.cables(in: area))
+        edges = Self.edges(of: patch.cables(in: area))
         outgoing = Dictionary(grouping: edges, by: \.fromModule)
         incoming = Dictionary(grouping: edges, by: \.toModule)
 
         var inactive: Set<Int> = []
+        var bypassed: [Int: Set<Int>] = [:] // wyłączony, ale przepuszcza: moduł → wejścia dźwięku
         var sinks: [Int] = []
         for module in modules {
             guard let def = ModuleDatabase.module(id: module.typeID) else {
                 sinks.append(module.id) // nieznany typ — nie oceniamy
                 continue
             }
-            if !Self.isActive(module, def: def) { inactive.insert(module.id) }
+            if !Self.isActive(module, def: def) {
+                if def.passesSoundWhenOff { bypassed[module.id] = def.soundInputs } else { inactive.insert(module.id) }
+            }
             if Self.sinkTypes.contains(def.shortName) || def.outputs.isEmpty {
                 sinks.append(module.id)
             }
         }
 
-        // Wstecz od ujść; wyłączony moduł jest ścianą — nie oddaje niczego dalej.
+        // Wstecz od ujść; wyłączony moduł jest ścianą — nie oddaje niczego dalej. Wyłączony filtr
+        // albo efekt oddaje sam dźwięk, więc ścianą jest tylko dla modulacji.
         var audible = Set(sinks)
         var queue = sinks
         while let id = queue.popLast() {
             guard !inactive.contains(id) else { continue }
-            for edge in incoming[id] ?? [] where audible.insert(edge.fromModule).inserted {
+            for edge in incoming[id] ?? [] where bypassed[id]?.contains(edge.toInput) != false
+                && audible.insert(edge.fromModule).inserted
+            {
                 queue.append(edge.fromModule)
             }
         }
@@ -194,6 +200,14 @@ public struct G2SignalGraph: Equatable {
     }
 
     // MARK: - Budowa
+
+    private static let recentEdges = RecentResults<[G2Cable], [Edge]>(capacity: 8)
+
+    /// Krawędzie zależą od samych kabli, a kroki i gałki ich nie ruszają. Sequence Editor pyta o nie po
+    /// kilkadziesiąt razy na jeden krok (zmierzone 2026-12-31: 16 sekwencerów, 0,2 s na kliknięcie).
+    static func edges(of cables: [G2Cable]) -> [Edge] {
+        recentEdges.result(for: cables) { resolveEdges(cables: cables) }
+    }
 
     /// Kable → krawędzie moduł → moduł. Kabel wejście→wejście dzieli źródło: wejście
     /// docelowe dostaje wszystkie wyjścia, które zasilają wejście źródłowe (przez całą sieć).

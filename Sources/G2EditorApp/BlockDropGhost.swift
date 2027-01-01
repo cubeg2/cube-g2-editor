@@ -95,6 +95,31 @@ struct BlockDragPreview: View {
     }
 }
 
+/// The grid field under the pointer.
+@Observable
+@MainActor
+final class PasteCell {
+    private(set) var column = 0
+    private(set) var row = 0
+
+    func show(_ position: (column: Int, row: Int)) {
+        if position.column != column { column = position.column }
+        if position.row != row { row = position.row }
+    }
+}
+
+/// The outlines of modules waiting to be pasted: they follow the pointer from field to field without waking the canvas.
+struct PasteGhost: View {
+    let modules: [G2Module]
+    let cell: PasteCell
+    let rowOffset: Int
+    let zoom: CGFloat
+
+    var body: some View {
+        BlockDropGhost(modules: modules, column: cell.column, row: cell.row, rowOffset: rowOffset, zoom: zoom)
+    }
+}
+
 /// Obciążenie obu obszarów slotu z focusem po wstawieniu bloku — dla `BlockDragPreview`:
 /// raport Norda, bez niego szacunek z tabeli kosztów, tak samo jak pasek pod modułem
 /// z palety. Ustawia je panel Patches, czyta wiersz bloku; `nil` = miernik wyłączony.

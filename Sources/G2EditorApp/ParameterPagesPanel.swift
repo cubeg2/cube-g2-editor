@@ -341,15 +341,14 @@ struct ParameterPagePresentation {
     }
 
     /// Na ile kolumn rozciąga się nazwa modułu i jej myślniki: własna seria gałek
-    /// tego modułu plus następujące po niej wolne pola. Oryginał sięga tak samo
+    /// tego modułu plus następujące po niej wolne pola, do miejsca, gdzie zaczyna się
+    /// kolejna nazwa (także tego samego modułu, po przerwie). Oryginał sięga tak samo
     /// (nazwa wchodzi na sąsiada, który własnej nie pisze), tylko zatrzymuje się
     /// po drugiej kolumnie.
     static func moduleRunLength(from slot: Int, in row: [ParameterPagePresentation]) -> Int {
-        guard row.indices.contains(slot), let ref = row[slot].moduleRef else { return 1 }
+        guard row.indices.contains(slot), row[slot].moduleRef != nil else { return 1 }
         var length = 1
-        while row.indices.contains(slot + length) {
-            let next = row[slot + length].moduleRef
-            guard next == ref || next == nil else { break }
+        while row.indices.contains(slot + length), !showsModuleName(at: slot + length, in: row) {
             length += 1
         }
         return length
@@ -522,8 +521,9 @@ enum ParameterPagePresentationResolver {
         guard let area = item.area,
               let moduleID = item.moduleID,
               let paramIndex = item.knobParamIndex else { return }
-        state.setParameter(slot: targetSlot, moduleID: moduleID, paramIndex: paramIndex,
-                           value: clamped, area: area)
+        state.turningKnob(of: [moduleID], slot: targetSlot, area: area) {
+            state.setParameter(slot: targetSlot, moduleID: moduleID, paramIndex: paramIndex, value: clamped, area: area)
+        }
     }
 
     static func knobMaxValue(_ item: ParameterPagePresentation) -> Int {

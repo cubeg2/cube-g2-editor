@@ -46,7 +46,9 @@ struct MutatorTreeView: View {
         let badges = badges(tree: tree)
         // Zanim `onAppear` ustawi drogę (i w renderze do pliku, gdzie nie ustawi nigdy),
         // droga wynika z tego, co gra.
-        let shown = chain.isEmpty ? defaultChain(tree: tree, playing: playing) : chain
+        // Every slot has its own tree: a path left over from another one is not used.
+        let shown = chain.isEmpty || !chain.allSatisfy(tree.contains)
+            ? defaultChain(tree: tree, playing: playing) : chain
         VStack(alignment: .leading, spacing: 6) {
             ScrollViewReader { proxy in
                 header(tree: tree, playing: playing, proxy: proxy)
@@ -86,6 +88,7 @@ struct MutatorTreeView: View {
             }
             note(tree: tree)
         }
+        .onChange(of: state.selectedSlot) { chain = [] }
     }
 
     // MARK: - Nagłówek i nota

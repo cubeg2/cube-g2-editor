@@ -25,6 +25,10 @@ final class ModulePreviewCache {
     /// renderował sam, zanim cache z dysku zdążył dojść: ~10 s kółka przy starcie.
     @ObservationIgnored private var warming = false
     @ObservationIgnored private var warmUpStarted = false
+    /// Wygląd zmienił się w trakcie `warmUp` — zaczynamy od nowa, zanim ten skończy;
+    /// inaczej w bibliotece zostałaby mieszanka dwóch wyglądów.
+    @ObservationIgnored private var restartWarmUp = false
+    @ObservationIgnored private var pendingRedraw: Task<Void, Never>?
     /// Podglądy, o które pytał pasek w trakcie `warmUp`, w kolejności pytań — wiersze
     /// pytają od góry, więc render idzie od góry tego, co widać, a dopiero potem reszta.
     @ObservationIgnored private var requested: [Int] = []
@@ -70,9 +74,16 @@ final class ModulePreviewCache {
         warming = true
         requested = []
         Task { @MainActor in
-            defer { warming = false }
+            defer {
+                warming = false
+                if restartWarmUp {
+                    restartWarmUp = false
+                    redraw()
+                }
+            }
             let stamp = Self.currentStamp()
             if let cached = await Self.loadFromDisk(stamp: stamp) {
+                guard !restartWarmUp else { return }
                 images = cached
                 allReady = true
                 return
@@ -85,6 +96,7 @@ final class ModulePreviewCache {
             while let id = requested.first(where: { !done.contains($0) })
                 ?? all.first(where: { !done.contains($0) })
             {
+                guard !restartWarmUp else { return }
                 done.insert(id)
                 let img = images[id] ?? Self.render(typeID: id, zoom: Self.previewZoom)
                 images[id] = img
@@ -108,8 +120,24 @@ final class ModulePreviewCache {
     /// pierwszym starcie) i trafiają na dysk ze znacznikiem nowego wyglądu.
     @MainActor
     func redraw() {
+        guard !warming else {
+            restartWarmUp = true
+            return
+        }
         images = [:]
         warmUp()
+    }
+
+    /// To samo po chwili spokoju — kolory w Settings ▸ Display zmieniają się suwakiem.
+    /// Zegar siedzi tu, nie w ustawieniach: ich zamknięcie nie może zgubić odświeżenia.
+    @MainActor
+    func redrawWhenSettled() {
+        pendingRedraw?.cancel()
+        pendingRedraw = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            redraw()
+        }
     }
 
     // MARK: - Rendering
@@ -117,7 +145,10 @@ final class ModulePreviewCache {
     /// Renderuje moduł do NSImage przez off-screen NSWindow.
     /// NSWindow (poza ekranem) = SwiftUI ma pełną hierarchię widoków → poprawny render.
     @MainActor
-    static func render(typeID: Int, zoom: CGFloat) -> NSImage {
+    static func render(typeID: Int, zoom: CGFloat,
+                       settings: (parameters: [Int], modes: [Int])? = nil,
+                       theme: CanvasTheme = .stored, moduleColor: UInt8 = 0) -> NSImage
+    {
         let def = ModuleDatabase.module(id: typeID)
         let modH = CGFloat(def?.height ?? 2) * PatchLayout.ySpan
         let pad = PatchLayout.padding
@@ -128,6 +159,7 @@ final class ModulePreviewCache {
 
         // Patch z jednym modułem
         var module = G2Module(id: 1, typeID: typeID, area: .voice)
+        module.color = moduleColor
         let defaults = ModuleDefaultsDatabase.defaults(forTypeID: typeID)
         if let mdef = def {
             module.parameters = defaults.isEmpty
@@ -135,12 +167,17 @@ final class ModulePreviewCache {
                 : defaults
             module.modes = Array(repeating: 0, count: mdef.modeNames.count)
         }
+        // Inne ustawienia niż domyślne — tylko dla strażnika wyglądu (`--all-settings`).
+        if let settings {
+            module.parameters = settings.parameters
+            module.modes = settings.modes
+        }
         var patch = G2Patch()
         patch.voiceModules = [module]
 
         let view = PatchCanvasView(
             patch: patch, area: .voice, zoom: zoom,
-            minSize: sz, isPreviewMode: true
+            theme: theme, minSize: sz, isPreviewMode: true
         )
 
         // Off-screen window — poza ekranem (x: -30000), ale istnieje w hierarchii.
@@ -237,12 +274,15 @@ final class ModulePreviewCache {
     /// Wersja układu plików cache — podbij, gdy zmienia się sposób zapisu lub odczytu.
     private static let cacheFormatVersion = 1
     static let previewZoom: CGFloat = 2.0
-    private static let capPad: CGFloat = 1
+    /// Tło zostawione dookoła modułu w podglądzie (punkty przy zoomie 1).
+    static let capPad: CGFloat = 1
 
     private static var cacheDirectory: URL? {
         FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("G2Editor/previews", isDirectory: true)
+            // Każdy wygląd ma własny komplet — przełączenie tam i z powrotem nie rysuje od nowa.
+            .appendingPathComponent("G2Editor/previews" + (CanvasLook.stored == .classic ? "" : "-\(CanvasTheme.stored.cacheTag)"),
+                                    isDirectory: true)
     }
 
     private static var stampURL: URL? {
@@ -258,7 +298,7 @@ final class ModulePreviewCache {
         let date = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs?[.size] as? Int) ?? 0
         return "v\(cacheFormatVersion) zoom=\(previewZoom) modules=\(ModuleDatabase.all.count) "
-            + "knobs=\(KnobLook.stored.cacheTag) shading=\(PanelShading.stored) bin=\(Int(date)):\(size)"
+            + "knobs=\(KnobLook.stored.cacheTag) shading=\(PanelShading.stored) look=\(CanvasTheme.stored.previewTag) bin=\(Int(date)):\(size)"
     }
 
     /// Wczytuje komplet podglądów z dysku. `nil` = cache nieważny, niekompletny

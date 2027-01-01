@@ -15,6 +15,8 @@ extension PatchCanvasView {
 
             Divider()
 
+            switchValueItems(for: hit)
+
             // To samo pole co dwuklik na gałce — tu, żeby dało się je znaleźć bez zgadywania.
             if hit.isKnob {
                 Button("Enter Value…") {
@@ -28,7 +30,14 @@ extension PatchCanvasView {
             }
             .disabled(defaultValue(for: hit) == nil)
 
-            morphAssignButton(for: hit)
+            sameValueButton(for: hit)
+
+            if canAssignMorph(hit) {
+                morphAssignButton(for: hit)
+            }
+            if !hit.usesModes {
+                copyToVariationMenu([(hit.moduleID, hit.paramIndex)])
+            }
             variationLockButton(for: hit)
 
             Divider()
@@ -36,7 +45,72 @@ extension PatchCanvasView {
             parameterAssignMenu(for: hit, global: false)
             parameterAssignMenu(for: hit, global: true)
             midiControllerMenu(for: hit)
+
+            Divider()
+
+            manualMenuItem(for: hit.moduleID)
         }
+    }
+
+    /// Także w menu kontrolek — na gęstym panelu trudno trafić obok nich w sam moduł.
+    @ViewBuilder
+    func manualMenuItem(for moduleID: Int) -> some View {
+        if let module = modules.first(where: { $0.id == moduleID }) {
+            ManualMenuButton(typeID: module.typeID)
+        }
+    }
+
+    /// Wartości przełącznika wielostanowego na górze menu — ptaszek przy bieżącej.
+    @ViewBuilder
+    private func switchValueItems(for hit: ParamHoverHit) -> some View {
+        let point = CGPoint(x: hoverScreenPt.x / zoom, y: hoverScreenPt.y / zoom)
+        if !hit.isKnob, let sw = switchValueChoices(at: point),
+           sw.moduleID == hit.moduleID, sw.codeRef == hit.paramIndex
+        {
+            ForEach(Array(sw.labels.enumerated()), id: \.offset) { value, label in
+                Button(value == sw.current ? "✓ \(label)" : label) {
+                    if sw.usesParameter {
+                        onParameterChange?(sw.moduleID, sw.codeRef, value)
+                    } else {
+                        onModeChange?(sw.moduleID, sw.codeRef, value)
+                    }
+                }
+            }
+            Divider()
+        }
+    }
+
+    /// The value of this control in all selected modules of its type — what ⌘ + drag does,
+    /// where it can be found.
+    private func sameValueButton(for hit: ParamHoverHit) -> some View {
+        Button("Same Value in Selected Modules") {
+            commands.copyValueToSelected?(hit.moduleID, hit.paramIndex, hit.usesModes)
+        }
+        .disabled(patch.linkedModules(to: hit.moduleID, selected: selectedModuleIDs, in: area).count < 2)
+    }
+
+    /// Ekran trybu (np. GateMode, FlipFlop D/S): G2 trybów nie morfuje i nie przypina
+    /// do gałek ani kontrolerów MIDI — menu ma tylko nagłówek i listę wartości.
+    func modeMenuItems(for hit: ParamHoverHit) -> some View {
+        Group {
+            Text(modeMenuTitle(hit))
+            Divider()
+            switchValueItems(for: hit)
+            sameValueButton(for: hit)
+            manualMenuItem(for: hit.moduleID)
+        }
+    }
+
+    /// Nagłówek menu trybu: nazwa trybu z definicji modułu („Waveform", „GateMode1"),
+    /// nie z listy parametrów — tam pod tym samym numerem stoi coś innego.
+    private func modeMenuTitle(_ hit: ParamHoverHit) -> String {
+        guard let module = modules.first(where: { $0.id == hit.moduleID }) else { return "" }
+        let modeNames = moduleDefinition(module.typeID)?.modeNames ?? []
+        let modeName = modeNames.indices.contains(hit.paramIndex) ? modeNames[hit.paramIndex] : ""
+        let moduleName = module.label.isEmpty
+            ? (ModuleDatabase.module(id: module.typeID)?.shortName ?? "Module")
+            : module.label
+        return modeName.isEmpty ? moduleName : "\(moduleName) · \(modeName)"
     }
 
     /// Nagłówek menu: nazwa modułu i parametru, żeby było widać, czego dotyczy —
@@ -79,6 +153,30 @@ extension PatchCanvasView {
         .disabled(onMorphRangeChange == nil || (!assigned && count >= 25))
     }
 
+    /// Pozycji „Morph Assign" nie ma w menu parametrów, których oryginał nie morfuje
+    /// (bajt +0x0D opisu), chyba że parametr już idzie za morfem — wtedy da się go zdjąć.
+    private func canAssignMorph(_ hit: ParamHoverHit) -> Bool {
+        guard let module = modules.first(where: { $0.id == hit.moduleID }) else { return true }
+        return G2ParamClass.isMorphable(moduleTypeID: module.typeID, paramIndex: hit.paramIndex)
+            || morphRange(moduleID: hit.moduleID, paramIndex: hit.paramIndex) != 0
+    }
+
+    /// „Copy to Variation ▸" — these values as heard now, in one chosen variation or in all of them.
+    /// Used by the menu of a control and of a module.
+    func copyToVariationMenu(_ parameters: [(moduleID: Int, paramIndex: Int)]) -> some View {
+        Menu("Copy to Variation") {
+            ForEach(0 ..< G2Patch.initVariation, id: \.self) { variation in
+                Button("Variation \(variation + 1)") { commands.copyToVariations?(parameters, [variation]) }
+                    .disabled(variation == patch.activeVariation)
+            }
+            Divider()
+            Button("All Variations") {
+                commands.copyToVariations?(parameters, Set(0 ..< G2Patch.initVariation))
+            }
+        }
+        .disabled(parameters.isEmpty || commands.copyToVariations == nil)
+    }
+
     /// „Lock Across Variations" — jedna wartość we wszystkich ośmiu wariacjach.
     /// Tryby (selektory bez parametru) i tak są wspólne dla wariacji, więc ich nie ma.
     @ViewBuilder
@@ -117,7 +215,7 @@ extension PatchCanvasView {
     private func parameterAssignMenu(for hit: ParamHoverHit, global: Bool) -> some View {
         let current = global
             ? commands.globalKnobIndexFor?(hit.moduleID, hit.paramIndex)
-            : commands.knobIndexFor?(hit.moduleID, hit.paramIndex)
+            : patch.knobIndex(location: area.rawValue, moduleID: hit.moduleID, paramIndex: hit.paramIndex)
         Menu(global ? "Global Assign" : "Assign") {
             ForEach(0 ..< G2KnobPages.pageCount, id: \.self) { page in
                 let onThisPage = current.map { $0 / G2KnobPages.knobsPerPage == page } ?? false
@@ -146,7 +244,7 @@ extension PatchCanvasView {
     /// pilnuje tego `G2MidiControllers.isValid`.
     @ViewBuilder
     private func midiControllerMenu(for hit: ParamHoverHit) -> some View {
-        let current = commands.midiControllerFor?(hit.moduleID, hit.paramIndex)
+        let current = patch.midiController(for: area.rawValue, moduleID: hit.moduleID, paramIndex: hit.paramIndex)
         Menu(current.map { "MIDI Controller (CC \($0))" } ?? "MIDI Controller") {
             ForEach(Self.midiControllerBanks, id: \.first) { bank in
                 Menu("CC \(bank.first)–\(bank.last)") {
@@ -197,7 +295,7 @@ extension PatchCanvasView {
             Button("Delete", role: .destructive) { commands.deleteCableChain?(cable) }
 
             Button("Delete Unused Cables") { commands.deleteUnusedCables?() }
-                .disabled((commands.unusedCableCount?() ?? 0) == 0)
+                .disabled(patch.unusedCables(in: area).isEmpty)
         }
     }
 
@@ -232,6 +330,9 @@ extension PatchCanvasView {
             }
             .disabled(!G2ClipboardContent.hasModulesOnPasteboard)
 
+            Button("Duplicate") { duplicateModules(selection.targets) }
+                .disabled(selectedModuleIDs.isEmpty && activeModuleID == nil)
+
             Button("Save Selection as Block…") {
                 var ids = selectedModuleIDs
                 if ids.isEmpty, let id = activeModuleID { ids = [id] }
@@ -240,6 +341,9 @@ extension PatchCanvasView {
             .disabled(selectedModuleIDs.isEmpty && activeModuleID == nil)
 
             Divider()
+
+            Button("Add Module…\(ShortcutStore.shared.hint(.addModule))") { beginQuickAdd() }
+                .disabled(onAddModuleAt == nil)
 
             insertModuleMenu()
 
@@ -250,13 +354,13 @@ extension PatchCanvasView {
             Divider()
 
             Button("Disconnect All Cables") { commands.disconnectAllCables?() }
-                .disabled((commands.totalCableCount?() ?? 0) == 0)
+                .disabled(patch.voiceCables.isEmpty && patch.fxCables.isEmpty)
 
             Button("Delete Unused Cables") { commands.deleteUnusedCables?() }
-                .disabled((commands.unusedCableCount?() ?? 0) == 0)
+                .disabled(patch.unusedCables(in: area).isEmpty)
 
             Button("Delete Unused Modules") { commands.deleteUnusedModules?() }
-                .disabled((commands.unusedModuleCount?() ?? 0) == 0)
+                .disabled(PatchState.unusedModuleIDs(of: patch, area: area).isEmpty)
         }
     }
 
@@ -274,7 +378,7 @@ extension PatchCanvasView {
                     Menu(category) {
                         ForEach(entries, id: \.id) { def in
                             Button(def.shortName) {
-                                onAddModuleAt?(def.id, drop.column, drop.row)
+                                _ = onAddModuleAt?(def.id, drop.column, drop.row)
                             }
                         }
                     }

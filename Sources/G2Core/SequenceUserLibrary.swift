@@ -39,7 +39,7 @@ public struct SequenceUserPattern: Codable, Equatable, Identifiable, Sendable {
     public var values: [Int]
     /// Row 2: on/off flags (0 / 1).
     public var gates: [Int]
-    /// Steps played (1…16); `nil` when the module has no Length (SeqCtr).
+    /// Steps played (1…16, more for a pattern of chained modules); `nil` when the module has no Length (SeqCtr).
     public var length: Int?
 }
 
@@ -66,7 +66,9 @@ public struct SequenceUserLibrary: Codable, Equatable, Sendable {
     {
         let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxNameLength))
         guard !name.isEmpty else { return nil }
-        let steps = SequencerLayout.steps
+        // One module, or as many chained ones as the pattern needs.
+        let parts = (max(values.count, gates.count) + SequencerLayout.steps - 1) / SequencerLayout.steps
+        let steps = max(1, min(8, parts)) * SequencerLayout.steps
         let pattern = SequenceUserPattern(
             id: patterns.first { $0.category == category && $0.name == name }?.id ?? UUID(),
             name: name, category: category,

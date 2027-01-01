@@ -157,6 +157,9 @@ public extension G2Patch {
             morphAssignments[variation][index].range = clamped
             return true
         }
+        // Nowe przypisanie parametru, którego oryginał nie pozwala morfować, odpada
+        // (istniejące — z pliku innego edytora — można dalej zmieniać i zdejmować).
+        guard isMorphable(location: location, moduleID: moduleID, paramIndex: paramIndex) else { return false }
         guard morphedParameterCount(in: variation) < G2Morph.maxAssignmentsPerVariation
             || !morphs(variation: variation, location: location, moduleID: moduleID,
                        paramIndex: paramIndex).isEmpty
@@ -170,6 +173,15 @@ public extension G2Patch {
         let position = morphAssignments[variation].firstIndex { key($0) > key(new) }
         morphAssignments[variation].insert(new, at: position ?? morphAssignments[variation].endIndex)
         return true
+    }
+
+    /// Czy parametr wolno przypisać do morfu — flaga z opisu parametru w oryginale.
+    /// Obszar 1 to moduły głosu, 0 — efekty; ustawienia patcha (2) nie mają flagi.
+    func isMorphable(location: UInt8, moduleID: Int, paramIndex: Int) -> Bool {
+        guard location < 2,
+              let module = modules(in: location == 1 ? .voice : .fx).first(where: { $0.id == moduleID })
+        else { return true }
+        return G2ParamClass.isMorphable(moduleTypeID: module.typeID, paramIndex: paramIndex)
     }
 
     /// Zdejmuje z wariacji wszystkie parametry przypisane do jednego morfu

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import G2Core
 import Observation
 
@@ -40,9 +41,22 @@ public final class CanvasViewState {
     /// wcześniejszy wybór pojedynczych kolorów.
     public var allCablesHidden = false
     public var cableShakeSeed: UInt64 = 0
+    /// Od kiedy biegnie animacja sygnału; `nil` = wyłączona. Nie zapisuje się.
+    public private(set) var signalFlowStart: Date?
 
     /// Nakładka „żółtych dymków" nad kontrolkami — klawisze F5–F8 z instrukcji.
     public var overlayMode: CanvasOverlayMode = .none
+
+    /// The Find bar; `nil` = closed → `CanvasViewState+Find.swift`.
+    public internal(set) var find: CanvasFind?
+    /// A module picked in another window; the canvas scrolls to it and takes the request down.
+    public private(set) var scrollRequest: CanvasModule?
+    /// The module of a row in the Levels window: it stands out on the canvas with the cables
+    /// that feed it, the rest dims. Counts only while that window is open.
+    public var highlightedModule: CanvasModule?
+    /// The module under the mouse on the canvas, kept while the Levels window is open, so that
+    /// its row can light up.
+    public var hoveredModule: CanvasModule?
 
     /// Adapter warstwy UI utrzymujący środek widoku przy zmianie zoomu.
     @ObservationIgnored public weak var zoomRequester: (any CanvasZoomRequesting)?
@@ -58,6 +72,14 @@ public final class CanvasViewState {
 
     public init() {}
 
+    public func scroll(toModule moduleID: Int, in area: PatchArea) {
+        scrollRequest = CanvasModule(area: area, moduleID: moduleID)
+    }
+
+    public func scrollRequestDone() {
+        scrollRequest = nil
+    }
+
     // MARK: - Voice / FX
 
     /// Kolejność jest stała: Voice zawsze nad FX, niezależnie od tego, który przycisk
@@ -72,6 +94,13 @@ public final class CanvasViewState {
 
     public func isAreaVisible(_ area: PatchArea) -> Bool {
         visibleAreas.contains(area)
+    }
+
+    /// Czy klawisze kanwy (⌘C, ⌘V, ⌘A, Delete) należą do tego obszaru. Gdy widać oba, skrót
+    /// może mieć tylko jeden właściciel: SwiftUI oddaje go jednej z dwóch kanw, nie patrząc
+    /// na kursor, i ⌘V trafiało do niewłaściwej (zgłoszenie Kuby 2026-12-23).
+    public func ownsShortcuts(_ area: PatchArea) -> Bool {
+        !isSplit || selectedArea == area
     }
 
     /// Klik w przycisk Voice albo FX. Wyłączyć się nie da ostatniego widocznego —
@@ -157,6 +186,16 @@ public final class CanvasViewState {
 
     public func shakeCables() {
         cableShakeSeed = UInt64.random(in: 1 ... UInt64.max)
+    }
+
+    /// Animacja biegnie kablami, więc włączenie jej pokazuje schowane.
+    public func toggleSignalFlow() {
+        if signalFlowStart == nil {
+            allCablesHidden = false
+            signalFlowStart = Date()
+        } else {
+            signalFlowStart = nil
+        }
     }
 
     // MARK: - Nakładki F5–F8

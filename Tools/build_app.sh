@@ -1,7 +1,7 @@
 #!/bin/bash
 # build_app.sh — buduje „Cube G2 Editor.app” i DMG dla testerów (plan bety C.1).
 #
-#   Tools/build_app.sh            → dist/Cube G2 Editor.app + dist/Cube-G2-Editor-<wersja>-beta.dmg
+#   Tools/build_app.sh            → dist/Cube G2 Editor.app + dist/Cube-G2-Editor-<wersja>.dmg
 #   Tools/build_app.sh --no-dmg   → sama aplikacja
 #
 # Wersja: plik VERSION (np. 0.1.0). Numer kompilacji: liczba commitów.
@@ -20,7 +20,7 @@ BUILD_NUMBER="$(git rev-list --count HEAD)"
 SHORT_VERSION="${VERSION%.0}"                # 0.1.0 → 0.1 (nazwa DMG)
 DIST="$ROOT/dist"
 APP="$DIST/$NAME.app"
-DMG="$DIST/Cube-G2-Editor-$SHORT_VERSION-beta.dmg"
+DMG="$DIST/Cube-G2-Editor-$SHORT_VERSION.dmg"
 SCRATCH="$ROOT/.build/public"                # osobny katalog: bez prywatnych flag
 LIBUSB="$(brew --prefix libusb)/lib/libusb-1.0.0.dylib"
 MAKE_DMG=1
@@ -74,6 +74,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Spectrum and X-Y Plot can show the sound coming into your audio interface, for example from a Nord G2.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Hand Control turns morph knobs with your hand in front of the camera. The picture stays on this Mac and is not saved.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key><true/>
     <!-- .pch2 i .prf2 otwierają się z Findera (podwójny klik, Open With, ikona w Docku). -->
     <key>UTImportedTypeDeclarations</key>
     <array>

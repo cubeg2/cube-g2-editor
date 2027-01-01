@@ -58,6 +58,8 @@ public enum MiniVUDatabase {
     ]
 
     public static func defs(forModuleID moduleID: Int) -> [BVMiniVUDef] {
-        defs.filter { $0.moduleID == moduleID }
+        byModule[moduleID] ?? []
     }
+
+    private static let byModule = Dictionary(grouping: defs, by: \.moduleID)
 }

@@ -172,6 +172,9 @@ public extension G2UsbProtocol {
         guard original.count >= start + SynthField.count else { return nil }
         var body = Array(original[start...])
 
+        // Tryb z ustawień, nie ze wzorca: wzorzec mógł powstać przed przełączeniem trybu
+        // i zmiana w oknie Synth Settings cofałaby je po cichu.
+        setBit7(&body[SynthField.mode], settings.performanceMode)
         setBit7(&body[SynthField.memoryProtect], settings.memoryProtect)
         for slot in 0 ..< maxSlots where slot < settings.slots.count {
             let midi = settings.slots[slot]

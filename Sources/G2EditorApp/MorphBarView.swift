@@ -22,14 +22,38 @@ struct MorphBarView: View {
     let state: PatchState
     let slot: Int
 
+    /// Odstęp między kafelkami — bez niego ramki sąsiadów zlewały się w jedną.
+    static let tileSpacing: CGFloat = 4
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // Manual v1.4 nazywa je „Morph groups" — dwuwierszowo, żeby podpis nie
+            // zjadał szerokości paska.
+            TopBarCaption(text: "Morph", secondLine: "Groups")
+                .padding(.trailing, 8)
+            HStack(spacing: Self.tileSpacing) {
+                ForEach(0 ..< G2Morph.count, id: \.self) { morph in
+                    MorphTile(state: state, slot: slot, morph: morph)
+                }
+            }
+        }
+    }
+}
+
+/// Kafelek jednego morfu: nazwa, gałka i źródło. Stoi w pasie slotu i w oknie Morphs.
+struct MorphTile: View {
+    let state: PatchState
+    let slot: Int
+    let morph: Int
+
     /// Nagłówek slotu zamiast `state.slots[slot]`: pas czyta tylko gałki, źródła
     /// i przypisania morfów, więc ruch gałki w module go nie budzi (`SlotHeader`).
     private var header: SlotHeader {
         state.header(slot: slot)
     }
 
-    /// Morf, którego nazwa jest właśnie edytowana (podwójny klik, jak u Clavii).
-    @State private var renaming: Int?
+    /// Nazwa jest właśnie edytowana (podwójny klik, jak u Clavii).
+    @State private var renaming = false
     @State private var draft = ""
     @FocusState private var nameFieldFocused: Bool
 
@@ -39,31 +63,20 @@ struct MorphBarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Manual v1.4 nazywa je „Morph groups" — dwuwierszowo, żeby podpis nie
-            // zjadał szerokości paska.
-            TopBarCaption(text: "Morph", secondLine: "Groups")
-                .padding(.trailing, 8)
-            // Odstęp między kafelkami — bez niego ramki sąsiadów zlewały się w jedną.
-            HStack(spacing: Self.columnSpacing) {
-                ForEach(0 ..< G2Morph.count, id: \.self) { morph in
-                    morphColumn(morph)
-                }
-            }
-        }
+        column
     }
 
     // MARK: - Kolumna jednego morfu
 
     /// Kafelek kwadratowy: 2 × 12 pt napisów + `knobRowHeight` + 2 pt = 52 pt
     /// (prośba użytkownika 2026-09-28 — niższy kafelek obniża cały pas).
-    private static let columnWidth: CGFloat = 52
-    private static let columnSpacing: CGFloat = 4
+    static let width: CGFloat = 52
+    static let height: CGFloat = 52
     /// Wiersz gałki niższy od jej ramki (34 pt): tarcza z kreseczkami zajmuje ~25 pt,
     /// reszta ramki to pusty margines nad i pod nią, który rozpychał kafelek.
     private static let knobRowHeight: CGFloat = 26
 
-    private func morphColumn(_ morph: Int) -> some View {
+    private var column: some View {
         let focused = state.focusedMorph == morph
         let assigned = header.morphAssigned[morph]
         // Cała kolumna jest kafelkiem w barwach przycisków belki (`TopBarButton`):
@@ -77,17 +90,19 @@ struct MorphBarView: View {
         return VStack(spacing: 0) {
             // Nazwa morfu i źródło pod gałką chodzą tym samym krojem co podpis
             // „Morph Groups" obok — jeden rozmiar podpisów w całej belce.
-            morphName(morph, focused: focused, tint: tint)
+            morphName(focused: focused, tint: tint)
             SmallKnob(value: header.morphDials[morph],
                       size: TopBarMetrics.morphKnobSize,
                       onBegin: { focusing { state.beginParameterGesture() } },
                       onChange: { state.setMorphDial(morph, value: $0, slot: slot) },
                       onEnd: { state.endParameterGesture() })
-                .help("\(header.morphDials[morph])")
+                .help(helpTip("Morph \(morph + 1): \(header.morphDials[morph])",
+                              "Drag up or down: turn the knob",
+                              "Shift-drag: ten times finer"))
                 .frame(height: Self.knobRowHeight)
-            sourceMenu(morph)
+            sourceMenu
         }
-        .frame(width: Self.columnWidth)
+        .frame(width: Self.width)
         .padding(.vertical, 1)
         .background(
             RoundedRectangle(cornerRadius: TopBarMetrics.cornerRadius)
@@ -99,15 +114,19 @@ struct MorphBarView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture { focusing { state.focusedMorph = morph } }
-        .help("Morph \(morph + 1) — \(header.morphNames[morph])")
-        .contextMenu { contextMenu(morph) }
+        .help(helpTip("Morph \(morph + 1) — \(header.morphNames[morph])",
+                      "Click: select this morph",
+                      "Option-drag a knob in the patch: set its range in the selected morph",
+                      "Double-click the name: rename",
+                      "Right-click: assign to a knob, copy or clear"))
+        .contextMenu { contextMenu }
     }
 
     /// Nazwa nad gałką; po podwójnym kliku pole do jej zmiany (7 znaków — tyle mieści Nord).
     /// Enter albo kliknięcie obok zatwierdza, Esc porzuca.
     @ViewBuilder
-    private func morphName(_ morph: Int, focused: Bool, tint: Color?) -> some View {
-        if renaming == morph {
+    private func morphName(focused: Bool, tint: Color?) -> some View {
+        if renaming {
             TextField("", text: $draft)
                 .textFieldStyle(.plain)
                 .font(.system(size: TopBarMetrics.captionSize))
@@ -121,7 +140,7 @@ struct MorphBarView: View {
                     }
                 }
                 .onSubmit { commitRename() }
-                .onExitCommand { renaming = nil }
+                .onExitCommand { renaming = false }
                 .onChange(of: nameFieldFocused) { _, isFocused in
                     if !isFocused { commitRename() }
                 }
@@ -131,26 +150,26 @@ struct MorphBarView: View {
                 .foregroundStyle(tint ?? .primary)
                 .lineLimit(1)
                 .frame(height: 12)
-                .onTapGesture(count: 2) { beginRename(morph) }
+                .onTapGesture(count: 2) { beginRename() }
         }
     }
 
-    private func beginRename(_ morph: Int) {
+    private func beginRename() {
         state.focusSlot(slot)
         draft = header.morphNames[morph]
-        renaming = morph
+        renaming = true
         nameFieldFocused = true
     }
 
     private func commitRename() {
-        guard let morph = renaming else { return }
-        renaming = nil
+        guard renaming else { return }
+        renaming = false
         state.setMorphName(morph, name: draft, slot: slot)
     }
 
     /// Przycisk źródła pod gałką — u Clavii Rotate Text Button z tekstem
     /// „Knob,<źródło>": klik przełącza na następną pozycję w kółko.
-    private func sourceMenu(_ morph: Int) -> some View {
+    private var sourceMenu: some View {
         let options = G2Morph.sourceOptions(morph: morph)
         let current = min(header.morphModes[morph], options.count - 1)
         return Button {
@@ -165,7 +184,7 @@ struct MorphBarView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Morph source: \(options.joined(separator: " / "))")
+        .help(helpTip("Morph source: \(options.joined(separator: " / "))", "Click: next source"))
     }
 
     /// „Assign ▸ Page A ▸ Column 2" — tak przypina się gałkę morfu do gałki panelu
@@ -173,7 +192,7 @@ struct MorphBarView: View {
     /// Assign|Page X|Knob"). Menu ma dokładnie ten kształt co Knob Assign Menu:
     /// pięć liter, w każdej trzy wiersze, zajęte oznaczone „(used)".
     /// Adresem jest obszar ustawień patcha: moduł 1, parametr = numer morfu.
-    private func assignMenu(_ morph: Int) -> some View {
+    private var assignMenu: some View {
         Menu("Assign to Knob") {
             ForEach(0 ..< 5, id: \.self) { letter in
                 Menu(pageLabel("Page \(Self.pageLetters[letter])",
@@ -206,10 +225,10 @@ struct MorphBarView: View {
     }
 
     @ViewBuilder
-    private func contextMenu(_ morph: Int) -> some View {
-        Button("Rename Morph \(morph + 1)…") { beginRename(morph) }
+    private var contextMenu: some View {
+        Button("Rename Morph \(morph + 1)…") { beginRename() }
         Divider()
-        assignMenu(morph)
+        assignMenu
         Divider()
         Button("Clear Morph \(morph + 1)") { focusing { state.clearMorph(morph, slot: slot) } }
         Menu("Clear All Morphs") {

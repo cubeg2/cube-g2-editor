@@ -78,6 +78,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return UnsavedChangesGuard.shared.confirmQuit() ? .terminateNow : .terminateCancel
     }
 
+    /// Zamknięcie przez użytkownika: wtyczki DAW nie podnoszą edytora same, tylko czekają
+    /// na „Open Editor”. Edytor w tle zamyka się dla wtyczek (minuta bez nich, przejęcie
+    /// przez ręcznie uruchomiony) — wtedy nic nie mówi.
+    func applicationWillTerminate(_: Notification) {
+        guard !PluginHost.isBackground else { return }
+        PluginHost.bridge.announceQuit()
+    }
+
     /// Ponowne uruchomienie edytora, który działa w tle dla wtyczek, pokazuje jego okno.
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
         if PluginHost.isBackground { PluginHost.showEditor() }
@@ -139,6 +147,7 @@ final class FinderOpen {
     private var device: DeviceConnection?
     private var pending: URL?
 
+    /// Plik trafia do Norda, którego okno jest na wierzchu — wołane przy każdej zmianie.
     func attach(state: PatchState, device: DeviceConnection) {
         self.state = state
         self.device = device
@@ -159,7 +168,7 @@ final class FinderOpen {
             state.errorMessage = "Please open a .pch2 or .prf2 file.\nSelected: \(url.lastPathComponent)"
             return
         }
-        guard UnsavedChangesGuard.shared.confirmDiscard(opening: url) else { return }
+        guard UnsavedChangesGuard.shared.confirmDiscard(opening: url, in: state) else { return }
         let onlySlot = state.load(url: url)
         guard state.errorMessage == nil else { return }
         Task { await device.send(state, onlyFocusedSlot: onlySlot, followDocument: true) }
@@ -175,7 +184,6 @@ final class FinderOpen {
 @MainActor
 final class UnsavedChangesGuard {
     static let shared = UnsavedChangesGuard()
-    weak var state: PatchState?
 
     private static let letters = ["A", "B", "C", "D"]
 
@@ -195,63 +203,133 @@ final class UnsavedChangesGuard {
         UserDefaults.standard.object(forKey: Self.askOnInitPatchKey) as? Bool ?? true
     }
 
-    /// ⌘Q i zamknięcie okna — pytanie niezależnie od ustawienia.
+    /// Settings ▸ General: przycisk „Save in G2…” w pytaniu przy wychodzeniu. Domyślnie wyłączone.
+    static let offerSaveInDeviceKey = "g2_offer_save_in_device"
+
+    private var offersSaveInDevice: Bool {
+        UserDefaults.standard.bool(forKey: Self.offerSaveInDeviceKey)
+    }
+
+    /// O co pytamy przy wychodzeniu: slot albo (`nil`) cały performance jednego Norda.
+    private struct Question: Hashable {
+        let state: ObjectIdentifier
+        let slot: Int?
+    }
+
+    private var isQuitting = false
+    /// Wychodzenie czeka na okno Save In Synth: zapis do banku trwa, a pytanie blokuje program,
+    /// więc zamykanie przerywamy i po udanym zapisie zaczynamy od nowa.
+    private var quitWaitsForDevice = false
+    private var wasSavedInDevice = false
+    /// „Don’t Save” sprzed tego zapisu, z ówczesną zawartością — o to samo nie pytamy drugi raz.
+    private var declined: [Question: [G2Patch]] = [:]
+
+    /// ⌘Q i zamknięcie okna — pytanie niezależnie od ustawienia, o patche każdego Norda.
     func confirmQuit() -> Bool {
-        guard let state else { return true }
-        return confirmDiscard(slots: Array(state.slots.indices), performance: true)
+        isQuitting = true
+        quitWaitsForDevice = false
+        defer {
+            isQuitting = false
+            if !quitWaitsForDevice { declined = [:] }
+        }
+        return NordSessions.shared.all.allSatisfy { confirmDiscard(everythingIn: $0.state) }
+    }
+
+    /// „Save in G2…”: otwiera Save In Synth w oknie tego Norda, na slocie z pytania.
+    private func openSaveInDevice(_ session: NordSession, slot: Int?) {
+        quitWaitsForDevice = true
+        wasSavedInDevice = false
+        NSApp.activate()
+        NordSessions.shared.show(session)
+        if let slot { session.state.focusSlot(slot) }
+        // Arkusz wyjeżdża z okna, które już jest aktywne (`ContentView.claimSheet`), a to
+        // wraca na wierzch dopiero po zamknięciu pytania.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            session.state.saveInSynthBank = (slot == nil ? .performance : .patch, nil)
+            session.state.showSaveInSynth = true
+        }
+    }
+
+    /// Save In Synth się udało — także otwarte z menu.
+    func didSaveInDevice(_ state: PatchState, kind: G2BankEntry.Kind) {
+        guard offersSaveInDevice else { return }
+        state.markSavedInDevice(kind)
+        wasSavedInDevice = true
+    }
+
+    /// Okno Save In Synth zniknęło: po zapisie wychodzimy dalej, po Cancel edytor zostaje.
+    func saveInDeviceWindowClosed() {
+        guard quitWaitsForDevice else { return }
+        quitWaitsForDevice = false
+        guard wasSavedInDevice else {
+            declined = [:]
+            return
+        }
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
+    }
+
+    /// Dokument znika razem ze swoim Nordem — też bez względu na ustawienie.
+    func confirmDiscard(everythingIn state: PatchState) -> Bool {
+        confirmDiscard(slots: Array(state.slots.indices), performance: true, in: state)
     }
 
     /// Cała performance naraz: New Performance, otwarcie `.prf2`.
     /// `true` = można iść dalej (zapisane albo świadomie porzucone), `false` = anulowano.
-    func confirmDiscard() -> Bool {
+    func confirmDiscard(in state: PatchState) -> Bool {
         guard asksOnReplace else { return true }
-        return confirmQuit()
+        return confirmDiscard(everythingIn: state)
     }
 
     /// Podmiana jednego slotu: New Patch, New To, Open To.
-    func confirmDiscard(slot: Int) -> Bool {
+    func confirmDiscard(slot: Int, in state: PatchState) -> Bool {
         guard asksOnReplace else { return true }
-        return confirmDiscard(slots: [slot], performance: false)
+        return confirmDiscard(slots: [slot], performance: false, in: state)
     }
 
     /// Przycisk „Init 1"/„Init 2": szablon wchodzi do jednego slotu, tak jak „Open To".
-    func confirmDiscard(initPatchInto slot: Int) -> Bool {
+    func confirmDiscard(initPatchInto slot: Int, in state: PatchState) -> Bool {
         guard asksOnInitPatch else { return true }
-        return confirmDiscard(slots: [slot], performance: false)
+        return confirmDiscard(slots: [slot], performance: false, in: state)
     }
 
     /// Otwarcie pliku: `.pch2` podmienia slot z focusem, `.prf2` — wszystko. Opcja „jak
     /// oryginał” czyści przy `.pch2` wszystkie sloty, więc pyta jak przy `.prf2`.
-    func confirmDiscard(opening url: URL) -> Bool {
-        guard let state else { return true }
-        return url.pathExtension.lowercased() == "prf2" || PatchOpenMode.stored == .likeOriginal
-            ? confirmDiscard() : confirmDiscard(slot: state.selectedSlot)
+    func confirmDiscard(opening url: URL, in state: PatchState) -> Bool {
+        url.pathExtension.lowercased() == "prf2" || PatchOpenMode.stored == .likeOriginal
+            ? confirmDiscard(in: state) : confirmDiscard(slot: state.selectedSlot, in: state)
     }
 
-    private func confirmDiscard(slots: [Int], performance: Bool) -> Bool {
-        guard let state else { return true }
+    private func confirmDiscard(slots: [Int], performance: Bool, in state: PatchState) -> Bool {
+        // Przy kilku Nordach „slot B” to za mało, żeby wiedzieć, o czym mowa.
+        let sessions = NordSessions.shared
+        let session = sessions.session(of: state)
+        let place = sessions.hasSeveral ? session.map { " on \(sessions.label(of: $0))" } ?? "" : ""
         // prf2 z banku Norda (brak pliku na dysku): sloty bez własnego URL są częścią
         // performance'u — pytamy raz o cały performance zamiast o każdy slot osobno.
+        // Nord w trybie Patch nie gra performance'u: tam slot to osobny patch.
         let bundleAsPerformance = performance
+            && session?.device.performanceMode != false
             && state.performanceFileURL == nil
             && state.slotCount > 1
             && slots.contains { state.slotHasUnsavedChanges($0) && !state.canSave(slot: $0) }
         if bundleAsPerformance {
-            let subject = "the performance \u{201C}\(state.performanceName)\u{201D}"
-            guard ask(about: subject,
+            let subject = "the performance \u{201C}\(state.performanceName)\u{201D}\(place)"
+            guard ask(about: subject, slot: nil, in: state,
                       save: { self.savePerformance(of: state) }) else { return false }
         }
         for slot in state.unsavedSlots(among: slots) {
             if bundleAsPerformance && !state.canSave(slot: slot) { continue }
             let name = state.slots[slot].name.isEmpty ? "No name" : state.slots[slot].name
-            let subject = "\u{201C}\(name)\u{201D} in slot \(Self.letters[slot])"
-            guard ask(about: subject,
+            let subject = "\u{201C}\(name)\u{201D} in slot \(Self.letters[slot])\(place)"
+            guard ask(about: subject, slot: slot, in: state,
                       save: { self.saveSlot(slot, of: state) },
                       saveAs: { self.saveSlotAs(slot, of: state) }) else { return false }
         }
         if performance, state.performanceHasUnsavedChanges {
-            let subject = "the performance \u{201C}\(state.performanceName)\u{201D}"
-            guard ask(about: subject,
+            let subject = "the performance \u{201C}\(state.performanceName)\u{201D}\(place)"
+            guard ask(about: subject, slot: nil, in: state,
                       save: { self.savePerformance(of: state) },
                       saveAs: { self.savePerformanceAs(of: state) }) else { return false }
         }
@@ -260,28 +338,43 @@ final class UnsavedChangesGuard {
 
     /// `saveAs` dodaje przycisk „Save As…" między Save a Cancel — przydatne gdy plik
     /// już istnieje, ale użytkownik chce zapisać pod nową nazwą zamiast nadpisywać.
-    /// Układ z saveAs: Save | Save As… | Cancel | Don't Save
-    /// Układ bez:      Save | Cancel   | Don't Save
-    private func ask(about subject: String,
-                     save: () -> Bool,
+    /// Układ: Save | Save As… (gdy jest `saveAs`) | Save in G2… (przy wychodzeniu, gdy
+    /// włączone w Settings) | Cancel | Don't Save
+    private func ask(about subject: String, slot: Int?, in state: PatchState,
+                     save: @escaping () -> Bool,
                      saveAs: (() -> Bool)? = nil) -> Bool
     {
+        let question = Question(state: ObjectIdentifier(state), slot: slot)
+        let content = slot.map { [state.slots[$0]] } ?? state.slots
+        if isQuitting, declined[question] == content { return true }
         let alert = NSAlert()
         alert.messageText = "Do you want to save the changes made to \(subject)?"
         alert.informativeText = "Your changes will be lost if you don\u{2019}t save them."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        if saveAs != nil { alert.addButton(withTitle: "Save As\u{2026}") }
-        alert.addButton(withTitle: "Cancel")
-        let dontSave = alert.addButton(withTitle: "Don\u{2019}t Save")
+        var answers: [() -> Bool] = []
+        @discardableResult
+        func button(_ title: String, _ answer: @escaping () -> Bool) -> NSButton {
+            answers.append(answer)
+            return alert.addButton(withTitle: title)
+        }
+        button("Save", save)
+        if let saveAs { button("Save As\u{2026}", saveAs) }
+        if isQuitting, offersSaveInDevice, let session = NordSessions.shared.session(of: state) {
+            button("Save in G2\u{2026}") {
+                self.openSaveInDevice(session, slot: slot)
+                return false
+            }
+            .isEnabled = session.isConnected
+        }
+        button("Cancel") { false }
+        let dontSave = button("Don\u{2019}t Save") {
+            if self.isQuitting { self.declined[question] = content }
+            return true
+        }
         dontSave.keyEquivalent = "d"
         dontSave.keyEquivalentModifierMask = [.command]
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return save()
-        case .alertSecondButtonReturn: return saveAs?() ?? false
-        case .alertThirdButtonReturn: return saveAs == nil
-        default: return true
-        }
+        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return answers.indices.contains(index) ? answers[index]() : false
     }
 
     /// Zapis slotu tak jak ⌘S: do jego pliku, a bez pliku — przez okno zapisu.
@@ -368,7 +461,10 @@ final class EditorWindowCloseGuard: NSObject, NSWindowDelegate {
     func windowShouldClose(_: NSWindow) -> Bool {
         // Bez zmian: okno zamyka się i aplikacja kończy sama (ostatnie okno). Ze zmianami:
         // najpierw pytanie — a odpowiedź „zamknij" kończy od razu całą aplikację.
-        guard UnsavedChangesGuard.shared.state?.hasUnsavedChanges == true else { return true }
+        // Okna kolejnych Nordów trzymałyby aplikację przy życiu bez okna głównego.
+        let sessions = NordSessions.shared
+        guard sessions.hasSeparateWindows || sessions.all.contains(where: \.state.hasUnsavedChanges)
+        else { return true }
         NSApp.terminate(nil)
         return false
     }
@@ -388,6 +484,9 @@ enum G2EditorMain {
         if let code = SettingsSnapshot.handleCommandLine(Array(CommandLine.arguments.dropFirst())) {
             exit(code)
         }
+        if let code = KnobAutoAssignSnapshot.handleCommandLine(Array(CommandLine.arguments.dropFirst())) {
+            exit(code)
+        }
         // Musi paść TU, przed startem SwiftUI. Pierwsza próba siedziała
         // w `applicationDidFinishLaunching` i była już za późno: okno `WindowGroup`
         // powstaje wcześniej, więc pas zakładek zdążył się pojawić mimo flagi.
@@ -401,12 +500,13 @@ enum G2EditorMain {
             "NSDisabledDictationMenuItem": true,
             "NSDisabledCharacterPaletteMenuItem": true,
         ])
+        MainActor.assumeIsolated { HelpTips.prepare() }
         G2EditorApp.main()
     }
 }
 
 /// Wyłącza pas zakładek na KONKRETNYM oknie i rejestruje je jako okno główne edytora
-/// (`SlotWindows.editorWindow`). Sama flaga klasy `NSWindow` okazała się za słaba —
+/// (`NordSessions.mainWindow`). Sama flaga klasy `NSWindow` okazała się za słaba —
 /// pas zakładek pojawia się, gdy w Ustawieniach systemowych „Preferuj karty przy
 /// otwieraniu dokumentów" stoi na „zawsze", i wtedy trzeba go zdjąć z okna, które
 /// SwiftUI już utworzył. Zakładki włącza z powrotem wyłącznie układ okien slotów
@@ -426,9 +526,9 @@ struct EditorWindowSetup: NSViewRepresentable {
     /// obrót pętli zdarzeń, kiedy okno już jest.
     private func register(_ view: NSView) {
         DispatchQueue.main.async {
-            guard let window = view.window, SlotWindows.shared.editorWindow !== window else { return }
+            guard let window = view.window, NordSessions.shared.mainWindow !== window else { return }
             window.tabbingMode = .disallowed
-            SlotWindows.shared.editorWindow = window
+            NordSessions.shared.mainWindow = window
             // Edytor uruchomiony przez wtyczkę: okno istnieje (trzyma stan), ale go nie widać.
             if PluginHost.isBackground { window.orderOut(nil) }
             let closeGuard = EditorWindowCloseGuard()

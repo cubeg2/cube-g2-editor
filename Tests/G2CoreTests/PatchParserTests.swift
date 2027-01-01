@@ -168,4 +168,42 @@ final class PatchParserTests: XCTestCase {
         XCTAssert(failures.isEmpty,
                   "Failed to parse \(failures.count) patch(es):\n" + failures.joined(separator: "\n"))
     }
+
+    /// #232: sekcja parametrów (`0x4D`) z liczbą wariacji 0 zamykała program przy otwieraniu.
+    /// Moduł zostaje bez wartości z pliku, jak wtedy, gdy sekcja go pomija.
+    func testParameterSectionWithZeroVariationsOpens() throws {
+        var patch = G2Patch()
+        patch.add(module: G2Module(id: 1, typeID: 7, area: .voice))
+        patch.add(module: G2Module(id: 1, typeID: 7, area: .fx))
+        let file = try [UInt8](PatchParser.saveAll(originalData: PatchParser.emptyPatchFile, patches: [patch]))
+        let start = try XCTUnwrap(file.firstIndex(of: 0)) + 3
+        var damaged = Array(file[..<start])
+        var replaced = 0
+        var offset = start
+        while offset + 3 <= file.count - 2 {
+            let end = offset + 3 + (Int(file[offset + 1]) << 8 | Int(file[offset + 2]))
+            let area = file[offset + 3] >> 6
+            if file[offset] == 0x4D, area < 2 {
+                var section = BitStream(data: [])
+                try section.writeBits(2, value: UInt32(area))
+                try section.writeBits(8, value: 1) // moduły
+                try section.writeBits(8, value: 0) // wariacje
+                try section.writeBits(8, value: 1) // numer modułu
+                try section.writeBits(7, value: 3) // parametry
+                let body = section.toBytes()
+                damaged += [0x4D, 0, UInt8(body.count)] + body
+                replaced += 1
+            } else {
+                damaged += file[offset ..< end]
+            }
+            offset = end
+        }
+        damaged += [0, 0]
+
+        let opened = try XCTUnwrap(PatchParser.parseFile(data: Data(damaged)).patches.first)
+        XCTAssertEqual(replaced, 2)
+        XCTAssertEqual(opened.voiceModules.count, 1)
+        XCTAssertEqual(opened.fxModules.count, 1)
+        XCTAssertFalse(opened.voiceModules[0].hasParameterEntry)
+    }
 }

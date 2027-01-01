@@ -254,6 +254,33 @@ final class SaveAsStateTests: XCTestCase {
         state.undoManager.endUndoGrouping()
         XCTAssertEqual(state.suggestedFileName, "Fat Bass")
     }
+
+    /// Slot z pliku proponuje pełną nazwę tego pliku, nie nazwę patcha skróconą do 16 znaków
+    /// (zgłoszenie Kuby 2026-12-23). Nazwa patcha zmieniona po otwarciu ma pierwszeństwo.
+    func testSuggestedFileNameKeepsTheOpenedFileName() throws {
+        let baseName = "3VcoPolysynth — Clavia [5dde484d]"
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("g2-save-name-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent(baseName + ".pch2")
+        try PatchParser.emptyPatchFile.write(to: url)
+
+        let state = makePatchState()
+        state.load(url: url, intoSlot: 1)
+        XCTAssertNil(state.errorMessage)
+        XCTAssertEqual(state.patch.name, "3VcoPolysynth")
+        XCTAssertEqual(state.suggestedFileName(slot: 1), baseName)
+
+        state.undoManager.beginUndoGrouping()
+        state.setPatchName("Fat Bass")
+        state.undoManager.endUndoGrouping()
+        XCTAssertEqual(state.suggestedFileName(slot: 1), "Fat Bass")
+
+        let copy = folder.appendingPathComponent("Moja kopia basu numer dwa.pch2")
+        state.save(slot: 1, as: copy)
+        XCTAssertEqual(state.suggestedFileName(slot: 1), "Moja kopia basu numer dwa")
+    }
 }
 
 final class RecentFilesTests: XCTestCase {

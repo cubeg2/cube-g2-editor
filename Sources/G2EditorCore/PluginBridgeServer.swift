@@ -1,7 +1,7 @@
 // PluginBridgeServer.swift
 // Gniazdo mostu dla wtyczek DAW (plan: Docs/Plan projektu/05-wtyczka-daw.md §2).
 //
-// W przeciwieństwie do mostu Claude'a połączenia są STAŁE: wtyczka łączy się raz, na cały
+// Połączenia są STAŁE: wtyczka łączy się raz, na cały
 // czas życia w projekcie, i edytor sam wysyła jej zmiany slotu. Stąd wątek na połączenie
 // i osobna kolejka zapisu, żeby główny wątek nigdy nie czekał na klienta.
 //
@@ -108,6 +108,11 @@ public final class PluginBridgeServer: @unchecked Sendable {
         }
     }
 
+    /// Czeka, aż wyjdą linie wysłane wcześniej (każdy zapis ma limit 2 s).
+    public func flush() {
+        writeQueue.sync {}
+    }
+
     // MARK: - Wątki
 
     private func acceptLoop(_ fd: Int32) {
@@ -119,8 +124,12 @@ public final class PluginBridgeServer: @unchecked Sendable {
                 continue
             }
             var yes: Int32 = 1
-            // Bez tego zapis do klienta, który właśnie zniknął, zabiłby CAŁY edytor sygnałem.
-            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            // Bez tego zapis do klienta, który właśnie zniknął, zabiłby CAŁY edytor sygnałem. System
+            // odmawia, gdy klient rozłączył się, zanim go przyjęliśmy — takiego nie obsługujemy (#236).
+            guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                close(client)
+                continue
+            }
             var timeout = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             let id = lock.withLock { () -> ConnectionID? in

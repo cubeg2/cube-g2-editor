@@ -39,6 +39,11 @@ private final class RecordingTransport: G2Transport {
     func describeEndpoints() -> String {
         "recording"
     }
+
+    /// Ramka: `[długość:2][0x01][adresat][sesja][podkomenda][dane]…`
+    func frames(_ subCommand: UInt8) -> [[UInt8]] {
+        written.filter { $0.count > 5 && $0[5] == subCommand }
+    }
 }
 
 @MainActor
@@ -64,6 +69,47 @@ final class PluginPerformanceSendTests: XCTestCase {
             frame.indices.contains { index in Array(frame[index...].prefix(name.count)) == name }
         }, "nazwa performance'u idzie do Norda")
         XCTAssertGreaterThanOrEqual(transport.written.count, 2, "nazwa i sekcja 0x11 to dwie komendy")
+    }
+
+    private func connectedDevice() async -> (DeviceConnection, RecordingTransport) {
+        let transport = RecordingTransport()
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(transport)
+        return (DeviceConnection(connectedTo: manager), transport)
+    }
+
+    /// Sekcja 0x11 niesie też slot z fokusem — ten z pliku, nie ten wybrany w edytorze.
+    private func settingsFocused(on slot: Int) throws -> (settings: G2PerformanceSettings, data: Data) {
+        var settings = G2PerformanceSettings()
+        settings.focusedSlot = slot
+        let state = PatchState()
+        state.applyPerformanceSettings(settings, name: "Song Perf", actionName: "Test")
+        let message = try XCTUnwrap(PluginBridge.performanceMessage(state))
+        return try (settings, XCTUnwrap(Data(base64Encoded: XCTUnwrap(message["data"] as? String))))
+    }
+
+    func testSettingsFromTheSongLeaveTheFocusOnTheEditorsSlot() async throws {
+        let (settings, data) = try settingsFocused(on: 2)
+        let (device, transport) = await connectedDevice() // focus on A
+
+        device.queuePerformanceSettings(name: "Song Perf", performance: settings, fileData: data)
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertEqual(transport.frames(0x09).last?[6], 0, "the G2 is put back on slot A")
+        XCTAssertEqual(device.activeSlot, 0)
+    }
+
+    /// Okno Performance Settings: po otwarciu pliku z fokusem na A użytkownik przeszedł na B.
+    func testSendingTheSettingsKeepsTheSlotSelectedSinceTheFileWasOpened() async throws {
+        let (settings, data) = try settingsFocused(on: 0)
+        let (device, transport) = await connectedDevice()
+        await device.selectTargetSlot(1)
+        transport.written = []
+
+        await device.sendPerformanceHeader(settings, fileData: data)
+
+        XCTAssertEqual(transport.frames(0x09).last?[6], 1)
+        XCTAssertEqual(device.activeSlot, 1)
     }
 
     func testNothingIsQueuedWithoutADevice() async {

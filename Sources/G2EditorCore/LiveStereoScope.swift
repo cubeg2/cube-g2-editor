@@ -43,6 +43,23 @@ public final class LiveStereoScope {
     /// Korelacja kanałów −1…+1, wygładzona; `nil` przy ciszy (nie ma czego porównać).
     public private(set) var correlation: Double?
 
+    /// The loudest sample of the last seconds, for the automatic zoom: up at once, down slowly, so the picture does not
+    /// pump with every note. It stands while the plot is paused.
+    public private(set) var plotPeak = LiveStereoScope.meterFloorDB
+    /// The slow fall must not outrun the trail on the plot: half a second of it is 1.5 dB, less than `autoFill` leaves.
+    private nonisolated static let plotPeakFallPerTick = 0.1
+    /// How far from the centre the loudest sample stands with the automatic zoom (1 = the edge).
+    private nonisolated static let autoFill = 0.8
+
+    /// Gain that puts a sample of `peak` decibels at `autoFill`. Never below 1: the edge is then full scale.
+    public nonisolated static func autoGain(peak: Double) -> Double {
+        max(1, autoFill / pow(10, peak / 20))
+    }
+
+    nonisolated static func plotPeak(after previous: Double, fresh: Double) -> Double {
+        max(fresh, previous - plotPeakFallPerTick, meterFloorDB)
+    }
+
     /// Dół skali mierników.
     public nonisolated static let meterFloorDB = -60.0
     /// Opadanie wskazań: 0,8 dB na tyknięcie = 24 dB/s.
@@ -75,6 +92,7 @@ public final class LiveStereoScope {
         isPlaying = false
         isPaused = false
         history = []
+        plotPeak = Self.meterFloorDB
         resetMeters()
     }
 
@@ -115,6 +133,8 @@ public final class LiveStereoScope {
             correlation = nil
         }
         guard !isPaused else { return }
+        plotPeak = Self.plotPeak(after: plotPeak,
+                                 fresh: max(Self.peakDecibels(samples.left), Self.peakDecibels(samples.right)))
         history.append(Chunk(left: samples.left, right: samples.right))
         if history.count > Self.historyTicks {
             history.removeFirst(history.count - Self.historyTicks)

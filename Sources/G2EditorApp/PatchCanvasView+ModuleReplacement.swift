@@ -5,6 +5,7 @@ extension PatchCanvasView {
     @ViewBuilder
     func moduleReplacementPickerView(_ picker: ModuleReplacementPickerState) -> some View {
         let candidates = ModuleReplacementDatabase.candidates(for: picker.sourceTypeID)
+            .filter { G2Patch.allows(typeID: $0, in: area) }
         let screenRect = CGRect(
             x: picker.canvasRect.minX * zoom,
             y: picker.canvasRect.minY * zoom,
@@ -43,7 +44,7 @@ extension PatchCanvasView {
                                         .font(.system(size: 10, weight: .bold))
                                 }
                             }
-                            .foregroundStyle(isCurrent || isHovered ? Color.white : UIColor.lcdText)
+                            .foregroundStyle(isCurrent || isHovered ? Color.white : theme.lcdText)
                             .padding(.horizontal, 8)
                             .frame(width: menuWidth - 8, height: rowHeight)
                             .background(
@@ -51,7 +52,7 @@ extension PatchCanvasView {
                                     ? UIColor.buttonBlue.opacity(0.90)
                                     : isHovered
                                     ? UIColor.powerButtonOn.opacity(0.78)
-                                    : UIColor.lcdBackground
+                                    : theme.lcdBackground
                             )
                         }
                         .buttonStyle(.plain)
@@ -65,7 +66,7 @@ extension PatchCanvasView {
         }
         .padding(4)
         .frame(width: menuWidth, height: menuHeight, alignment: .top)
-        .background(UIColor.lcdBackground)
+        .background(theme.lcdBackground)
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .overlay {
             RoundedRectangle(cornerRadius: 4)

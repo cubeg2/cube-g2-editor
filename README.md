@@ -7,40 +7,16 @@ Cube G2 Editor keeps the familiar layout and workflow of the original G2 editor,
 so patches look and behave the way G2 players know them, and runs natively on
 current Macs.
 
-> **Public beta 0.1.12.** It is developed and tested on a real G2, but it is still
-> beta software that sends patches to your synth. **Back up your banks first**
-> (Synth ▸ Download Banks from G2…).
+> **Version 1.0** is developed and tested on a real Nord Modular G2. If something
+> doesn't work, looks wrong or feels awkward, please
+> [tell me](#feedback-and-bug-reports).
 >
-> This is an early beta. Please try everything you do with your G2 and
-> report what doesn't work, looks wrong or feels awkward — see
-> [Feedback and bug reports](#feedback-and-bug-reports).
-
-## New version on the way: January 1 at the latest
-
-Want it sooner? Fill in a short survey (about 2 minutes). Once 20 people have answered, I'll release it within two days.
-
-**[Fill in the survey](https://docs.google.com/forms/d/e/1FAIpQLSeoSqP36jOIYzCsFLuSn4FeuDXhBNf7V5pTh8YGOJLwOELDuQ/viewform)**
-
-What's new:
-
-- Work with several G2s at once: choose the one you edit in the top bar, or give each its own window. Copy modules between them, and send a patch or a whole performance from one G2 to another. Do you have two G2s? Please try it and tell me how it works.
-- New Perf button next to slots A–D: it switches the G2 between Patch and Performance mode, and the editor shows the four patches of that mode.
-- A separate Patch Mutator in every slot, as in the original editor.
-- Automatic knob assignment: Auto Assign, Fill Free Pages and the new Assign Wizard.
-- Right-click on switches and selector screens shows the list of values together with the rest of the menu.
-- The editor can offer to save your patch in the G2 when you quit (Settings ▸ General, off by default).
-- Loading a patch into a slot treats the keyboard as the original editor does, with an option in Settings.
-- Undo (⌘Z) now also works from floating panels and for the patch name, and gives back the Patch or Performance mode of the G2.
-- Select several knob assignments in Parameter Overview and clear them at once.
-- Performance: the slot you select on the Nord is now shown in the editor.
-- Morphs: more reliable copying and clearing, and no Morph Assign where the original editor has none.
-- Overlapping modules are moved apart when a patch is opened.
-- The slot bar fits better on smaller screens, and View ▸ Octave Buttons shows or hides the Oct buttons.
+> **Tip:** Synth ▸ Download Banks from G2… saves all your banks to your Mac.
 
 ## Download
 
 **[Download the latest release](https://github.com/cubeg2/cube-g2-editor/releases/latest)**
-(`Cube-G2-Editor-<version>-beta.dmg`)
+(`Cube-G2-Editor-<version>.dmg`)
 
 📄 **Shortcuts & Tricks:** a free four-page PDF with keyboard shortcuts and tips.
 [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
@@ -65,12 +41,17 @@ Requirements:
 You only need to do this once for every new version. Your settings and patches
 stay when you update.
 
+The first start may take a moment: the editor draws pictures of all the modules and
+makes a list of the patches in your folder. It does this once, and then it works
+much faster.
+
 *Why?* Cube G2 Editor is an independent app that isn't registered with Apple, so
 macOS can't verify it automatically. This is common for free, independent
 software.
 
-The editor checks GitHub for new versions once a day (Settings ▸ Updates). It
-only tells you; it never downloads or installs anything by itself.
+The editor checks GitHub for new versions and the editor's website for short news
+once a day (Settings ▸ Updates). It only tells you; it never downloads or installs
+anything by itself.
 
 ## What it does
 
@@ -79,15 +60,20 @@ only tells you; it never downloads or installs anything by itself.
   colors.
 - Four slots and performances, variations, morphs, parameter pages and the
   global knobs.
-- Module library with previews, cable chains, keyboard shortcuts you can change.
+- Several G2s at once, each in its own window if you like.
+- Module library with previews and short descriptions, cable chains, keyboard
+  shortcuts you can change.
+- Sequence Editor for all the step sequencers of a patch, with melodies, chords,
+  rhythms and whole loops.
 - Patch Mutator and Patch Adjuster for exploring new sounds.
+- Classic, Old School and two dark looks, with your own colors.
 - Spectrum and X-Y plot from your audio interface inputs.
 - Backup of the G2's memory banks to your Mac.
 - On-screen keyboard to play the selected slot.
 
 ## Feedback and bug reports
 
-The beta lives on the **Cube G2 Discord**: <https://discord.gg/2kUhfYRa2t>.
+Talk to me and other users on the **Cube G2 Discord**: <https://discord.gg/2kUhfYRa2t>.
 Post problems in `#bug-reports` and ideas in `#feedback`. You can also
 [open an issue](https://github.com/cubeg2/cube-g2-editor/issues/new/choose) here.
 

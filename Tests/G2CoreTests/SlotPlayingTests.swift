@@ -49,6 +49,10 @@ private final class AgreeingTransport: G2Transport {
 
 @MainActor
 final class SlotPlayingTests: XCTestCase {
+    override func tearDown() async throws {
+        UserDefaults.standard.setVolatileDomain([:], forName: UserDefaults.argumentDomain)
+    }
+
     private func fixtureURL(_ name: String) -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -194,5 +198,88 @@ final class SlotPlayingTests: XCTestCase {
 
         XCTAssertEqual(state.performance.slots.map(\.enabled), [true, true, true, true])
         XCTAssertEqual(state.selectedSlot, 1)
+    }
+
+    // MARK: - Loading a patch into a slot
+
+    /// The setting for this process only: tests run side by side share the saved one.
+    private func useLoadedPatchKeyboard(_ choice: LoadedPatchKeyboard) {
+        UserDefaults.standard.setVolatileDomain([
+            SilentSlotClick.storageKey: SilentSlotClick.addToPlaying.rawValue,
+            LoadedPatchKeyboard.storageKey: choice.rawValue,
+        ], forName: UserDefaults.argumentDomain)
+    }
+
+    /// A connected G2 on which only A plays and follows the keyboard, with a performance open.
+    private func loadingScene() async -> (PatchState, DeviceConnection) {
+        useLoadedPatchKeyboard(.unchanged)
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(AgreeingTransport())
+        let device = DeviceConnection(connectedTo: manager)
+        await device.setPlayingSlots([true, false, false, false])
+        let state = PatchState()
+        state.newPerformance()
+        device.onSlotSelectionEdited = { state.applySlotSelection(enabled: $0, keyboard: $1) }
+        return (state, device)
+    }
+
+    /// What the app does after a load into slot B: the patch goes out while the app
+    /// follows the focus to B — which is not a click on a silent slot.
+    private func loadIntoB(_ state: PatchState, _ device: DeviceConnection) async {
+        state.load(url: fixtureURL("test_3osc.pch2"), intoSlot: 1)
+        let send = Task { await device.send(state, onlyFocusedSlot: true) }
+        let focus = Task { await device.selectTargetSlot(state.selectedSlot) }
+        await focus.value
+        await send.value
+    }
+
+    func testALoadSwitchesTheSlotOnAndLeavesTheKeyboard() async {
+        let (state, device) = await loadingScene()
+
+        await loadIntoB(state, device)
+
+        XCTAssertEqual(device.playingSlots, [true, true, false, false])
+        XCTAssertEqual(device.keyboardSlots, [true, false, false, false], "as the original editor")
+        XCTAssertEqual(state.performance.slots.map(\.enabled), [true, true, false, false],
+                       "Save Performance keeps what plays")
+        XCTAssertEqual(state.performance.slots.map(\.keyboard), [true, false, false, false])
+    }
+
+    func testALoadCanAddTheKeyboardToTheSlot() async {
+        let (state, device) = await loadingScene()
+        useLoadedPatchKeyboard(.add)
+
+        await loadIntoB(state, device)
+
+        XCTAssertEqual(device.keyboardSlots, [true, true, false, false])
+        XCTAssertEqual(state.performance.slots.map(\.keyboard), [true, true, false, false])
+    }
+
+    func testABankLoadFollowsTheSameRule() async {
+        let (state, device) = await loadingScene()
+        useLoadedPatchKeyboard(.move)
+        let entry = G2BankEntry(kind: .patch, bank: 0, patch: 0, name: "Bank", category: 0)
+
+        state.focusSlot(1)
+        let load = Task { await device.loadFromBank(entry, intoSlot: 1) }
+        let focus = Task { await device.selectTargetSlot(1) }
+        await focus.value
+        await load.value
+
+        XCTAssertEqual(device.playingSlots, [true, true, false, false])
+        XCTAssertEqual(device.keyboardSlots, [false, true, false, false])
+    }
+
+    /// ⌘Z gives the keyboard back when the load had moved it to a slot that already played.
+    func testUndoOfALoadThatMovedTheKeyboardGivesItBack() {
+        useLoadedPatchKeyboard(.move)
+        let state = connectedState { [true, true, false, false] }
+        var restored: [PatchState.SlotPlayState?] = []
+        state.onSlotRestore = { restored.append($1) }
+
+        state.load(url: fixtureURL("test_3osc.pch2"), intoSlot: 1)
+        state.undoManager.undo()
+
+        XCTAssertEqual(restored.last??.keyboard, [true, false, false, false])
     }
 }

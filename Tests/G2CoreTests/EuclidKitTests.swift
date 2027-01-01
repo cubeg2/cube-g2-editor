@@ -1,4 +1,4 @@
-// EuclidKitTests.swift — the grouped Euclid presets and the kits for a group of sequencers.
+// EuclidKitTests.swift — the kits for a group of sequencers.
 
 @testable import G2Core
 import XCTest
@@ -6,50 +6,6 @@ import XCTest
 final class EuclidKitTests: XCTestCase {
     private func hitSteps(_ pattern: [Bool]) -> [Int] {
         pattern.enumerated().filter(\.element).map(\.offset)
-    }
-
-    // MARK: Presets
-
-    func testPresetsFitOneModuleAndHaveUniqueNames() {
-        let presets = EuclideanRhythm.presets
-        XCTAssertGreaterThanOrEqual(presets.count, 20)
-        XCTAssertEqual(Set(presets.map(\.name)).count, presets.count)
-        for preset in presets {
-            XCTAssertTrue((2 ... SequencerLayout.steps).contains(preset.steps), preset.name)
-            XCTAssertTrue((1 ... preset.steps).contains(preset.hits), preset.name)
-            XCTAssertTrue((0 ..< preset.steps).contains(preset.rotation), preset.name)
-        }
-    }
-
-    func testTheOriginalSevenPresetsAreStillThere() {
-        let expected = [("Four on the floor", 4, 16), ("Tresillo", 3, 8), ("Cinquillo", 5, 8), ("Bossa nova", 5, 16),
-                        ("Samba", 7, 16), ("Bell", 7, 12), ("Aksak", 4, 9)]
-        for (name, hits, steps) in expected {
-            let found = EuclideanRhythm.presets.first { $0.name == name }
-            XCTAssertEqual(found?.hits, hits, name)
-            XCTAssertEqual(found?.steps, steps, name)
-            XCTAssertEqual(found?.rotation, 0, name)
-        }
-    }
-
-    func testEveryCategoryHasPresetsAndTogetherTheyCoverTheList() {
-        var count = 0
-        for category in EuclideanRhythm.Category.allCases {
-            let list = EuclideanRhythm.presets(in: category)
-            XCTAssertFalse(list.isEmpty, category.title)
-            count += list.count
-        }
-        XCTAssertEqual(count, EuclideanRhythm.presets.count)
-    }
-
-    func testRotatedPresetsPlayWhereTheNameSays() {
-        func steps(_ name: String) -> [Int] {
-            let preset = EuclideanRhythm.presets.first { $0.name == name }!
-            return hitSteps(EuclideanRhythm.pattern(hits: preset.hits, steps: preset.steps, rotation: preset.rotation))
-        }
-        XCTAssertEqual(steps("Four on the floor"), [0, 4, 8, 12])
-        XCTAssertEqual(steps("Backbeat"), [4, 12])
-        XCTAssertEqual(steps("Offbeat hat"), [2, 6, 10, 14])
     }
 
     // MARK: Kits
@@ -64,7 +20,8 @@ final class EuclidKitTests: XCTestCase {
                 XCTAssertTrue((1 ... part.steps).contains(part.hits), "\(kit.name) \(part.role)")
                 let pattern = part.pattern()
                 XCTAssertEqual(pattern.count, part.steps)
-                XCTAssertEqual(pattern.filter { $0 }.count, part.hits)
+                XCTAssertEqual(pattern.filter { $0 }.count, part.hits, "\(kit.name) \(part.role)")
+                XCTAssertTrue((1 ... 16).allSatisfy { part.pattern(steps: $0).contains(true) }, "\(kit.name) \(part.role)")
             }
         }
     }
@@ -75,6 +32,18 @@ final class EuclidKitTests: XCTestCase {
         XCTAssertEqual(hitSteps(house.parts[1].pattern()), [4, 12])
         XCTAssertEqual(hitSteps(house.parts[2].pattern()), [2, 6, 10, 14])
         XCTAssertEqual(house.summary, "1 kick · 2 clap · 3 offbeat hat · 4 shaker")
+    }
+
+    func testKitsDifferAndEachIsInOneSubmenu() {
+        XCTAssertEqual(EuclidKit.Group.allCases.flatMap(\.kits).map(\.name), EuclidKit.all.map(\.name))
+        XCTAssertEqual(Set(EuclidKit.all.map { $0.parts.map { $0.pattern() } }).count, EuclidKit.all.count)
+    }
+
+    func testStepsThatAreNotSpreadEvenly() {
+        let kick = EuclidKit.Part("kick", at: [0, 10])
+        XCTAssertEqual(hitSteps(kick.pattern()), [0, 10])
+        XCTAssertEqual(hitSteps(kick.pattern(steps: 8)), [0])
+        XCTAssertEqual(hitSteps(EuclidKit.Part("bell", at: [0, 7], 12).pattern(steps: 16)), [0, 7, 12], "it starts again after its own steps")
     }
 
     func testAPartAdaptsToTheRowItIsWrittenTo() {
@@ -89,7 +58,7 @@ final class EuclidKitTests: XCTestCase {
     }
 
     func testPolymeterKitRepeatsAfterTheLeastCommonMultiple() throws {
-        let kit = try XCTUnwrap(EuclidKit.all.first { $0.name.hasPrefix("Polymeter") })
+        let kit = try XCTUnwrap(EuclidKit.all.first { $0.name == "Polymeter 5 · 7 · 9 · 11" })
         XCTAssertEqual(kit.parts.map(\.steps), [5, 7, 9, 11])
         func lcm(_ a: Int, _ b: Int) -> Int {
             var (x, y) = (a, b)

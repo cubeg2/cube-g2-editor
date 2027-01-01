@@ -4,7 +4,7 @@
 // Wtyczka jest pilotem jednego slotu — albo, w trybie Performance (Multi-timbral w DAW-ie),
 // wszystkich czterech: zajmuje je (`claim`), pobiera i odsyła patche, a edytor sam mówi jej,
 // kiedy slot się zmienił. USB zostaje w edytorze. Most jest
-// publiczny (w odróżnieniu od mostu Claude'a) — opis protokołu: Docs/Plan projektu/05-wtyczka-most.md.
+// publiczny — opis protokołu: Docs/Plan projektu/05-wtyczka-most.md.
 
 import Foundation
 import G2Core
@@ -70,6 +70,10 @@ public final class PluginBridge {
     /// Lista automatyki (`PluginAutomation`), którą dana wtyczka ostatnio od nas dostała, slot po
     /// slocie — wysyłamy tylko różnice. Brak slotu = jeszcze nic nie dostała (wyślemy całość).
     @ObservationIgnored private var sentAutomation: [ConnectionID: [Int: [Int: PluginAutomation.Entry]]] = [:]
+    /// Ile przystanków ma fader wariacji slotu — wtyczka rysuje tyle kropek.
+    @ObservationIgnored private var sentFadeStops: [ConnectionID: [Int: Int]] = [:]
+    /// Sloty, w których trwało przejście między wariacjami — ich gałki czekają na jego koniec.
+    @ObservationIgnored private var fadedAutomation: [ConnectionID: Set<Int>] = [:]
     @ObservationIgnored private var automationTask: Task<Void, Never>?
     /// Numer bieżącego kompletu obserwacji (`watch`) — starsze gasną przy odpaleniu.
     @ObservationIgnored private var watchGeneration = 0
@@ -144,6 +148,16 @@ public final class PluginBridge {
         let directory = URL(fileURLWithPath: server.path).deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try server.start()
+    }
+
+    /// Użytkownik zamyka edytor: każda wtyczka dostaje `editor_quit` i czeka na „Open Editor”,
+    /// zamiast podnosić edytor sama (decyzja użytkownika 2026-11-29). Wraca dopiero, gdy
+    /// wiadomości wyszły — zaraz potem proces znika.
+    public func announceQuit() {
+        for id in clients.keys {
+            send(["type": "editor_quit"], to: id)
+        }
+        server.flush()
     }
 
     public func stop() {
@@ -282,9 +296,18 @@ public final class PluginBridge {
                 // nowy stan wraca paczką `keyboard_slots`.
                 if let slot = try? Self.slot(message) { Task { await device?.toggleKeyboardSlot(slot) } }
                 return
-            case "transport":
-                // Bez odpowiedzi — przychodzi przy każdej zmianie tempa albo Play/Stop w DAW-ie.
-                followTransport(id, message)
+            case "transport", "clock_follow":
+                // Tempo goes to the G2 as MIDI clock, not over USB (too slow, user 2026-11-29).
+                // Plugins that still send these are ignored, without an error reply.
+                return
+            case "fade_setup":
+                // Fader wariacji z projektu DAW-a, zaraz po zajęciu slotu; bez odpowiedzi.
+                if let state, let slot = try? Self.slot(message), clients[id]?.slots.contains(slot) == true,
+                   let values = message["values"] as? [[Any]]
+                {
+                    state.restoreVariationFade(PluginAutomation.fadeSetup(values, over: state.variationFade(slot: slot)),
+                                               slot: slot)
+                }
                 return
             case "learn_map":
                 reply = try learnMap(id, message)
@@ -319,6 +342,7 @@ public final class PluginBridge {
                              host: message["host"] as? String ?? "",
                              slots: clients[id]?.slots ?? [], performance: clients[id]?.performance ?? false,
                              midiPort: clients[id]?.midiPort ?? "", group: clients[id]?.group ?? "")
+        self.device?.startMidiClock()
         let device = deviceInfo()
         // Stan urządzenia jedzie w powitaniu — pierwsze sprawdzenie zmian nie powtarza go.
         if sentDevice == nil { sentDevice = device }
@@ -357,6 +381,7 @@ public final class PluginBridge {
             clients[loser]?.performance = false
             sentVersions[loser] = nil
             sentAutomation[loser] = nil
+            sentFadeStops[loser] = nil
             sentSequencers[loser] = nil
             sentPages[loser] = nil
             sentArp[loser] = nil
@@ -378,6 +403,7 @@ public final class PluginBridge {
         sentVersions[id] = Dictionary(uniqueKeysWithValues: zip(wanted, infos.map { $0["version"] as? String ?? "" }))
         // Pełna lista automatyki i sekwencery pójdą zaraz po odpowiedzi na zajęcie.
         sentAutomation[id] = nil
+        sentFadeStops[id] = nil
         sentSequencers[id] = nil
         sentPlayheads[id] = nil
         sentPages[id] = nil
@@ -434,6 +460,7 @@ public final class PluginBridge {
         clients[id]?.performance = false
         sentVersions[id] = nil
         sentAutomation[id] = nil
+        sentFadeStops[id] = nil
         sentSequencers[id] = nil
         sentPlayheads[id] = nil
         sentPages[id] = nil
@@ -552,18 +579,39 @@ public final class PluginBridge {
         // Całość jedną komendą, nie różnicą modułów (#192); inaczej slot nieaktywny w ogóle nie trafiłby do Norda.
         state.replaceSlotWholeFromFile(slot: slot, patch: patch, fileData: nil,
                                        actionName: host.isEmpty ? "Patch from Plugin" : "Patch from \(host)")
-        device?.sendWholeSlot(slot: slot, patch: state.slots[slot], fileData: nil)
+        // A Performance plugin writes the song's patches; which slots play comes with the
+        // song's performance settings (`put_performance`), possibly before these patches.
+        sendToDevice(state, slot: slot, fileData: nil, lights: clients[id]?.performance == true ? .keep : .load)
         let version = SlotFingerprint.version(of: state.slots[slot])
         sentVersions[id, default: [:]][slot] = version
         return ["type": "stored", "slot": Self.letter(slot), "version": version]
     }
 
+    /// Cały slot do Norda, a potem fokus z powrotem na slot wybrany w edytorze (czytany dopiero po wysyłce).
+    /// Zapis z wtyczki nie zmienia tego, co edytor pokazuje i czym kręcą jego gałki.
+    private func sendToDevice(_ state: PatchState, slot: Int, fileData: Data?,
+                              lights: DeviceConnection.SlotLights = .load)
+    {
+        device?.sendWholeSlot(slot: slot, patch: state.slots[slot], fileData: fileData, lights: lights)
+        device?.queueAfterStructureSync { [state] device in
+            await device.returnFocus(to: state.selectedSlot)
+        }
+    }
+
     /// Nuty z DAW-a → sloty tej wtyczki (droga: `DeviceConnection.playNotes`). Grać może tylko
     /// wtyczka, która trzyma slot; czekająca jest cicha.
+    ///
+    /// `beats` (obok `events`, ta sama długość; −1 = bez miejsca) i `bpm` — miejsce nuty w utworze,
+    /// gdy DAW gra (2026-11-29). Edytor wypuszcza ją wtedy według zegara DAW-a, nie od razu.
+    /// `offset` — Timing offset z okna wtyczki w ms (ujemne = wcześniej), tylko dla nut z miejscem.
     private func playNotes(_ id: ConnectionID, _ message: [String: Any]) {
         guard let client = clients[id], let device, let events = message["events"] as? [[Int]] else { return }
-        for (slot, notes) in Self.route(events, client: client) {
-            device.playNotes(notes, slot: slot, port: client.midiPort)
+        let beats = message["beats"] as? [Double] ?? []
+        let bpm = message["bpm"] as? Double
+        let offset = message["offset"] as? Double ?? 0
+        for group in Self.route(events, beats: beats, client: client) {
+            device.playNotes(group.notes, slot: group.slot, port: client.midiPort, beat: group.beat, bpm: bpm,
+                             offset: offset)
         }
     }
 
@@ -930,7 +978,7 @@ public final class PluginBridge {
         let fileData = try? Data(contentsOf: URL(fileURLWithPath: path))
         state.replaceSlotWholeFromFile(slot: slot, patch: patch, fileData: fileData,
                                        actionName: host.isEmpty ? "Load Patch from Plugin" : "Load Patch from \(host)")
-        device?.sendWholeSlot(slot: slot, patch: state.slots[slot], fileData: fileData)
+        sendToDevice(state, slot: slot, fileData: fileData)
         loadedFrom[slot] = (path, patch.name)
         return ["type": "loaded", "slot": Self.letter(slot), "name": patch.name]
     }
@@ -985,6 +1033,11 @@ public final class PluginBridge {
         // (zegar, zakresy klawiszy, Hold, sloty grające). Szkielet sekcji bierzemy z pliku piosenki.
         // Bez Norda nic nie idzie — ustawienia czekają w edytorze do „Send to G2”.
         device?.queuePerformanceSettings(name: state.performanceName, performance: state.performance, fileData: data)
+        // Right after connecting the window may take the G2's content between this message and
+        // the send, and would then keep settings the G2 no longer has (#209).
+        device?.queueAfterStructureSync { [state, name = state.performanceName, sent = state.performance] _ in
+            state.followSentPerformance(sent, name: name)
+        }
         return ["type": "stored_performance"]
     }
 
@@ -1013,19 +1066,6 @@ public final class PluginBridge {
     /// Nazwa i plik razem — wtyczka dostaje wiadomość ponownie, gdy zmieni się któreś z nich.
     private static func performanceLabel(_ state: PatchState) -> String {
         "\(state.performanceName)\u{0}\(fileName(state))"
-    }
-
-    /// Etap 6a: tempo i Play/Stop DAW-a prowadzą zegar G2 (`transport {bpm, playing}`). Tylko od
-    /// wtyczki, która trzyma slot; wysyłamy tylko to, co się różni od stanu Norda — kilka ścieżek
-    /// z wtyczką przysyła to samo. Zegar zewnętrzny (MIDI) blokuje tempo, jak pasek edytora.
-    private func followTransport(_ id: ConnectionID, _ message: [String: Any]) {
-        guard clients[id]?.slots.isEmpty == false, let device, device.status == .connected else { return }
-        if let bpm = message["bpm"] as? Int, device.clockBPM != G2UsbProtocol.clampedBPM(bpm) {
-            Task { await device.setMasterClock(bpm) }
-        }
-        if let playing = message["playing"] as? Bool, device.clockRunning != playing {
-            Task { await device.setClockRunning(playing) }
-        }
     }
 
     /// Mapa Learn jednego slotu: `learn_map {slot, map: [[id, location, module, param], …]}`.
@@ -1060,6 +1100,11 @@ public final class PluginBridge {
         for (id, baselines) in learning {
             for (slot, before) in baselines.sorted(by: { $0.key < $1.key }) where state.slots.indices.contains(slot) {
                 let now = state.slots[slot]
+                // Fader wariacji rusza wieloma parametrami naraz — to nie ruch gałki.
+                if state.isVariationFading(slot: slot) {
+                    learning[id]?[slot] = now
+                    continue
+                }
                 guard let touched = PluginAutomation.touchedParameter(before: before, after: now) else {
                     // Inna wariacja albo inny patch — od tej chwili liczymy od nowa.
                     if before.activeVariation != now.activeVariation { learning[id]?[slot] = now }
@@ -1079,19 +1124,23 @@ public final class PluginBridge {
     /// `events` = `[[on, key, velocity, channel], …]`, kanał 0…15. Tryb Slot: kanał z DAW-a
     /// pomijamy — o kanale decyduje slot. Tryb Performance: kanał 0…3 wybiera slot A…D,
     /// wyższe odpadają (G2 ma cztery sloty). Kolejność w obrębie slotu zostaje.
-    static func route(_ events: [[Int]], client: Client) -> [(slot: Int, notes: [Note])] {
-        var groups: [(slot: Int, notes: [Note])] = []
-        for event in events {
+    /// `beats[i]` — miejsce zdarzenia `i` w utworze (ujemne albo brak = od razu); grupa to slot + beat.
+    static func route(_ events: [[Int]], beats: [Double] = [],
+                      client: Client) -> [(slot: Int, notes: [Note], beat: Double?)]
+    {
+        var groups: [(slot: Int, notes: [Note], beat: Double?)] = []
+        for (index, event) in events.enumerated() {
             guard event.count >= 2, (0 ... 127).contains(event[1]) else { continue }
             let channel = event.count >= 4 ? event[3] : 0
             let slot = client.performance ? channel : client.slots.first ?? -1
             guard client.slots.contains(slot) else { continue }
             let velocity = event.count >= 3 ? UInt8(min(max(event[2], 0), 127)) : 100
             let note = (key: UInt8(event[1]), velocity: velocity, on: event[0] != 0)
-            if let index = groups.firstIndex(where: { $0.slot == slot }) {
-                groups[index].notes.append(note)
+            let beat = beats.indices.contains(index) && beats[index] >= 0 ? beats[index] : nil
+            if let found = groups.firstIndex(where: { $0.slot == slot && $0.beat == beat }) {
+                groups[found].notes.append(note)
             } else {
-                groups.append((slot, [note]))
+                groups.append((slot, [note], beat))
             }
         }
         return groups
@@ -1104,6 +1153,7 @@ public final class PluginBridge {
         sentPerformance[id] = nil
         sentVersions[id] = nil
         sentAutomation[id] = nil
+        sentFadeStops[id] = nil
         sentSequencers[id] = nil
         sentRhythmBank.remove(id)
         sentPages[id] = nil
@@ -1212,6 +1262,8 @@ public final class PluginBridge {
             _ = state?.performance
             _ = state?.adjuster
             _ = state?.selectedSlot
+            _ = state?.variationFades
+            _ = state?.fadingSlots
             _ = device?.bankEntries
             _ = device?.keyboardSlots
             _ = device?.playingSlots
@@ -1245,30 +1297,7 @@ public final class PluginBridge {
         checkLearning()
         for (id, client) in clients {
             for slot in client.slots where state.slots.indices.contains(slot) {
-                let now = PluginAutomation.snapshot(state, slot: slot, learn: learnMaps[id]?[slot] ?? [:])
-                let before = sentAutomation[id]?[slot]
-                var values: [[Any]] = []
-                var names: [[Any]] = []
-                for key in PluginAutomation.ids {
-                    guard let entry = now[key] else { continue }
-                    let old = before?[key]
-                    if old?.value != entry.value || old?.text != entry.text {
-                        values.append([key, entry.value, entry.text])
-                    }
-                    if old?.name != entry.name || old?.module != entry.module,
-                       before == nil ? !entry.name.isEmpty : true
-                    {
-                        names.append(entry.module.isEmpty ? [key, entry.name] : [key, entry.name, entry.module])
-                    }
-                }
-                guard !values.isEmpty || !names.isEmpty else { continue }
-                sentAutomation[id, default: [:]][slot] = now
-                let variationMoved = before?[PluginAutomation.variation] != now[PluginAutomation.variation]
-                var message: [String: Any] = ["type": "automation", "slot": Self.letter(slot), "values": values,
-                                              "page": state.patchParameterPage,
-                                              "touch": before != nil && names.isEmpty && !variationMoved]
-                if !names.isEmpty { message["names"] = names }
-                send(message, to: id)
+                pushAutomation(id, slot: slot, state: state)
             }
             pushSequencers(id, client: client, state: state)
             pushPages(id, client: client, state: state)
@@ -1277,6 +1306,69 @@ public final class PluginBridge {
             pushFocus(id, state: state)
             pushKeyboard(id)
         }
+    }
+
+    private func pushAutomation(_ id: ConnectionID, slot: Int, state: PatchState) {
+        var now = PluginAutomation.snapshot(state, slot: slot, learn: learnMaps[id]?[slot] ?? [:])
+        let stops = state.header(slot: slot).faderStops.count
+        if sentFadeStops[id]?[slot] != stops {
+            sentFadeStops[id, default: [:]][slot] = stops
+            send(["type": "fade_stops", "slot": Self.letter(slot), "count": stops], to: id)
+        }
+        guard let before = sentAutomation[id]?[slot] else {
+            sentAutomation[id, default: [:]][slot] = now
+            sendAutomation(PluginAutomation.ids, now, before: nil, touch: false, slot: slot, state: state, to: id)
+            return
+        }
+        // W buforze odsłuchu nie gra żadna z ośmiu wariacji — DAW zostaje przy ostatniej.
+        if state.slots[slot].activeVariation >= G2Patch.initVariation {
+            now[PluginAutomation.variation] = before[PluginAutomation.variation]
+        }
+        // Przejście między wariacjami rusza gałkami i morfami patcha. Nagrać ma się sam fader, więc
+        // reszta czeka na koniec przejścia i wtedy idzie jako nowe wartości, nie jako ruch ręki.
+        let others = PluginAutomation.ids.filter { !PluginAutomation.fades.contains($0) }
+        let fading = state.isVariationFading(slot: slot)
+        if fading {
+            for key in others {
+                now[key] = before[key]
+            }
+        }
+        sentAutomation[id, default: [:]][slot] = now
+        // Fader, który tylko poszedł za przyciskiem wariacji, to nie ruch do nagrania.
+        sendAutomation(Array(PluginAutomation.fades), now, before: before,
+                       touch: fading || state.variationComesFromFade(slot: slot), slot: slot, state: state, to: id)
+        if fading {
+            fadedAutomation[id, default: []].insert(slot)
+            return
+        }
+        let afterFade = fadedAutomation[id]?.remove(slot) != nil
+        let variationMoved = before[PluginAutomation.variation] != now[PluginAutomation.variation]
+        sendAutomation(others, now, before: before, touch: !variationMoved && !afterFade, slot: slot, state: state, to: id)
+    }
+
+    private func sendAutomation(_ keys: [Int], _ now: [Int: PluginAutomation.Entry],
+                                before: [Int: PluginAutomation.Entry]?, touch: Bool, slot: Int, state: PatchState,
+                                to id: ConnectionID)
+    {
+        var values: [[Any]] = []
+        var names: [[Any]] = []
+        for key in keys {
+            guard let entry = now[key] else { continue }
+            let old = before?[key]
+            if old?.value != entry.value || old?.text != entry.text {
+                values.append([key, entry.value, entry.text])
+            }
+            if old?.name != entry.name || old?.module != entry.module, before == nil ? !entry.name.isEmpty : true {
+                names.append(entry.module.isEmpty ? [key, entry.name] : [key, entry.name, entry.module])
+            }
+        }
+        guard !values.isEmpty || !names.isEmpty else { return }
+        var message: [String: Any] = ["type": "automation", "slot": Self.letter(slot), "values": values,
+                                      "page": state.patchParameterPage, "touch": touch && names.isEmpty]
+        if !names.isEmpty { message["names"] = names }
+        // Wariacja, na której stanął fader, to nie wciśnięty przycisk — DAW jej nie nagrywa.
+        if state.variationComesFromFade(slot: slot) { message["fade"] = true }
+        send(message, to: id)
     }
 
     /// `keyboard_slots {slots: [Bool × 4], playing: [Bool × 4]}` — za którymi slotami idzie klawiatura Norda

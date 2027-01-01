@@ -181,9 +181,22 @@ enum KnobFace {
     /// `fraction` (0…1, jak wskaźnik) potrzebuje tylko styl Future — pasek wartości.
     @discardableResult
     static func draw(_ ctx: GraphicsContext, center c: CGPoint, radius r: CGFloat,
-                     style look: KnobLook, fraction: Double) -> CGFloat
+                     style look: KnobLook, fraction: Double, theme: CanvasTheme = .classic) -> CGFloat
     {
         let outer = circle(c, r)
+        if let outline = theme.outline {
+            // Sam obrys; środek w kolorze panelu, żeby linie dekoracji nie przechodziły pod gałką.
+            ctx.fill(Path(ellipseIn: outer), with: .color(theme.modulePanel))
+            ctx.stroke(Path(ellipseIn: outer.insetBy(dx: 0.3, dy: 0.3)), with: .color(outline.knob), lineWidth: 0.6)
+            return r * 0.86
+        }
+        if theme.look == .oldSchool {
+            // Biała tarcza w ciemnej obręczy, jak w pierwszym edytorze; styl gałek jej nie zmienia.
+            let face = r * 0.88
+            ctx.fill(Path(ellipseIn: outer), with: .color(Color(white: 0.31)))
+            ctx.fill(Path(ellipseIn: circle(c, face)), with: gradient(0.99, 0.78, in: circle(c, face)))
+            return face
+        }
         switch look.style {
         case .light:
             // Blik: jaśniej u lewej-góry, ciemniej u prawej-dołu — wypukłość. W środku
@@ -206,16 +219,19 @@ enum KnobFace {
 
     /// Wskaźnik wartości: kreska od środka ku brzegowi tarczy `face`.
     static func drawPointer(_ ctx: GraphicsContext, center c: CGPoint, radius r: CGFloat,
-                            face: CGFloat, fraction: Double, style look: KnobLook, dimmed: Bool = false)
+                            face: CGFloat, fraction: Double, style look: KnobLook, dimmed: Bool = false,
+                            theme: CanvasTheme = .classic)
     {
-        let future = look.style == .future
+        let isOldSchool = theme.look == .oldSchool
+        let future = look.style == .future && theme.outline == nil && !isOldSchool
         let angle = CGFloat(135.0 + fraction * 270.0) * (.pi / 180.0)
         let length = face * (future ? 0.80 : 0.72)
         var pointer = Path()
         pointer.move(to: c)
         pointer.addLine(to: CGPoint(x: c.x + cos(angle) * length, y: c.y + sin(angle) * length))
-        let color = look.blackPointer ? UIColor.knobFuturePointer : .white
-        ctx.stroke(pointer, with: .color(color.opacity(dimmed ? 0.45 : look.blackPointer ? 1 : 0.9)),
+        let black = isOldSchool || (look.blackPointer && theme.outline == nil)
+        let color = theme.outline?.knob ?? (black ? UIColor.knobFuturePointer : .white)
+        ctx.stroke(pointer, with: .color(color.opacity(dimmed ? 0.45 : black ? 1 : 0.9)),
                    style: StrokeStyle(lineWidth: max(future ? 0.6 : 0.5, r * (future ? 0.14 : 0.15)),
                                       lineCap: .round))
     }
@@ -340,35 +356,46 @@ enum Bevel {
 /// jest wymagana, więc nowy element nie może po cichu zgubić cieniowania — do 2026-09-27
 /// każde miejsce powtarzało te trzy kroki samo i kilka ekranów zostało płaskich.
 enum PanelFace {
+    /// `accent` — kolor ramki w ciemnych wyglądach, gdy nie jest to zwykły niebieski
+    /// przycisk (Power, reset nad gałką). W Classic bez znaczenia.
     static func raised(_ ctx: GraphicsContext, _ shape: Path, fill: Color,
-                       border: Color = UIColor.buttonBorder, lineWidth: CGFloat = 0.4, shaded: Bool)
+                       border: Color = UIColor.buttonBorder, accent: Color? = nil, lineWidth: CGFloat = 0.4,
+                       shaded: Bool, theme: CanvasTheme)
     {
+        if let outline = theme.outline {
+            // Wypełnienie jest przezroczyste — pod nim panel, żeby zakrył linie dekoracji.
+            ctx.fill(shape, with: .color(theme.modulePanel))
+            ctx.fill(shape, with: .color(fill))
+            ctx.stroke(shape, with: .color(accent ?? outline.button), lineWidth: 0.45)
+            return
+        }
         ctx.fill(shape, with: .color(fill))
         ctx.stroke(shape, with: .color(border), lineWidth: lineWidth)
         if shaded { Bevel.raise(ctx, shape) }
     }
 
     static func raised(_ ctx: GraphicsContext, _ rect: CGRect, cornerRadius: CGFloat, fill: Color,
-                       border: Color = UIColor.buttonBorder, lineWidth: CGFloat = 0.4, shaded: Bool)
+                       border: Color = UIColor.buttonBorder, accent: Color? = nil, lineWidth: CGFloat = 0.4,
+                       shaded: Bool, theme: CanvasTheme)
     {
         raised(ctx, Path(roundedRect: rect, cornerRadius: cornerRadius), fill: fill,
-               border: border, lineWidth: lineWidth, shaded: shaded)
+               border: border, accent: accent, lineWidth: lineWidth, shaded: shaded, theme: theme)
     }
 
     /// `fill: nil` — zawartość ekranu narysowano wcześniej, pod ramką (siatka SeqNote).
     static func recessed(_ ctx: GraphicsContext, _ shape: Path, fill: Color?,
-                         border: Color = UIColor.screenBorder, lineWidth: CGFloat = 0.5, shaded: Bool)
+                         border: Color? = nil, lineWidth: CGFloat = 0.5, shaded: Bool, theme: CanvasTheme)
     {
         if let fill { ctx.fill(shape, with: .color(fill)) }
-        ctx.stroke(shape, with: .color(border), lineWidth: lineWidth)
+        ctx.stroke(shape, with: .color(border ?? theme.screenBorder), lineWidth: lineWidth)
         if shaded { Bevel.recess(ctx, shape) }
     }
 
     static func recessed(_ ctx: GraphicsContext, _ rect: CGRect, cornerRadius: CGFloat, fill: Color?,
-                         border: Color = UIColor.screenBorder, lineWidth: CGFloat = 0.5, shaded: Bool)
+                         border: Color? = nil, lineWidth: CGFloat = 0.5, shaded: Bool, theme: CanvasTheme)
     {
         recessed(ctx, Path(roundedRect: rect, cornerRadius: cornerRadius), fill: fill,
-                 border: border, lineWidth: lineWidth, shaded: shaded)
+                 border: border, lineWidth: lineWidth, shaded: shaded, theme: theme)
     }
 }
 
@@ -513,7 +540,7 @@ struct ConnectorCycleKey: Hashable {
 // MARK: - Hover state
 
 /// Element UI pod kursorem myszy (knob lub interaktywny przycisk).
-struct ParamHoverHit {
+struct ParamHoverHit: Equatable {
     let moduleID: Int
     let paramIndex: Int
     let infoFunc: Int // dla knobów — indeks g2InfoFunction; -1 = brak
@@ -537,6 +564,31 @@ struct ParamHoverHit {
     /// bez tej flagi hover pokazywał zawsze surowe `parameters[0]` (najczęściej 0),
     /// niezależnie od faktycznie wybranego stanu.
     var usesModes: Bool = false
+}
+
+/// What the pointer stands over: it decides which menu the right button opens and which cables light up.
+enum CanvasHoverTarget: Equatable {
+    case socket(G2Cable), control(ParamHoverHit), module(Int), cable(G2Cable), background
+}
+
+/// The pointer over a canvas. Not observed on purpose: a move alone redraws nothing.
+@MainActor
+final class CanvasPointer {
+    var location: CGPoint = .zero
+    /// What the canvas last drew itself for.
+    var shown: CanvasHoverTarget?
+}
+
+// MARK: - Find in Patch
+
+/// What the Find bar shows on one canvas.
+struct FoundModules: Equatable {
+    let ids: Set<Int>
+    /// The match Enter stopped at, or the module of the row in the Levels window.
+    let currentID: Int?
+    /// Levels window: the cables that feed the module; all others dim with the canvas.
+    /// `nil` = Find in Patch, which leaves the cables alone.
+    var feeding: [G2Cable]?
 }
 
 // MARK: - Module drag state
@@ -573,17 +625,6 @@ struct SelectorPickerState: Identifiable {
     /// Pozycja listy jest z niego wyliczana na nowo przy każdej zmianie zoomu.
     let canvasRect: CGRect
     let selectedValue: Int
-    /// Wartości przycisku panelu (ButtonFlat, LevelShift, typ wyjścia) otwartego prawym
-    /// klawiszem. Niepuste = lista rysuje się jako ten sam przycisk powielony w dół,
-    /// a nie jako ekran ani menu.
-    var panelOptions: [String] = []
-    /// Lista kwadratowych przycisków rozmiaru Power („P+", „B") zamiast podłużnych
-    /// ButtonFlat — inny promień, margines i kerning napisu.
-    var panelPowerSized: Bool = false
-    /// Pełne nazwy wartości do dymka. Na kwadracikach mieści się jedna litera albo
-    /// litera ze znakiem, więc „B" bez podpowiedzi nie mówi nic — dymek rozwija je do
-    /// `Bip`/`Pos`/`Neg` i `Pos`/`PosInv`/… Puste = dymek pokazuje samą etykietę.
-    var panelTooltips: [String] = []
 }
 
 /// Stan menu podmiany otwartego z kolorowego przycisku w nagłówku modułu.
@@ -602,15 +643,21 @@ struct PatchCanvasView: View {
     let zoom: CGFloat
     var hiddenColors: Set<CableColor> = []
     var cableShakeSeed: UInt64 = 0
+    /// Od kiedy biegnie animacja sygnału (`SignalFlowLayer`); `nil` = nie ma jej.
+    var signalFlowStart: Date?
     /// Nakładka żółtych dymków (F5–F8) — patrz `PatchCanvasView+Overlays.swift`.
     var overlayMode: CanvasOverlayMode = .none
     /// Wygląd kabli i sposób kręcenia gałkami — okno „Setup ▸ Options" (str. 125).
     var cableStyle: CableStyle = .curved3D
+    /// Nasycenie i przezroczystość kabli (Settings ▸ Display).
+    var cableTone = CableTone()
     var knobControl: KnobControl = .vertical
     /// Wygląd tarcz gałek (styl, podział i kolor paska Future); podglądy modułów biorą zapisany wybór.
     var knobStyle: KnobLook = .stored
     /// Przyciski wypukłe, ekrany wgłębione (`Bevel`) — wyłącznik w menu View.
     var panelShading: Bool = PanelShading.stored
+    /// Kolory kanwy i modułów (Settings ▸ Display); podglądy modułów biorą zapisany wybór.
+    var theme: CanvasTheme = .stored
     /// Pod kanwą leży warstwa ze spektrogramem emulatora — wtedy kanwa NIE maluje
     /// swojego tła, bo zasłoniłaby obraz (patrz `SpectrogramPanel.swift`).
     var showsBackdrop: Bool = false
@@ -639,6 +686,8 @@ struct PatchCanvasView: View {
     /// Tryb podglądu — wyłącza NSViewRepresentable overlay (DropTarget) i nakładki interakcji.
     /// Używany przez ImageRenderer przy generowaniu drag image.
     var isPreviewMode: Bool = false
+    /// Czy ⌘C, ⌘V, ⌘A i Delete są tej kanwy — patrz `CanvasViewState.ownsShortcuts`.
+    var ownsShortcuts = true
     /// Callback wywoływany gdy użytkownik zmieni wartość parametru przeciągając knob.
     var onParameterChange: ((_ moduleID: Int, _ paramIndex: Int, _ newValue: Int) -> Void)?
     /// Zmiana chwilowa (przycisk Push) — wartość wraca sama, więc nie trafia na stos undo.
@@ -686,12 +735,29 @@ struct PatchCanvasView: View {
     /// Indeks cyklowania kabli: który kabel podnieść przy kolejnym dragu z danego gniazda.
     @State var cycleIndex: [ConnectorCycleKey: Int] = [:]
 
-    // Hover
+    /// Hover
     @State var hoverHit: ParamHoverHit?
-    @State var hoverScreenPt: CGPoint = .zero
+    /// Gdzie stoi mysz. Odczyt wiąże widok tylko z `hoverRevision`, nie z każdym ruchem.
+    var hoverScreenPt: CGPoint {
+        _ = hoverRevision
+        return pointer.location
+    }
+
+    /// Klasa, nie `@State` z punktem: do 2026-12-31 każdy ruch myszy nad patchem rysował od nowa
+    /// wszystkie moduły i kable → [[Docs/ui/canvas-performance]].
+    @State var pointer = CanvasPointer()
+    /// Podbijany, gdy pod myszą jest coś innego niż przy ostatnim rysowaniu.
+    @State private var hoverRevision = 0
     /// Mysz nad kanwą — `hoverScreenPt` zostaje po wyjściu, a dymek ekranu w porównaniu
     /// wariacji ma wtedy zniknąć.
     @State var hoverInCanvas = false
+    /// Where the modules waiting to be pasted would go. Read only by their outlines.
+    @State private var pasteCell = PasteCell()
+
+    /// The Add Module window (key M) → `PatchCanvasView+QuickAdd.swift`.
+    @State var quickAdd: QuickAddModel?
+    /// Where the last module added this way went, and its number.
+    @State var lastQuickAdd: (point: CGPoint, moduleID: Int)?
 
     /// Gotowe obrazki modułów — patrz `ModuleRasterCache`. Podglądy (`isPreviewMode`)
     /// rysują wektorowo i tej pamięci nie tykają.
@@ -704,6 +770,41 @@ struct PatchCanvasView: View {
     /// podczas gestu pinch zamiast przerysowywania wszystkich ścieżek béziera.
     @State private var cableRasterImage: CGImage?
     @State private var cableRasterZoom: CGFloat = 0
+    /// Z czego ten obrazek powstał. Bez tego gest zoomu pokazywał na chwilę kable sprzed
+    /// schowania, zmiany przezroczystości albo przesunięcia modułu.
+    @State private var cableRasterKey: CableRasterKey?
+
+    struct CableRasterKey: Equatable {
+        var cables: [G2Cable]
+        var places: [Int]
+        var hiddenColors: Set<CableColor>
+        var shakeSeed: UInt64
+        var style: CableStyle
+        var tone: CableTone
+    }
+
+    var currentCableRasterKey: CableRasterKey {
+        var places: [Int] = []
+        places.reserveCapacity(modules.count * 4)
+        for module in modules {
+            places.append(module.id)
+            places.append(module.typeID)
+            places.append(module.column)
+            places.append(module.row)
+        }
+        return CableRasterKey(cables: cables, places: places,
+                              hiddenColors: hiddenColors, shakeSeed: cableShakeSeed, style: cableStyle, tone: cableTone)
+    }
+
+    /// Od czego zależy rysunek kabli. Nie ma tu żadnej wartości parametru: gałka kabli nie rusza.
+    private var cableLayerKey: CableLayer.Key {
+        CableLayer.Key(
+            content: currentCableRasterKey, zoom: zoom, size: canvasSize, theme: theme,
+            highlighted: highlightedCables(), rasterZoom: rasters.rasterZoom, imageZoom: cableRasterZoom,
+            isDragging: moduleDrag != nil || connectorDrag != nil || repatchDrag != nil || rubberBandCurrent != nil
+        )
+    }
+
     /// Przeciągany Building Block nad kanwą — `BlockDropGhost`.
     @State private var blockHover: BlockDropHover?
 
@@ -733,6 +834,10 @@ struct PatchCanvasView: View {
     @State var incDecRepeatTask: Task<Void, Never>?
     // Przycisk Push (np. On w SwOnOffM): wciśnięty do puszczenia myszy (patrz pushPressGesture)
     @State var pushHold: (moduleID: Int, codeRef: Int)?
+    /// Przeciąganie po krokach sekwencera ustawia je na jedną wartość (patrz `stepPaintBegin`).
+    @State var stepPaint: StepPaintState?
+    /// Przeciąganie zaczęte na przycisku modułu — nie przesuwa modułu.
+    @State var controlPressStart: CGPoint?
     /// Rozwijana lista wartości ekranowego selektora.
     @State var selectorPicker: SelectorPickerState?
     /// Wartość wiersza rozwiniętej listy aktualnie pod kursorem (podświetlenie).
@@ -754,6 +859,8 @@ struct PatchCanvasView: View {
     @State var focusedParam: ParameterFocus?
     /// Gałki ruszone na Nordzie i kiedy — ramkę mają przez `deviceTouchHold` sekund.
     @State var deviceTouchedAt: [ParameterFocus: Date] = [:]
+    /// Zdejmuje ramki z gałek, których Nord już nie rusza.
+    @State var deviceTouchCleanup: Task<Void, Never>?
     /// Dymek wartości po strzałkach ↑↓ — patrz `PatchCanvasView+ValueEntry.swift`.
     @State var keyHint: ParamHoverHit?
     @State var keyHintTask: Task<Void, Never>?
@@ -774,6 +881,9 @@ struct PatchCanvasView: View {
     /// Przeciągnięte moduły (jeden albo zaznaczona grupa) przesunięte o kolumny i wiersze —
     /// `PatchState.moveModules`, jeden krok Undo.
     var onMoveModules: ((_ moduleIDs: Set<Int>, _ columns: Int, _ rows: Int) -> Void)?
+    /// Kopia modułów: przesunięta o `offset` (⌥ + przeciągnięcie) albo bez niego tuż pod
+    /// oryginałami (Duplicate z menu) — `PatchState.duplicateModules`; zwraca numery kopii do zaznaczenia.
+    var onDuplicateModules: ((_ moduleIDs: Set<Int>, _ offset: (columns: Int, rows: Int)?) -> Set<Int>)?
     var onRenameModule: ((_ moduleID: Int, _ label: String) -> Void)?
     var onDeleteModules: ((_ moduleIDs: Set<Int>) -> Void)?
     var onColorModule: ((_ moduleID: Int, _ color: UInt8) -> Void)?
@@ -789,8 +899,13 @@ struct PatchCanvasView: View {
     /// Wtedy moduły, których nie słychać (`G2AudibilityMap`), są przygaszone — „nic nie
     /// robi" odróżnione od „chroniony".
     var audibilityVisible: Bool = false
+    /// The open Find bar: modules that match stay as they are, the rest dims.
+    var found: FoundModules?
+    /// The mouse over the canvas, in patch points; `nil` = it left.
+    var onHoverPoint: ((CGPoint?) -> Void)?
     var onReplaceModule: ((_ moduleID: Int, _ targetTypeID: Int) -> Void)?
-    var onAddModuleAt: ((_ typeID: Int, _ column: Int, _ row: Int) -> Void)?
+    /// Returns the number of the new module, `nil` when it could not be added.
+    var onAddModuleAt: ((_ typeID: Int, _ column: Int, _ row: Int) -> Int?)?
     /// Wklej moduły ze schowka lewym górnym rogiem w polu siatki (klik po ⌘V) —
     /// `PatchState.pasteModules`; zwraca numery wklejonych modułów do zaznaczenia.
     var onPasteModules: ((_ content: G2ClipboardContent, _ column: Int, _ row: Int) -> Set<Int>)?
@@ -831,6 +946,23 @@ struct PatchCanvasView: View {
         PatchLayout.minRow(modules: modules)
     }
 
+    private func pointerMoved(to loc: CGPoint) {
+        // Kręcona gałka: dymek z wartością stoi pod nią, a każdy zapis tu
+        // przeliczałby całą kanwę jeszcze raz na ruch myszy.
+        guard dragTarget == nil else { return }
+        pointer.location = loc
+        if !hoverInCanvas { hoverInCanvas = true }
+        let lp = CGPoint(x: loc.x / zoom, y: loc.y / zoom)
+        let hit = findHoverHit(at: lp)
+        if hit != hoverHit { hoverHit = hit }
+        pasteCell.show(PatchLayout.gridPosition(at: lp, rowOffset: rowOffset))
+        // Dymki porównania jadą za myszą; reszta zależy od tego, co pod nią.
+        if comparedVariation != nil || hoverTarget(at: lp, control: hit) != pointer.shown {
+            hoverRevision += 1
+        }
+        onHoverPoint?(lp)
+    }
+
     /// Canvas ma rozmiar treści (min. widoczny obszar) — bez zapasu przewijania.
     /// Rączka (SPACE+drag) działa więc tylko wtedy, gdy patch nie mieści się w oknie,
     /// i to jest zamierzone: pusty obszar do przewijania sugerowałby, że można w nim
@@ -852,7 +984,7 @@ struct PatchCanvasView: View {
         Canvas { ctx, size in
             ctx.fill(Path(CGRect(origin: .zero,
                                  size: CGSize(width: size.width / zoom, height: size.height / zoom))),
-                     with: .color(UIColor.canvasBackground))
+                     with: .color(theme.background(area)))
             ctx.scaleBy(x: zoom, y: zoom)
             drawModules(ctx)
         }
@@ -880,6 +1012,7 @@ struct PatchCanvasView: View {
             }
             owner.cableRasterImage = owner.renderCableRaster(at: target)
             owner.cableRasterZoom = target
+            owner.cableRasterKey = owner.currentCableRasterKey
             rasterGeneration += 1
         }
     }
@@ -906,10 +1039,9 @@ struct PatchCanvasView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Canvas { ctx, size in
-                // Background — dark gray like the original G2 editor
                 if !showsBackdrop {
                     ctx.fill(Path(CGRect(origin: .zero, size: CGSize(width: size.width / zoom, height: size.height / zoom))),
-                             with: .color(UIColor.canvasBackground))
+                             with: .color(theme.background(area)))
                 }
                 ctx.scaleBy(x: zoom, y: zoom)
                 // Odczyt licznika wiąże kanwę ze świeżymi obrazkami modułów.
@@ -959,6 +1091,18 @@ struct PatchCanvasView: View {
                 if NSEvent.modifierFlags.contains(.command), let hit = findKnob(at: lp) {
                     onKnobAssign?(hit.moduleID, hit.paramIndex)
                     activeModuleID = hit.moduleID
+                    return
+                }
+                // ⌘ + click on another control of a selected module: it is set in all selected
+                // modules of the type, so the selection has to stay.
+                if NSEvent.modifierFlags.contains(.command), let hit = findModuleBody(at: lp),
+                   selectedModuleIDs.contains(hit.moduleID)
+                {
+                    if let reset = findKnobResetButton(at: lp) {
+                        onParameterChange?(reset.moduleID, reset.paramIndex, reset.defaultValue)
+                    } else {
+                        handleButtonTap(at: lp, screenPos: location)
+                    }
                     return
                 }
                 // Ctrl + klik gałki → przypisanie do morfu z focusem. Instrukcja
@@ -1034,11 +1178,16 @@ struct PatchCanvasView: View {
             // Wskaźniki i diody na żywo — osobna, przezroczysta kanwa nad panelami.
             // Tylko ona czyta strumień z urządzenia, więc tylko ona przerysowuje się
             // 20×/s; kanwa modułów i menu kontekstowe zostają nietknięte.
-            LiveIndicatorLayer(patch: patch, area: area, zoom: zoom, slot: slot,
-                               canvasSize: canvasSize, device: device, panelShading: panelShading,
-                               glow: knobStyle.glow,
-                               draggedModuleIDs: draggedModuleIDs,
-                               dragOffset: moduleDrag?.dragOffset ?? .zero)
+            if !isPreviewMode {
+                IsolatedLayer {
+                    LiveIndicatorLayer(patch: patch, area: area, zoom: zoom, slot: slot,
+                                       canvasSize: canvasSize, device: device, panelShading: panelShading, theme: theme,
+                                       glow: knobStyle.glow,
+                                       draggedModuleIDs: draggedModuleIDs,
+                                       dragOffset: moduleDrag?.dragOffset ?? .zero)
+                }
+                .frame(width: canvasSize.width, height: canvasSize.height)
+            }
 
             // Kable leżą NAD świecącymi wskaźnikami i diodami — kabel wychodzi z modułu,
             // więc zasłania to, co pod nim, tak jak zgaszony wskaźnik na kanwie modułów.
@@ -1049,9 +1198,11 @@ struct PatchCanvasView: View {
             variationCompareCurvesOverlay
                 .frame(width: canvasSize.width, height: canvasSize.height)
 
-            Canvas { ctx, _ in
+            CableLayer(key: cableLayerKey) { ctx in
                 let isGesturing = rasters.rasterZoom > 0 && zoom != rasters.rasterZoom
-                if isGesturing, let img = cableRasterImage, cableRasterZoom > 0 {
+                if isGesturing, let img = cableRasterImage, cableRasterZoom > 0,
+                   cableRasterKey == currentCableRasterKey
+                {
                     let bs = ModuleRasterCache.backingScale
                     let scale = zoom / cableRasterZoom
                     let destW = CGFloat(img.width) / bs * scale
@@ -1066,8 +1217,19 @@ struct PatchCanvasView: View {
                     drawRubberBand(ctx)
                 }
             }
+            .equatable()
             .frame(width: canvasSize.width, height: canvasSize.height)
+            // A row of the Levels window: other cables must not shine over the module it shows.
+            .opacity(found?.feeding == nil ? 1 : 0.3)
             .allowsHitTesting(false)
+
+            if let signalFlowStart {
+                IsolatedLayer {
+                    SignalFlowLayer(scene: signalFlowScene, zoom: zoom, start: signalFlowStart,
+                                    device: device, area: area, slot: slot)
+                }
+                .frame(width: canvasSize.width, height: canvasSize.height)
+            }
 
             // Nakładka edytora nazwy modułu — pozycja obliczana live (skaluje razem z zoom)
             if let editID = editingModuleID,
@@ -1151,18 +1313,14 @@ struct PatchCanvasView: View {
         .frame(width: canvasSize.width, height: canvasSize.height)
         .onChange(of: zoom) { _, _ in scheduleRasterZoomCommit() }
         // Gałka kręcona na Nordzie dostaje focus jak po kliknięciu.
+        .onChange(of: selection.quickAddRequests) { beginQuickAdd() }
+        .onDisappear { quickAdd?.close() }
         .onChange(of: deviceTouch) { _, touch in applyDeviceTouch(touch) }
         .onContinuousHover { phase in
             switch phase {
-            case let .active(loc):
-                // Kręcona gałka: dymek z wartością stoi pod nią, a każdy zapis tu
-                // przeliczałby całą kanwę jeszcze raz na ruch myszy.
-                guard dragTarget == nil else { return }
-                hoverScreenPt = loc
-                hoverInCanvas = true
-                let lp = CGPoint(x: loc.x / zoom, y: loc.y / zoom)
-                hoverHit = findHoverHit(at: lp)
+            case let .active(loc): pointerMoved(to: loc)
             case .ended:
+                onHoverPoint?(nil)
                 hoverHit = nil
                 hoverInCanvas = false
             }
@@ -1172,7 +1330,7 @@ struct PatchCanvasView: View {
             // Tylko na prawdziwej kanwie. Podgląd modułu w bibliotece to też `PatchCanvasView`,
             // a ukryty przycisk ze skrótem działa w każdym widoku okna — ⌘C trafiało do
             // podglądu bez zaznaczenia i nic nie kopiowało, więc ⌘V wklejało stary schowek.
-            if !isPreviewMode {
+            if !isPreviewMode, ownsShortcuts {
                 canvasShortcutButtons
             }
         }
@@ -1188,11 +1346,13 @@ struct PatchCanvasView: View {
         // Zoom-do-kursora (pinch, ⌘scroll) + SPACE-drag pan ("rączka") — patrz
         // CanvasZoomPanNSView w PatchCanvasInteractionBridge.swift.
         .overlay(zoomPanOverlayView)
+        .overlay(findOverlayView)
         .overlay(selectionOverlayView)
         .overlay(overlayLabelsView)
         .overlay(parameterFocusOverlay)
         // Pole wpisywania wartości leży nad ramką focusu, nie pod nią.
         .overlay(valueEntryOverlay)
+        .overlay(quickAddOverlay)
         .overlay(arrowKeysOverlayView)
         // Prawy klawisz na przycisku wielostanowym — lista wartości zamiast
         // przewijania w kółko (życzenie z forum #5205).
@@ -1201,9 +1361,15 @@ struct PatchCanvasView: View {
         .overlay(seqScrollOverlayView)
     }
 
+    /// ⌥ przy przeciąganiu modułów: pod myszą jedzie kopia, oryginały stoją. Liczy się stan
+    /// klawisza w tej chwili, jak w Finderze — można go wcisnąć albo puścić w trakcie.
+    var isDuplicatingDrag: Bool {
+        moduleDrag != nil && OptionKeyMonitor.shared.isDown
+    }
+
     /// Moduły, które właśnie jadą pod myszą (chwycony + reszta zaznaczenia).
     private var draggedModuleIDs: Set<Int> {
-        guard let drag = moduleDrag else { return [] }
+        guard let drag = moduleDrag, !isDuplicatingDrag else { return [] }
         return Set([drag.moduleID] + drag.extraModules.map(\.id))
     }
 
@@ -1214,7 +1380,7 @@ struct PatchCanvasView: View {
             DropTargetRepresentable(
                 zoom: zoom,
                 rowOffset: rowOffset,
-                onDropModule: onAddModuleAt,
+                onDropModule: { _ = onAddModuleAt?($0, $1, $2) },
                 onDropParameterPageKnob: { knob, point in
                     guard let hit = findHoverHit(at: point), !hit.usesModes else { return false }
                     onParameterPageKnobDrop?(knob, hit.moduleID, hit.paramIndex)
@@ -1282,10 +1448,7 @@ struct PatchCanvasView: View {
     @ViewBuilder
     private var pasteGhostOverlayView: some View {
         if let content = selection.pendingPaste, hoverInCanvas {
-            let grid = PatchLayout.gridPosition(at: CGPoint(x: hoverScreenPt.x / zoom, y: hoverScreenPt.y / zoom),
-                                                rowOffset: rowOffset)
-            BlockDropGhost(modules: content.ghostModules(in: area), column: grid.column, row: grid.row,
-                           rowOffset: rowOffset, zoom: zoom)
+            PasteGhost(modules: content.ghostModules(in: area), cell: pasteCell, rowOffset: rowOffset, zoom: zoom)
         }
     }
 
@@ -1310,13 +1473,11 @@ struct PatchCanvasView: View {
         return true
     }
 
-    /// Prawy klawisz na przycisku wielostanowym i dwuklik gałki (pole wartości).
+    /// Dwuklik gałki (pole wartości). Prawy klawisz zostaje menu kontekstowemu.
     @ViewBuilder
     private var rightClickOverlayView: some View {
         if !isPreviewMode {
-            CanvasRightClickRepresentable(zoom: zoom, onRightClick: { point in
-                handleButtonRightClick(at: point)
-            }, onDoubleClick: { point in
+            CanvasRightClickRepresentable(zoom: zoom, onDoubleClick: { point in
                 // Dwuklik w otwartym polu zaznacza słowo — to sprawa pola.
                 guard valueEntry == nil, let hit = findKnob(at: point) else { return false }
                 beginValueEntry(moduleID: hit.moduleID, paramIndex: hit.paramIndex)
@@ -1352,19 +1513,55 @@ struct PatchCanvasView: View {
         }
     }
 
-    /// Animowane ramki zaznaczonych modułów, w osobnej warstwie nad głównym Canvasem.
-    /// Montowana TYLKO gdy coś jest zaznaczone — `TimelineView(.animation)` odświeża się
-    /// co klatkę, więc przy pustym zaznaczeniu nie ma jej wcale i nic nie kosztuje.
+    /// Animowane ramki zaznaczonych modułów, w osobnej warstwie nad głównym Canvasem. Kreski przesuwa
+    /// Core Animation (`MarchingAnts`): do 2026-12-31 robił to `TimelineView`, który co klatkę
+    /// odrysowywał płótno wielkości całego patcha.
     @ViewBuilder
     private var selectionOverlayView: some View {
         if !isPreviewMode, !selectedModuleIDs.isEmpty {
-            TimelineView(.animation) { timeline in
-                Canvas { ctx, _ in
-                    ctx.scaleBy(x: zoom, y: zoom)
-                    // 5 = długość jednego cyklu wzoru (dash [3,2]); modulo trzyma fazę
-                    // w małym zakresie zamiast pozwolić jej rosnąć w nieskończoność.
-                    let t = timeline.date.timeIntervalSinceReferenceDate
-                    drawSelectionFrames(ctx, dashPhase: -CGFloat((t * 8).truncatingRemainder(dividingBy: 5)))
+            MarchingAnts(rects: selectionFrameRects(), color: theme.selectionFrame.opacity(0.9),
+                         lineWidth: 0.8, dash: [3, 2], speed: 8, zoom: zoom)
+                .allowsHitTesting(false)
+        }
+    }
+
+    /// Find in Patch: a haze over the modules that do not match, a frame on the current one.
+    /// A row of the Levels window: a haze over everything but the module and its sources.
+    @ViewBuilder
+    private var findOverlayView: some View {
+        if !isPreviewMode, let found, let feeding = found.feeding {
+            Canvas { ctx, size in
+                let mods = modules
+                ctx.scaleBy(x: zoom, y: zoom)
+                func rect(_ module: G2Module) -> CGRect {
+                    PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
+                                           rowOffset: rowOffset, allModules: mods)
+                }
+                var haze = Path(CGRect(x: 0, y: 0, width: size.width / zoom, height: size.height / zoom))
+                for module in mods where found.ids.contains(module.id) {
+                    haze.addRect(rect(module))
+                }
+                ctx.fill(haze, with: .color(theme.background(area).opacity(0.7)), style: FillStyle(eoFill: true))
+                drawFeedingCables(ctx, feeding)
+                if let module = mods.first(where: { $0.id == found.currentID }) {
+                    ctx.stroke(Path(rect(module).insetBy(dx: -1, dy: -1)), with: .color(.accentColor),
+                               style: StrokeStyle(lineWidth: 2))
+                }
+            }
+            .allowsHitTesting(false)
+        } else if !isPreviewMode, let found {
+            Canvas { ctx, _ in
+                ctx.scaleBy(x: zoom, y: zoom)
+                let mods = modules
+                for module in mods where !draggedModuleIDs.contains(module.id) {
+                    let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
+                                                      rowOffset: rowOffset, allModules: mods)
+                    if module.id == found.currentID {
+                        ctx.stroke(Path(rect.insetBy(dx: -1, dy: -1)), with: .color(.yellow),
+                                   style: StrokeStyle(lineWidth: 1.5))
+                    } else if !found.ids.contains(module.id) {
+                        ctx.fill(Path(rect), with: .color(theme.background(area).opacity(0.7)))
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -1386,7 +1583,7 @@ struct PatchCanvasView: View {
         if !isPreviewMode, let controller = zoomPanController {
             CanvasZoomPanRepresentable(
                 zoom: zoom,
-                isEditingText: editingModuleID != nil || valueEntry != nil,
+                isEditingText: editingModuleID != nil || valueEntry != nil || quickAdd != nil,
                 controller: controller,
                 onZoomChange: { onZoomChange?($0) }
             )
@@ -1411,24 +1608,29 @@ extension PatchCanvasView: Equatable {
             && lhs.slot == rhs.slot
             && lhs.minSize == rhs.minSize
             && lhs.isPreviewMode == rhs.isPreviewMode
+            && lhs.ownsShortcuts == rhs.ownsShortcuts
             && lhs.hiddenColors == rhs.hiddenColors
             && lhs.cableShakeSeed == rhs.cableShakeSeed
+            && lhs.signalFlowStart == rhs.signalFlowStart
             && lhs.overlayMode == rhs.overlayMode
             && lhs.cableStyle == rhs.cableStyle
+            && lhs.cableTone == rhs.cableTone
             && lhs.knobControl == rhs.knobControl
             // Do 2026-09-27 tych trzech brakowało: Options ▸ Knob Style i View ▸ 3D Buttons
             // and Screens nie zmieniały modułów, dopóki nie ruszyło się patcha.
             && lhs.knobStyle == rhs.knobStyle
             && lhs.panelShading == rhs.panelShading
+            && lhs.theme.looksLike(rhs.theme)
             && lhs.showsBackdrop == rhs.showsBackdrop
             && lhs.focusedMorph == rhs.focusedMorph
             && lhs.mutatorVisible == rhs.mutatorVisible
             && lhs.audibilityVisible == rhs.audibilityVisible
+            && lhs.found == rhs.found
             && lhs.comparedVariation == rhs.comparedVariation
             && lhs.bufferName == rhs.bufferName
             && lhs.selection === rhs.selection
             && lhs.device === rhs.device
             && lhs.zoomPanController === rhs.zoomPanController
-            && lhs.patch == rhs.patch
+            && lhs.patch.looksTheSame(as: rhs.patch)
     }
 }

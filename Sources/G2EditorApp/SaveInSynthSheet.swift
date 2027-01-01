@@ -78,6 +78,7 @@ struct SaveInSynthSheet: View {
             name = nameToSave
             pickDefaultPlace(preferred: requestedBank)
         }
+        .onDisappear { UnsavedChangesGuard.shared.saveInDeviceWindowClosed() }
     }
 
     private var form: some View {
@@ -186,6 +187,7 @@ struct SaveInSynthSheet: View {
             isSaving = false
             if let error { failure = error } else {
                 if kind == .patch { lastPatchBank = bank } else { lastPerformanceBank = bank }
+                UnsavedChangesGuard.shared.didSaveInDevice(state, kind: kind)
                 isPresented = false
             }
         }

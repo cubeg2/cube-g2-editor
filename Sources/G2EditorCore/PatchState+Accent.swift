@@ -12,7 +12,8 @@ import G2Core
 public extension PatchState {
     /// Name of the Accent lane of a sequencer: the lane belongs to the module of that name.
     static func accentLabel(sequencerName: String) -> String {
-        "Accent \(sequencerName)"
+        // As the patch keeps it: a longer one was cut there and the lane no longer found (#276).
+        G2ModuleName.sanitized("Accent \(sequencerName)")
     }
 
     /// The SeqLev that is the Accent lane called `label` in an area.
@@ -23,46 +24,100 @@ public extension PatchState {
 
     /// Whether one more SeqLev still fits the area (cycles and memory within 100 %).
     func accentLaneFits(slot: Int, area: PatchArea) -> Bool {
-        guard slots.indices.contains(slot) else { return false }
-        let load = G2PatchLoad.estimate(area: area, patch: slots[slot]).adding(typeID: Self.chanceLevelTypeID)
-        return load.cyclesPercent <= 100 && load.memoryPercent <= 100
+        sequencerFits(typeID: Self.chanceLevelTypeID, slot: slot, area: area)
     }
 
     /// Adds the Accent lane of sequencer `sequencerID`: a SeqLev with the sequencer's clock, reset,
     /// Length and Loop, bars at full. One ⌘Z takes it back. Returns the new module's number.
     @discardableResult
     func addAccentLane(slot: Int, area: PatchArea, sequencerID: Int, label: String) -> Int? {
-        guard slot == selectedSlot, slots.indices.contains(slot), accentLaneFits(slot: slot, area: area),
+        addFollower(typeID: Self.chanceLevelTypeID, of: sequencerID, slot: slot, area: area, label: label,
+                    values: Dictionary(uniqueKeysWithValues: (0 ..< SequencerLayout.steps).map { ($0, 127) }),
+                    actionName: "Add Accent Lane")
+    }
+
+    /// SeqEvent: two rows of drum steps that share one Length.
+    static let drumSequencerTypeID = 144
+
+    func drumRowsFit(slot: Int, area: PatchArea) -> Bool {
+        sequencerFits(typeID: Self.drumSequencerTypeID, slot: slot, area: area)
+    }
+
+    /// Adds two empty drum rows (a SeqEvent) that walk with sequencer `sequencerID`: its clock, reset, Length and
+    /// Loop. Their outputs are cabled by hand. One ⌘Z takes them back. Returns the new module's number.
+    @discardableResult
+    func addDrumRows(slot: Int, area: PatchArea, sequencerID: Int) -> Int? {
+        addFollower(typeID: Self.drumSequencerTypeID, of: sequencerID, slot: slot, area: area, label: nil,
+                    values: Dictionary(uniqueKeysWithValues: (0 ..< 2 * SequencerLayout.steps).map { ($0, 0) }),
+                    actionName: "Add Drum Rows")
+    }
+
+    private func sequencerFits(typeID: Int, slot: Int, area: PatchArea) -> Bool {
+        guard slots.indices.contains(slot) else { return false }
+        let load = G2PatchLoad.estimate(area: area, patch: slots[slot]).adding(typeID: typeID)
+        return load.cyclesPercent <= 100 && load.memoryPercent <= 100
+    }
+
+    private func addFollower(typeID: Int, of sequencerID: Int, slot: Int, area: PatchArea, label: String?,
+                             values: [Int: Int], actionName: String) -> Int?
+    {
+        guard slot == selectedSlot, sequencerFits(typeID: typeID, slot: slot, area: area) else { return nil }
+        undoManager.beginUndoGrouping()
+        defer {
+            undoManager.setActionName(actionName)
+            undoManager.endUndoGrouping()
+        }
+        return placeFollower(typeID: typeID, of: sequencerID, slot: slot, area: area, label: label, values: values)
+    }
+}
+
+extension PatchState {
+    /// One more sequencer that walks through the steps together with `sequencerID`: the same clock, reset, Length and
+    /// Loop. `place` = where it stands on the patch; the caller makes the undo step.
+    func placeFollower(typeID: Int, of sequencerID: Int, slot: Int, area: PatchArea, label: String?, values: [Int: Int],
+                       at place: (column: Int, row: Int)? = nil) -> Int?
+    {
+        func input(_ typeID: Int, _ name: String) -> Int? {
+            ModuleDatabase.module(id: typeID)?.inputs.firstIndex { $0.name == name }
+        }
+        // Of a chain it follows the first module: that one has the clock and the restart.
+        let sequencerID = sequencerParts(slot: slot, area: area, sequencerID: sequencerID)[0]
+        guard slots.indices.contains(slot),
               let sequencer = slots[slot].modules(in: area).first(where: { $0.id == sequencerID }),
               let layout = SequencerLayout(typeID: sequencer.typeID),
-              let sequencerDef = ModuleDatabase.module(id: sequencer.typeID),
-              let levelDef = ModuleDatabase.module(id: Self.chanceLevelTypeID),
-              let seqClk = sequencerDef.inputs.firstIndex(where: { $0.name == "Clk" }),
-              let seqRst = sequencerDef.inputs.firstIndex(where: { $0.name == "Rst" }),
-              let levelClk = levelDef.inputs.firstIndex(where: { $0.name == "Clk" }),
-              let levelRst = levelDef.inputs.firstIndex(where: { $0.name == "Rst" })
+              let followerLayout = SequencerLayout(typeID: typeID),
+              let clockIn = input(sequencer.typeID, "Clk"), let resetIn = input(sequencer.typeID, "Rst"),
+              let followerClock = input(typeID, "Clk"), let followerReset = input(typeID, "Rst")
         else { return nil }
 
         let cables = slots[slot].cables(in: area)
-        undoManager.beginUndoGrouping()
-        defer {
-            undoManager.setActionName("Add Accent Lane")
-            undoManager.endUndoGrouping()
+        guard let newID = addModule(typeID: typeID, area: area, column: place?.column, row: place?.row) else { return nil }
+        if let label { renameModule(moduleID: newID, label: label, area: area, slot: slot) }
+        var written = values
+        for (from, to) in [(layout.loopIndex, followerLayout.loopIndex), (layout.lengthIndex, followerLayout.lengthIndex)] {
+            if let from, let to, sequencer.parameters.indices.contains(from) { written[to] = sequencer.parameters[from] }
         }
-        guard let levelID = addModule(typeID: Self.chanceLevelTypeID, area: area) else { return nil }
-        renameModule(moduleID: levelID, label: label, area: area, slot: slot)
-        var level: [Int: Int] = [:]
-        for step in 0 ..< SequencerLayout.steps { level[step] = 127 }
-        if let loop = layout.loopIndex, loop < sequencer.parameters.count { level[loop] = sequencer.parameters[loop] }
-        if let length = layout.lengthIndex, length < sequencer.parameters.count {
-            level[length] = sequencer.parameters[length]
+        // Modules of a chain stand in 1-Cycle, but the pattern goes round.
+        if let loop = followerLayout.loopIndex, sequencerPatternLoops(slot: slot, area: area, sequencerID: sequencerID) {
+            written[loop] = 1
         }
-        writeEverywhere(slot: slot, area: area, moduleID: levelID, values: level)
-        for cable in cables where cable.toModule == sequencerID && (cable.toConnector == seqClk || cable.toConnector == seqRst) {
-            addCable(G2Cable(fromModule: cable.fromModule, fromConnector: cable.fromConnector,
-                             toModule: levelID, toConnector: cable.toConnector == seqClk ? levelClk : levelRst,
+        writeEverywhere(slot: slot, area: area, moduleID: newID, values: written)
+        // A restart from Link of a sequencer of the new one's type would read as a chain of the two; Run starts it then.
+        let link = SequencerChain.Jacks(typeID: typeID)?.link
+        func wouldChain(_ cable: G2Cable) -> Bool {
+            cable.toConnector == resetIn && cable.sourceIsOutput && cable.fromConnector == link
+                && chainModule(cable.fromModule, slot: slot, area: area)?.typeID == typeID
+        }
+        for cable in cables where cable.toModule == sequencerID && (cable.toConnector == clockIn || cable.toConnector == resetIn)
+            && !wouldChain(cable)
+        {
+            addCable(G2Cable(fromModule: cable.fromModule, fromConnector: cable.fromConnector, toModule: newID,
+                             toConnector: cable.toConnector == clockIn ? followerClock : followerReset,
                              color: cable.color, area: area, sourceIsOutput: cable.sourceIsOutput), slot: slot)
         }
-        return levelID
+        if cables.contains(where: { $0.toModule == sequencerID && wouldChain($0) }) {
+            ensureRestart(slot: slot, area: area, sequencerID: newID)
+        }
+        return newID
     }
 }

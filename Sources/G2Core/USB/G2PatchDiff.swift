@@ -52,6 +52,18 @@ public struct G2PatchDiff {
             && modulesToUprate.isEmpty && labelsToWrite.isEmpty
     }
 
+    /// The commands for all of it but the labels, in the order of the original.
+    var structureMolecules: [[UInt8]] {
+        var molecules = cablesToDelete.map(G2UsbProtocol.deleteCableMolecule)
+        molecules += modulesToDelete.map(G2UsbProtocol.deleteModuleMolecule)
+        molecules += modulesToAdd.map(G2UsbProtocol.addModuleMolecule)
+        molecules += cablesToAdd.map(G2UsbProtocol.writeCableMolecule)
+        molecules += modulesToUprate.map(G2UsbProtocol.setModuleUprateMolecule)
+        molecules += modulesToRename.map(G2UsbProtocol.setModuleNameMolecule)
+        molecules += modulesToRecolor.map(G2UsbProtocol.setModuleColorMolecule)
+        return molecules + modulesToMove.map(G2UsbProtocol.setModulePositionMolecule)
+    }
+
     /// Tożsamością modułu jest para (obszar, id) **wraz z typem**: podmiana modułu
     /// zostawia to samo id, ale inny `typeID`, i dla urządzenia jest skasowaniem
     /// i dodaniem od nowa.

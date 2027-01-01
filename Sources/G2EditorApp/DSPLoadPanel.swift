@@ -15,7 +15,7 @@ import G2Core
 import G2EditorCore
 import SwiftUI
 
-struct DSPLoadPanel: View {
+struct DSPLoadPanel: RestingPatchView {
     let device: DeviceConnection
     let state: PatchState
 
@@ -25,7 +25,7 @@ struct DSPLoadPanel: View {
     /// Czy sekcja szczegółów slotów jest rozwinięta.
     @State private var showsSlots = true
 
-    var body: some View {
+    var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VoiceAllocationSection(device: device, state: state)

@@ -74,6 +74,13 @@ final class MusicalTyping {
         }
     }
 
+    /// Inny Nord na wierzchu: trzymane nuty gasną na poprzednim, następne idą do nowego.
+    func follow(_ device: DeviceConnection) {
+        guard self.device !== device else { return }
+        releaseAll()
+        self.device = device
+    }
+
     private var activationObserver: Any?
 
     private func syncCapsLock(_ on: Bool) {
@@ -121,6 +128,7 @@ final class MusicalTyping {
     }
 
     private func isEditingText(_ window: NSWindow?) -> Bool {
+        if KeyEventScope.quickAddOpen { return true }
         guard let responder = window?.firstResponder else { return false }
         return responder is NSText || responder is NSTextView || responder is NSTextField
     }

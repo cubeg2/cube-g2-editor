@@ -13,20 +13,25 @@ public struct G2MutatorAnchors: Equatable, Sendable {
     public var knobAssigned: Bool
     /// Strój oscylatorów (kategoria OscFreq) najwyżej o tyle kroków od Mother; `nil` = wyłączony.
     public var rootPitch: Int?
-    /// O ile (ułamek) wolno zmienić się sumie poziomów mikserów; `nil` = wyłączony.
+    /// O ile (ułamek) wolno zmienić się sumie poziomów mikserów; 0 = poziomy jak w Mother, `nil` = wyłączony.
     public var loudness: Double?
     /// LFO i delaye zsynchronizowane z zegarem lądują na prostych nutach (bez T i D).
     public var tempoGrid: Bool
+    /// „Clean": o ile (0…1) skrócić drogę gałek, które robią szum, gdy oddalają się od Mother w jego stronę.
+    public var clean: Double
 
     public static let pitchWindows = [0, 2, 7, 12]
-    public static let loudnessWindows = [0.1, 0.25, 0.5]
+    public static let loudnessWindows = [0, 0.1, 0.25, 0.5]
 
     /// Domyślnie tylko gałki — reszta czeka, aż użytkownik ją zapali.
-    public init(knobAssigned: Bool = true, rootPitch: Int? = nil, loudness: Double? = nil, tempoGrid: Bool = false) {
+    public init(knobAssigned: Bool = true, rootPitch: Int? = nil, loudness: Double? = nil, tempoGrid: Bool = false,
+                clean: Double = 0)
+    {
         self.knobAssigned = knobAssigned
         self.rootPitch = rootPitch
         self.loudness = loudness
         self.tempoGrid = tempoGrid
+        self.clean = min(1, max(0, clean))
     }
 
     /// Wszystko wyłączone — tak jak oryginał.
@@ -41,6 +46,7 @@ public struct G2MutatorAnchors: Equatable, Sendable {
 /// Budowane raz na naciśnięcie przycisku, potem poprawia każde dziecko.
 public struct G2MutatorAnchoring {
     private let anchors: G2MutatorAnchors
+    private let patch: G2Patch
     private let knobKeys: Set<G2Individual.Key>
     private let pitchKeys: [G2Individual.Key]
     private let levelKeys: [G2Individual.Key]
@@ -64,6 +70,7 @@ public struct G2MutatorAnchoring {
 
     public init(patch: G2Patch, genome: G2MutatorGenome, anchors: G2MutatorAnchors) {
         self.anchors = anchors
+        self.patch = patch
         knobKeys = anchors.knobAssigned
             ? Set(patch.knobAssignments.compactMap { $0.map {
                 G2Individual.Key(location: $0.location, moduleID: $0.moduleID, paramIndex: $0.paramIndex)
@@ -114,6 +121,14 @@ public struct G2MutatorAnchoring {
     /// tego, co gałki już przywróciły.
     public func apply(_ child: G2Individual, mother: G2Individual) -> G2Individual {
         guard !anchors.isOff else { return child }
+        return apply(child, mother: mother, noise: noiseMap(mother))
+    }
+
+    private func noiseMap(_ mother: G2Individual) -> G2SoundRepair? {
+        anchors.clean > 0 ? G2SoundRepair(patch: patch, sound: mother) : nil
+    }
+
+    private func apply(_ child: G2Individual, mother: G2Individual, noise: G2SoundRepair?) -> G2Individual {
         var result = child
         for key in knobKeys {
             if let value = mother[key] { result[key] = value }
@@ -135,11 +150,15 @@ public struct G2MutatorAnchoring {
         if let loudness = anchors.loudness {
             scaleLevels(&result, mother: mother, tolerance: loudness)
         }
+        // Na końcu: `scaleLevels` cofa też poziomy, które właśnie zeszły w stronę ciszy.
+        if let noise { result = noise.keepingClean(result, amount: anchors.clean) }
         return result
     }
 
     public func apply(_ children: [G2Individual], mother: G2Individual) -> [G2Individual] {
-        anchors.isOff ? children : children.map { apply($0, mother: mother) }
+        guard !anchors.isOff else { return children }
+        let noise = noiseMap(mother)
+        return children.map { apply($0, mother: mother, noise: noise) }
     }
 
     /// Suma poziomów mikserów może odjechać od Mother najwyżej o `tolerance` — liczone od
@@ -155,8 +174,9 @@ public struct G2MutatorAnchoring {
         }
         let allowed = tolerance * max(motherSum, 127)
         let drift = abs(childSum - motherSum)
-        guard drift > allowed else { return }
-        let factor = allowed / drift
+        // Zero stawia poziomy na Mother także wtedy, gdy zmieniły się, a suma przypadkiem wyszła ta sama.
+        guard drift > allowed || tolerance == 0 else { return }
+        let factor = tolerance == 0 ? 0 : allowed / drift
         for key in levelKeys {
             guard let base = mother[key], let value = child[key] else { continue }
             child[key] = base + (value - base) * factor

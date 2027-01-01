@@ -22,6 +22,8 @@ public struct G2AssignmentChanges: Equatable, Sendable {
     /// dopiero po przełączeniu strony (sprawdzone na Nordzie 2026-10-24).
     public var refreshPage: Int?
 
+    public init() {}
+
     public var isEmpty: Bool {
         knobs.isEmpty && midiControllers.isEmpty && morphs.isEmpty && settings.isEmpty
     }

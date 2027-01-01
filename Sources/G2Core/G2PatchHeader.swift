@@ -88,3 +88,34 @@ public enum G2PatchName {
         return String(cleaned)
     }
 }
+
+// MARK: - Nazwa modułu
+
+/// Nazwa modułu jest w pliku i na kablu w ISO-Latin1, jeden bajt na znak. Pliki z internetu mają
+/// tam litery spoza ASCII (np. „Renbäck_Torbjörn"), więc zostają — inaczej niż w nazwie patcha,
+/// którą `G2PatchName` ogranicza do ASCII (#231).
+public enum G2ModuleName {
+    public static let maxLength = 16
+
+    /// Tekst wpisany przez użytkownika w postaci, którą plik pomieści. Litera spoza ISO-Latin1
+    /// staje się najbliższą łacińską („ł" → „l"), a reszta spacją, jak w nazwie patcha.
+    public static func sanitized(_ raw: String) -> String {
+        var result = ""
+        for scalar in raw.precomposedStringWithCanonicalMapping.unicodeScalars {
+            if scalar.value > 0xFF {
+                let latin = String(scalar).applyingTransform(StringTransform("Latin-ASCII"), reverse: false) ?? ""
+                result += !latin.isEmpty && latin.allSatisfy(\.isASCII) ? latin : " "
+            } else {
+                result.unicodeScalars.append(scalar.value < 0x20 || scalar.value == 0x7F ? " " : scalar)
+            }
+        }
+        return String(result.prefix(maxLength))
+    }
+
+    /// Bajty nazwy, najwyżej 16. Znak spoza ISO-Latin1 idzie jako spacja.
+    static func latin1Bytes(_ text: String) -> [UInt8] {
+        text.precomposedStringWithCanonicalMapping.unicodeScalars.prefix(maxLength).map { scalar in
+            scalar.value == 0 ? 0x20 : UInt8(exactly: scalar.value) ?? 0x20
+        }
+    }
+}

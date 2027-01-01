@@ -460,6 +460,34 @@ public struct G2Patch: Equatable {
         area == .voice ? voiceCables : fxCables
     }
 
+    /// Najwięcej modułów w jednym obszarze; G2 nie przyjmuje numerów modułów powyżej 127.
+    public static let maxModulesPerArea = 127
+
+    /// Equal apart from the settings of the variations (morph positions, volume, glide…), which the canvas does not show.
+    public func looksTheSame(as other: G2Patch) -> Bool {
+        var other = other
+        other.variationSettings = variationSettings
+        return self == other
+    }
+
+    /// Czy moduł tego typu działa w obszarze. Fx-In jest tylko dla FX (instrukcja, rozdz. 13).
+    public static func allows(typeID: Int, in area: PatchArea) -> Bool {
+        typeID != 127 || area == .fx
+    }
+
+    /// Najmniejsze numery dla `count` nowych modułów obszaru; `nil`, gdy tyle się nie zmieści.
+    /// Najpierw numery wolne w obu obszarach, a gdy się skończą — wolne tylko w tym.
+    public func freeModuleIDs(_ count: Int, in area: PatchArea) -> [Int]? {
+        let own = modules(in: area)
+        guard own.count + count <= Self.maxModulesPerArea else { return nil }
+        let ownIDs = Set(own.map(\.id))
+        let otherIDs = Set(modules(in: area == .voice ? .fx : .voice).map(\.id))
+        let free = (1 ... Self.maxModulesPerArea).filter { !ownIDs.contains($0) }
+        let unique = free.filter { !otherIDs.contains($0) }
+        let shared = free.filter { otherIDs.contains($0) }
+        return Array((unique + shared).prefix(count))
+    }
+
     public mutating func add(module: G2Module) {
         if module.area == .voice {
             voiceModules.append(module)
@@ -508,7 +536,8 @@ public struct G2Patch: Equatable {
         let all = modules(in: area)
         let moving = all.filter { ids.contains($0.id) }
         guard let left = moving.map(\.column).min(), let top = moving.map(\.row).min() else { return }
-        let order = Dictionary(uniqueKeysWithValues: all.enumerated().map { ($1.id, $0) })
+        // Plik może mieć dwa moduły o tym samym numerze (#229).
+        let order = Dictionary(all.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         setModules(all.filter { !ids.contains($0.id) }, in: area)
         insert(modules: moving, column: left + columns, row: top + rows, in: area)
         setModules(modules(in: area).sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }, in: area)
@@ -564,43 +593,38 @@ public struct G2Patch: Equatable {
         let clampedRow = max(0, newRow)
 
         if area == .voice {
-            guard voiceModules.firstIndex(where: { $0.id == moduleID }) != nil else { return }
-            if let i = voiceModules.firstIndex(where: { $0.id == moduleID }) {
-                voiceModules[i].column = clampedCol
-                voiceModules[i].row = clampedRow
-            }
-            Self.resolveCollisions(in: &voiceModules, movedID: moduleID, column: clampedCol, push: push)
+            guard let i = voiceModules.firstIndex(where: { $0.id == moduleID }) else { return }
+            voiceModules[i].column = clampedCol
+            voiceModules[i].row = clampedRow
+            Self.resolveCollisions(in: &voiceModules, moved: i, column: clampedCol, push: push)
         } else {
-            guard fxModules.firstIndex(where: { $0.id == moduleID }) != nil else { return }
-            if let i = fxModules.firstIndex(where: { $0.id == moduleID }) {
-                fxModules[i].column = clampedCol
-                fxModules[i].row = clampedRow
-            }
-            Self.resolveCollisions(in: &fxModules, movedID: moduleID, column: clampedCol, push: push)
+            guard let i = fxModules.firstIndex(where: { $0.id == moduleID }) else { return }
+            fxModules[i].column = clampedCol
+            fxModules[i].row = clampedRow
+            Self.resolveCollisions(in: &fxModules, moved: i, column: clampedCol, push: push)
         }
     }
 
     /// Iteracyjnie usuwa kolizje w kolumnie.
     /// push == .down → przesuwa kolidujące moduły w dół (drag w dół lub na górną część celu).
     /// push == .up   → przesuwa kolidujące moduły w górę (drag w górę lub na dolną część celu).
-    private static func resolveCollisions(in modules: inout [G2Module], movedID: Int,
+    ///
+    /// Moduły rozróżnia pozycja w tablicy, nie numer: numer bywa powtórzony (#229), a wtedy
+    /// ruszałby się pierwszy moduł o tym numerze, kolizja zostawała i pętla nie miała końca.
+    private static func resolveCollisions(in modules: inout [G2Module], moved: Int,
                                           column: Int, push: PushDirection)
     {
         // Tiebreaker dla stabilnego sortu: originalRow (row PRZED kaskadą).
         // Moduł z niższym originalRow był wyżej w kolumnie → traktowany jako "above".
         // Indeks tablicy jest zawodny (OscB może być wcześniej niż Name w voiceModules).
-        let originalRows: [Int: Int] = Dictionary(
-            uniqueKeysWithValues: modules.map { ($0.id, $0.row) }
-        )
+        let originalRows = modules.map(\.row)
 
-        func stableSorted() -> [G2Module] {
-            modules
-                .filter { $0.column == column }
+        func stableSorted() -> [Int] {
+            modules.indices
+                .filter { modules[$0].column == column }
                 .sorted { lhs, rhs in
-                    guard lhs.row == rhs.row else { return lhs.row < rhs.row }
-                    let lo = originalRows[lhs.id] ?? lhs.row
-                    let ro = originalRows[rhs.id] ?? rhs.row
-                    return lo < ro
+                    guard modules[lhs].row == modules[rhs].row else { return modules[lhs].row < modules[rhs].row }
+                    return originalRows[lhs] < originalRows[rhs]
                 }
         }
 
@@ -608,44 +632,42 @@ public struct G2Patch: Equatable {
         while changed {
             changed = false
             let colMods = stableSorted()
+            let before = modules // jeden obieg porównuje wiersze sprzed niego
 
             if push == .down {
                 for idx in 1 ..< colMods.count {
-                    let above = colMods[idx - 1]
-                    let below = colMods[idx]
+                    let ai = colMods[idx - 1]
+                    let bi = colMods[idx]
+                    let above = before[ai]
+                    let below = before[bi]
                     let aboveH = ModuleDatabase.module(id: above.typeID)?.height ?? 2
                     let aboveBottom = above.row + aboveH
                     guard below.row < aboveBottom else { continue }
 
-                    if below.id == movedID {
+                    if bi == moved {
                         // Przesuwany moduł ma priorytet: "above" jedzie w dół za nim.
                         let belowH = ModuleDatabase.module(id: below.typeID)?.height ?? 2
-                        if let ai = modules.firstIndex(where: { $0.id == above.id }) {
-                            let newRow = below.row + belowH
-                            if modules[ai].row != newRow { modules[ai].row = newRow
-                                changed = true
-                            }
-                        }
-                    } else {
-                        if let bi = modules.firstIndex(where: { $0.id == below.id }) {
-                            modules[bi].row = aboveBottom
+                        let newRow = below.row + belowH
+                        if modules[ai].row != newRow { modules[ai].row = newRow
                             changed = true
                         }
+                    } else {
+                        modules[bi].row = aboveBottom
+                        changed = true
                     }
                 }
             } else {
                 // push .up — iteruj od dołu ku górze
                 for idx in stride(from: colMods.count - 2, through: 0, by: -1) {
-                    let above = colMods[idx]
-                    let below = colMods[idx + 1]
+                    let ai = colMods[idx]
+                    let above = before[ai]
+                    let below = before[colMods[idx + 1]]
                     let aboveH = ModuleDatabase.module(id: above.typeID)?.height ?? 2
                     let aboveBottom = above.row + aboveH
                     guard aboveBottom > below.row else { continue }
-                    if let ai = modules.firstIndex(where: { $0.id == above.id }) {
-                        let newRow = max(0, below.row - aboveH)
-                        if modules[ai].row != newRow { modules[ai].row = newRow
-                            changed = true
-                        }
+                    let newRow = max(0, below.row - aboveH)
+                    if modules[ai].row != newRow { modules[ai].row = newRow
+                        changed = true
                     }
                 }
             }
@@ -658,13 +680,12 @@ public struct G2Patch: Equatable {
             while cleaned {
                 cleaned = false
                 let colMods = stableSorted()
+                let before = modules
                 for idx in 1 ..< colMods.count {
-                    let above = colMods[idx - 1]
-                    let below = colMods[idx]
+                    let above = before[colMods[idx - 1]]
+                    let bi = colMods[idx]
                     let aboveBottom = above.row + (ModuleDatabase.module(id: above.typeID)?.height ?? 2)
-                    if below.row < aboveBottom,
-                       let bi = modules.firstIndex(where: { $0.id == below.id })
-                    {
+                    if before[bi].row < aboveBottom {
                         modules[bi].row = aboveBottom
                         cleaned = true
                     }
@@ -674,8 +695,9 @@ public struct G2Patch: Equatable {
     }
 
     /// Zmienia etykietę modułu (max 16 znaków, zgodnie z MODULE_NAME_SIZE protokołu G2).
+    /// Znaki, których plik nie pomieści, zamienia od razu — patrz `G2ModuleName`.
     public mutating func setLabel(moduleID: Int, label: String, in area: PatchArea) {
-        let trimmed = String(label.prefix(16))
+        let trimmed = G2ModuleName.sanitized(label)
         if area == .voice {
             if let i = voiceModules.firstIndex(where: { $0.id == moduleID }) {
                 voiceModules[i].label = trimmed
@@ -747,9 +769,62 @@ public struct G2Patch: Equatable {
         return copy
     }
 
+    /// Czy oba patche grają i reagują na gałki tak samo. Nord oddaje patch w innej kolejności
+    /// i z własnymi dodatkami (wariacja robocza, opis), więc zwykłe `==` widziałoby różnicę
+    /// tam, gdzie jej nie słychać. Nazwy, kolory i położenie się nie liczą.
+    public func soundsLike(_ other: G2Patch) -> Bool {
+        audibleContent == other.audibleContent
+    }
+
+    private struct AudibleModule: Equatable {
+        let id: Int
+        let typeID: Int
+        let uprate: Bool
+        let modes: [Int]
+        let variations: [[Int]]
+    }
+
+    private struct AudibleContent: Equatable {
+        let voices: Int
+        let monopoly: Int
+        let variation: Int
+        let modules: [[AudibleModule]]
+        let cables: [Set<[Int]>]
+        let settings: [G2VariationSettings]
+        let morphs: [[G2MorphAssignment]]
+        let knobs: [G2KnobAssignment?]
+        let controllers: [G2MidiControllerAssignment?]
+    }
+
+    private var audibleContent: AudibleContent {
+        let patch = trimmedToModuleDefinitions()
+        let areas = [PatchArea.voice, .fx]
+        return AudibleContent(
+            voices: description.voices,
+            monopoly: description.monopoly,
+            variation: activeVariation,
+            modules: areas.map { area in
+                patch.modules(in: area).sorted { $0.id < $1.id }.map {
+                    .init(id: $0.id, typeID: $0.typeID, uprate: $0.uprate, modes: $0.modes,
+                          variations: Array($0.parameterVariations.prefix(G2Patch.initVariation)))
+                }
+            },
+            cables: areas.map { area in
+                Set(patch.cables(in: area).map {
+                    [$0.fromModule, $0.fromConnector, $0.toModule, $0.toConnector, $0.sourceIsOutput ? 1 : 0]
+                })
+            },
+            settings: Array(variationSettings.prefix(G2Patch.initVariation)),
+            morphs: Array(morphAssignments.prefix(G2Patch.initVariation)),
+            knobs: knobAssignments,
+            controllers: midiControllerAssignments
+        )
+    }
+
     /// Podmienia typ modułu według reguł Clavii, zachowując możliwe parametry i kable.
     @discardableResult
     public mutating func replaceModule(moduleID: Int, with targetTypeID: Int, in area: PatchArea) -> Bool {
+        guard Self.allows(typeID: targetTypeID, in: area) else { return false }
         if area == .voice {
             return Self.replaceModule(
                 moduleID: moduleID,
@@ -852,7 +927,7 @@ public struct G2Patch: Equatable {
             return remapped
         }
         modules[moduleIndex] = replacement
-        resolveCollisions(in: &modules, movedID: moduleID, column: replacement.column, push: .down)
+        resolveCollisions(in: &modules, moved: moduleIndex, column: replacement.column, push: .down)
         return true
     }
 

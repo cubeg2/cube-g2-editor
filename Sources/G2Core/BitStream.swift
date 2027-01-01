@@ -70,7 +70,7 @@ public struct BitStream {
         return String(bytes: bytes, encoding: .ascii) ?? ""
     }
 
-    /// Czyta null-terminated ASCII string, max maxChars znaków (format G2 module labels).
+    /// Czyta null-terminated string ISO-Latin1, max maxChars znaków (format G2 module labels).
     /// Zgodny z BVerhue ReadName i pch2csd read_null_term_str:
     /// - czyta bajty aż do \0 (który jest konsumowany) lub do maxChars (bez konsumowania \0)
     /// - NIE paduje do stałej długości — zmienna liczba bajtów w strumieniu
@@ -81,7 +81,7 @@ public struct BitStream {
             if byte == 0 { break } // \0 skonsumowany, pętla kończy się
             bytes.append(byte)
         }
-        return String(bytes: bytes, encoding: .ascii) ?? ""
+        return String(bytes: bytes, encoding: .isoLatin1) ?? ""
     }
 
     // MARK: - Writing

@@ -27,12 +27,24 @@ public extension G2PatchLoad {
     /// Obciążenie obszaru tak, jak policzy je Nord po wgraniu patcha przez edytor.
     ///
     /// Flagi uprate są przeliczane na kopii, bo edytor robi to przy otwarciu każdego
-    /// pliku — patch zapisany bez nich (np. przez MCP) i tak dojdzie do Norda z nimi.
+    /// pliku — patch zapisany bez nich (np. przez inny program) i tak dojdzie do Norda z nimi.
     static func estimate(area: PatchArea, patch: G2Patch) -> G2PatchLoad {
-        var patch = patch
-        patch.recomputeUprates()
-        return estimate(area: area, modules: patch.modules(in: area), cables: patch.cables(in: area))
+        let content = AreaContent(area: area, modules: patch.modules(in: area), cables: patch.cables(in: area))
+        return recent.result(for: content) {
+            var patch = patch
+            patch.recomputeUprates(in: area)
+            return estimate(area: area, modules: patch.modules(in: area), cables: content.cables)
+        }
     }
+
+    private struct AreaContent: Equatable {
+        let area: PatchArea
+        let modules: [G2Module]
+        let cables: [G2Cable]
+    }
+
+    /// Every "+" button of the Sequence Editor asks whether its modules still fit.
+    private static let recent = RecentResults<AreaContent, G2PatchLoad>(capacity: 8)
 
     /// Sumuje koszt modułów obszaru w taki sam odczyt, jaki przysyła urządzenie.
     /// Flagi uprate bierze z modułów takie, jakie są.

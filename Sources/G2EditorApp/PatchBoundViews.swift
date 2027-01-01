@@ -44,9 +44,11 @@ struct CanvasPane: View {
     let minSize: CGSize
     let controller: CanvasZoomPanController
     let cableStyle: CableStyle
+    let cableTone: CableTone
     let knobControl: KnobControl
     let knobStyle: KnobLook
     let panelShading: Bool
+    let theme: CanvasTheme
     /// Pod kanwą leży warstwa ze spektrogramem — kanwa nie zamalowuje wtedy tła.
     var showsBackdrop = false
     /// Moduł dodany z kanwy (wklejenie, upuszczenie) — lista ostatnio używanych
@@ -60,11 +62,14 @@ struct CanvasPane: View {
             zoom: zoom,
             hiddenColors: viewState.effectiveHiddenCableColors,
             cableShakeSeed: viewState.cableShakeSeed,
+            signalFlowStart: viewState.signalFlowStart,
             overlayMode: viewState.overlayMode,
             cableStyle: cableStyle,
+            cableTone: cableTone,
             knobControl: knobControl,
             knobStyle: knobStyle,
             panelShading: panelShading,
+            theme: theme,
             showsBackdrop: showsBackdrop,
             device: device,
             slot: slot,
@@ -78,11 +83,12 @@ struct CanvasPane: View {
                 state.deviceParameterTouch3)
                 .flatMap { $0.area == area ? $0 : nil },
             minSize: minSize,
+            ownsShortcuts: viewState.ownsShortcuts(area),
             onParameterChange: { moduleID, paramIndex, value in
-                state.setParameter(moduleID: moduleID,
-                                   paramIndex: paramIndex,
-                                   value: value,
-                                   area: area)
+                let moduleIDs = changedModules(with: moduleID)
+                state.turningKnob(of: moduleIDs, slot: slot, area: area) {
+                    state.setParameter(moduleIDs: moduleIDs, paramIndex: paramIndex, value: value, area: area)
+                }
             },
             onMomentaryParameterChange: { moduleID, paramIndex, value in
                 state.setMomentaryParameter(moduleID: moduleID,
@@ -116,7 +122,7 @@ struct CanvasPane: View {
             onParameterGestureBegan: { state.beginParameterGesture() },
             onParameterGestureEnded: { state.endParameterGesture() },
             onModeChange: { moduleID, modeIndex, value in
-                state.setMode(moduleID: moduleID,
+                state.setMode(moduleIDs: changedModules(with: moduleID),
                               modeIndex: modeIndex,
                               value: value,
                               area: area)
@@ -136,6 +142,11 @@ struct CanvasPane: View {
             onMoveModules: { moduleIDs, columns, rows in
                 state.moveModules(moduleIDs, columns: columns, rows: rows, area: area)
             },
+            onDuplicateModules: { moduleIDs, offset in
+                let types = state.patch.modules(in: area).filter { moduleIDs.contains($0.id) }.map(\.typeID)
+                if ModuleRefusalAlert.shown(for: types, area: area, state: state) { return [] }
+                return state.duplicateModules(moduleIDs, area: area, offset: offset)
+            },
             onRenameModule: { moduleID, label in
                 state.renameModule(moduleID: moduleID, label: label, area: area)
             },
@@ -153,6 +164,8 @@ struct CanvasPane: View {
             },
             mutatorVisible: panels.windows.contains(.mutator),
             audibilityVisible: panels.windows.contains(.mutator) && panels.effectiveMutatorSettings.onlyAudible,
+            found: highlighted ?? found,
+            onHoverPoint: { hovered(at: $0) },
             onReplaceModule: { moduleID, targetTypeID in
                 state.replaceModule(
                     moduleID: moduleID,
@@ -161,11 +174,14 @@ struct CanvasPane: View {
                 )
             },
             onAddModuleAt: { typeID, col, row in
-                state.addModule(typeID: typeID, area: area, column: col, row: row)
+                if ModuleRefusalAlert.shown(for: [typeID], area: area, state: state) { return nil }
+                let id = state.addModule(typeID: typeID, area: area, column: col, row: row)
                 onModuleAdded(typeID)
+                return id
             },
             onPasteModules: { content, column, row in
-                state.pasteModules(content, area: area, column: column, row: row)
+                if ModuleRefusalAlert.shown(for: content.modules.map(\.typeID), area: area, state: state) { return [] }
+                return state.pasteModules(content, area: area, column: column, row: row)
             },
             onInsertBlock: { url, column, row in
                 BuildingBlockInsert.insert(url, into: state, area: area, column: column, row: row)
@@ -180,6 +196,82 @@ struct CanvasPane: View {
         // Kanwa rysuje się od nowa tylko wtedy, gdy zmieni się coś, co widać —
         // patrz `PatchCanvasView: Equatable`.
         .equatable()
+        .onChange(of: viewState.find?.jumps) { revealFound() }
+        // `initial`: the area may have come on screen only because of this request.
+        .onChange(of: viewState.scrollRequest, initial: true) { revealRequested() }
+    }
+
+    /// The modules a control changes: its own, and with ⌘ held all selected ones of its type.
+    /// Every control of the canvas comes through here, so ⌘ works for all of them.
+    private func changedModules(with moduleID: Int) -> Set<Int> {
+        // ⌘ as it was when the mouse moved or the key went down, not a moment later.
+        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        guard flags.contains(.command) else { return [moduleID] }
+        return selectedOfTheSameType(as: moduleID)
+    }
+
+    private func selectedOfTheSameType(as moduleID: Int) -> Set<Int> {
+        state.patch.linkedModules(to: moduleID, selected: selections.selection(for: area).moduleIDs, in: area)
+    }
+
+    // MARK: - Find in Patch
+
+    /// `nil` = nothing to dim: no Find bar on this slot, or nothing found in the whole patch.
+    private var found: FoundModules? {
+        guard slot == state.selectedSlot, let find = viewState.find else { return nil }
+        let matches = PatchFind.matches(of: find.text, in: state.patch(inSlot: slot))
+        guard !matches.isEmpty else { return nil }
+        let ids = Set(matches.filter { $0.area == area }.map(\.moduleID))
+        let current = find.current.flatMap { $0.area == area && ids.contains($0.moduleID) ? $0.moduleID : nil }
+        return FoundModules(ids: ids, currentID: current)
+    }
+
+    /// The module of a row in the Levels window, with everything it gets its signals from.
+    private var highlighted: FoundModules? {
+        guard panels.windows.contains(.levels), slot == state.selectedSlot,
+              let module = viewState.highlightedModule else { return nil }
+        // The other area dims as a whole.
+        guard module.area == area else { return FoundModules(ids: [], currentID: nil, feeding: []) }
+        let patch = state.patch(inSlot: slot)
+        guard patch.modules(in: area).contains(where: { $0.id == module.moduleID }) else { return nil }
+        let (cables, sources) = patch.cablesFeeding(moduleID: module.moduleID, in: area)
+        return FoundModules(ids: sources.union([module.moduleID]), currentID: module.moduleID, feeding: cables)
+    }
+
+    /// The mouse on the canvas, for the Levels window; `nil` = it left.
+    private func hovered(at point: CGPoint?) {
+        var module: CanvasModule?
+        if panels.windows.contains(.levels), slot == state.selectedSlot, let point {
+            let modules = state.patch(inSlot: slot).modules(in: area)
+            let rowOffset = PatchLayout.minRow(modules: modules)
+            module = modules.last {
+                PatchLayout.isNear($0, def: ModuleDatabase.module(id: $0.typeID), point: point, margin: 0, rowOffset: rowOffset)
+                    && PatchLayout.moduleRect($0, def: ModuleDatabase.module(id: $0.typeID),
+                                              rowOffset: rowOffset, allModules: modules).contains(point)
+            }.map { CanvasModule(area: area, moduleID: $0.id) }
+        }
+        if viewState.hoveredModule != module { viewState.hoveredModule = module }
+    }
+
+    private func revealFound() {
+        guard let id = found?.currentID else { return }
+        reveal(moduleID: id)
+    }
+
+    /// A module picked in the Morphs or the Levels window.
+    private func revealRequested() {
+        guard slot == state.selectedSlot, let request = viewState.scrollRequest, request.area == area else { return }
+        viewState.scrollRequestDone()
+        reveal(moduleID: request.moduleID)
+    }
+
+    private func reveal(moduleID id: Int) {
+        let modules = state.patch(inSlot: slot).modules(in: area)
+        guard let module = modules.first(where: { $0.id == id }) else { return }
+        let rect = PatchLayout.moduleRect(module, def: ModuleDatabase.module(id: module.typeID),
+                                          rowOffset: PatchLayout.minRow(modules: modules), allModules: modules)
+        // After the layout: the area may have only just come on screen.
+        DispatchQueue.main.async { controller.reveal(rect) }
     }
 
     /// Polecenia menu kontekstowego kanwy — patrz `PatchCanvasCommands`.
@@ -195,9 +287,6 @@ struct CanvasPane: View {
             clearKnob: { moduleID, paramIndex in
                 state.clearKnob(location: location, moduleID: moduleID, paramIndex: paramIndex)
             },
-            knobIndexFor: { moduleID, paramIndex in
-                state.knobIndex(location: location, moduleID: moduleID, paramIndex: paramIndex)
-            },
             assignGlobalKnobToPage: { moduleID, paramIndex, page in
                 state.assignGlobalKnob(toPage: page, location: location,
                                        moduleID: moduleID, paramIndex: paramIndex)
@@ -206,7 +295,7 @@ struct CanvasPane: View {
                 state.clearGlobalKnob(location: location, moduleID: moduleID, paramIndex: paramIndex)
             },
             globalKnobIndexFor: { moduleID, paramIndex in
-                state.globalKnobIndex(location: location, moduleID: moduleID, paramIndex: paramIndex)
+                state.performance.globalKnobIndex(slot: slot, location: location, moduleID: moduleID, paramIndex: paramIndex)
             },
             assignAllModuleParameters: { moduleID, page, global in
                 state.assignAllParameters(ofModule: moduleID, area: area,
@@ -220,9 +309,6 @@ struct CanvasPane: View {
                 state.clearMidiController(location: location, moduleID: moduleID,
                                           paramIndex: paramIndex)
             },
-            midiControllerFor: { moduleID, paramIndex in
-                state.midiController(location: location, moduleID: moduleID, paramIndex: paramIndex)
-            },
             assignMidiToModules: { state.assignMidiControllers(toModules: $0, area: area) },
             clearMidiFromModules: { state.clearMidiControllers(forModules: $0, area: area) },
             disconnectCable: { state.disconnectCable($0, area: area) },
@@ -233,24 +319,30 @@ struct CanvasPane: View {
                 state.setCableColor(color, forChainContaining: cable, area: area)
             },
             deleteUnusedCables: { state.deleteUnusedCables(area: area) },
-            unusedCableCount: { state.unusedCableCount(area: area) },
             disconnectModuleCables: { moduleIDs, scope in
                 state.disconnectCables(ofModules: moduleIDs, scope: scope, area: area)
             },
-            moduleCableCount: { moduleIDs, scope in
-                state.cableCount(ofModules: moduleIDs, scope: scope, area: area)
-            },
             disconnectAllCables: { state.disconnectAllCables() },
-            totalCableCount: { state.totalCableCount },
             pasteParams: { moduleIDs in
                 guard let content = G2ClipboardContent.readFromPasteboard() else { return }
                 state.pasteParameters(content, into: moduleIDs, area: area)
+            },
+            copyValueToSelected: { moduleID, index, isMode in
+                guard let module = state.patch.modules(in: area).first(where: { $0.id == moduleID }) else { return }
+                let ids = selectedOfTheSameType(as: moduleID)
+                if isMode, module.modes.indices.contains(index) {
+                    state.setMode(moduleIDs: ids, modeIndex: index, value: module.modes[index], area: area)
+                } else if !isMode, module.parameters.indices.contains(index) {
+                    state.setParameter(moduleIDs: ids, paramIndex: index, value: module.parameters[index], area: area)
+                }
+            },
+            copyToVariations: { parameters, variations in
+                state.copyParameters(parameters, area: area, toVariations: variations)
             },
             moduleLabels: { state.patch.moduleLabels(in: area) },
             saveModulesAsBlock: { BuildingBlockSave.save(from: state, area: area, moduleIDs: $0) },
             blockFromModules: { state.patch.block(from: area, moduleIDs: $0) },
             deleteUnusedModules: { state.deleteUnusedModules(area: area) },
-            unusedModuleCount: { state.unusedModuleIDs(area: area).count },
             openSequenceEditor: { moduleID in
                 panels.showSequenceEditor(.init(slot: slot, area: area, moduleID: moduleID))
             },
@@ -269,12 +361,12 @@ struct CanvasPane: View {
 ///
 /// Bez podłączonego Norda liczy to samo `G2PatchLoad.estimate` co panel — inaczej
 /// belka milczałaby dokładnie wtedy, gdy okno obok podaje liczby.
-struct ToolbarPatchLoad: View {
+struct ToolbarPatchLoad: RestingPatchView {
     let state: PatchState
     let device: DeviceConnection
     let slot: Int
 
-    var body: some View {
+    var content: some View {
         let voice = load(area: .voice)
         let fx = load(area: .fx)
         if voice != nil || fx != nil {
@@ -287,8 +379,9 @@ struct ToolbarPatchLoad: View {
 
     private func load(area: PatchArea) -> G2PatchLoad? {
         if let reported = device.patchLoad(slot: slot, area: area) { return reported }
-        guard slot < state.slotCount else { return nil }
-        let patch = state.patch(inSlot: slot)
+        // `slots`, a nie `patch(inSlot:)`: tylko ono czeka na koniec ruchu gałki (`RestingPatchView`).
+        guard slot < state.slotCount, state.slots.indices.contains(slot) else { return nil }
+        let patch = state.slots[slot]
         return .estimate(area: area, modules: patch.modules(in: area), cables: patch.cables(in: area))
     }
 }
@@ -346,9 +439,13 @@ struct DocumentTitles: View {
     }
 
     private var title: String {
+        Self.title(state: state, slot: slot, layout: layout)
+    }
+
+    static func title(state: PatchState, slot: Int, layout: SlotLayout) -> String {
         layout == .windows
             ? SlotWindows.title(slot: slot, state: state)
-            : state.title
+            : NordSessions.shared.titlePrefix(for: state) + state.title
     }
 
     private var subtitle: String {

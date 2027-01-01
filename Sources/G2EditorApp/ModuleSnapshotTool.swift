@@ -5,6 +5,8 @@
 //   swift run G2EditorApp --snapshot-modules      # zdjęcie odniesienia (przed zmianą)
 //   swift run G2EditorApp --check-modules         # porównanie z odniesieniem (po zmianie)
 //   swift run G2EditorApp --check-modules --snapshot-dir <katalog>
+//   … --all-settings                              # dodatkowo każdy moduł przy 8 innych ustawieniach
+//   … --part 1/4                                  # co czwarty moduł: cztery części naraz, każda w swoim katalogu
 //
 // Sens: 168 modułów rysują wspólne klocki (knoby, przyciski, selektory, ramki).
 // Poprawka jednego klocka dotyka wszystkich modułów, które go używają — bez
@@ -27,7 +29,7 @@ import SwiftUI
 
 enum ModuleSnapshot {
     /// Podbij, gdy zmienia się układ katalogu odniesienia albo sposób liczenia skrótu.
-    private static let formatVersion = 1
+    private static let formatVersion = 2
     private static let defaultDirName = ".module-snapshots"
 
     private enum Mode {
@@ -39,6 +41,8 @@ enum ModuleSnapshot {
 
     private struct Entry: Codable {
         let id: Int
+        /// Numer zestawu ustawień; 0 = domyślne (patrz `settings(for:variant:)`).
+        let variant: Int
         let name: String
         let width: Int
         let height: Int
@@ -48,8 +52,66 @@ enum ModuleSnapshot {
     private struct Manifest: Codable {
         let formatVersion: Int
         let zoom: Double
+        let variants: Int
+        let part: Part
         let createdAt: String
         let entries: [Entry]
+    }
+
+    /// Jedno zdjęcie: moduł w jednym zestawie ustawień.
+    private struct Shot: Hashable {
+        let id: Int
+        let variant: Int
+
+        /// Zdjęcie domyślne nazywa się jak dawniej, samym numerem modułu.
+        var fileName: String {
+            variant == 0 ? "\(id)" : "\(id)-s\(variant)"
+        }
+    }
+
+    /// Która część modułów (`--part 2/4`) — do puszczenia kilku procesów naraz.
+    private struct Part: Codable {
+        var index = 1
+        var count = 1
+
+        init() {}
+
+        init?(_ text: String) {
+            let numbers = text.split(separator: "/").compactMap { Int($0) }
+            guard numbers.count == 2, numbers[1] > 0, (1 ... numbers[1]).contains(numbers[0]) else { return nil }
+            (index, count) = (numbers[0], numbers[1])
+        }
+
+        var modules: [ModuleDef] {
+            ModuleDatabase.all.enumerated().filter { $0.offset % count == index - 1 }.map(\.element)
+        }
+    }
+
+    /// Zestawy ustawień przy `--all-settings`: domyślny i osiem innych.
+    private static let allSettingsVariants = 9
+
+    /// Gałki, przyciski i tryby dla zestawu `variant`: 1 = wszystko na minimum, 2 = na maksimum,
+    /// dalej wartości rozrzucone po całym zakresie, inne w każdym zestawie i zawsze te same.
+    private static func settings(for def: ModuleDef, variant: Int) -> (parameters: [Int], modes: [Int])? {
+        guard variant > 0 else { return nil }
+        func value(_ index: Int, _ range: ClosedRange<Int>) -> Int {
+            switch variant {
+            case 1: range.lowerBound
+            case 2: range.upperBound
+            default: range.lowerBound + ((index + 1) * 37 + variant * 53 + def.id * 11) % range.count
+            }
+        }
+        let parameters = def.paramNames.indices.map {
+            let options = G2ParameterText.buttonOptions(moduleTypeID: def.id, paramIndex: $0)?.count
+            let top = options.map { $0 - 1 } ?? G2ParameterText.maxValue(moduleTypeID: def.id, paramIndex: $0)
+            return value($0, 0 ... max(0, top))
+        }
+        let modes = def.modeNames.indices.map { mode in
+            let count = ModuleUIDatabase.shared.uiDef(forID: def.id)?.partSelectors
+                .first { $0.codeRef == mode && !$0.usesParameter }?.imageCount ?? 1
+            return value(mode, 0 ... max(0, count - 1))
+        }
+        return (parameters, modes)
     }
 
     // MARK: - Wejście z wiersza poleceń
@@ -57,6 +119,8 @@ enum ModuleSnapshot {
     /// Zwraca kod wyjścia, gdy rozpoznał swój tryb; `nil` = zwykły start aplikacji.
     static func handleCommandLine(_ args: [String]) -> Int32? {
         var mode: Mode?
+        var variants = 1
+        var part = Part()
         var root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(defaultDirName, isDirectory: true)
 
@@ -65,6 +129,13 @@ enum ModuleSnapshot {
             switch arg {
             case "--snapshot-modules": mode = .snapshot
             case "--check-modules": mode = .check
+            case "--all-settings": variants = allSettingsVariants
+            case "--part":
+                guard let parsed = it.next().flatMap(Part.init) else {
+                    print("❌ --part oczekuje np. 1/4")
+                    return 2
+                }
+                part = parsed
             case "--snapshot-dir":
                 if let path = it.next() {
                     root = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
@@ -84,7 +155,7 @@ enum ModuleSnapshot {
 
         return MainActor.assumeIsolated {
             switch mode {
-            case .snapshot: makeBaseline(root: root)
+            case .snapshot: makeBaseline(root: root, variants: variants, part: part)
             case .check: compareWithBaseline(root: root)
             }
         }
@@ -93,8 +164,8 @@ enum ModuleSnapshot {
     // MARK: - Tryb: zdjęcie odniesienia
 
     @MainActor
-    private static func makeBaseline(root: URL) -> Int32 {
-        let shots = renderAll()
+    private static func makeBaseline(root: URL, variants: Int, part: Part) -> Int32 {
+        let shots = renderAll(variants: variants, part: part)
         guard reportFailures(shots.failed) else { return 2 }
 
         let fm = FileManager.default
@@ -106,16 +177,16 @@ enum ModuleSnapshot {
         }
 
         var entries: [Entry] = []
-        for def in ModuleDatabase.all {
-            guard let rep = shots.reps[def.id] else { continue }
+        for (shot, def) in allShots(variants: variants, part: part) {
+            guard let rep = shots.reps[shot] else { continue }
             guard let png = rep.representation(using: .png, properties: [:]),
-                  (try? png.write(to: dir.appendingPathComponent("\(def.id).png"), options: .atomic)) != nil
+                  (try? png.write(to: dir.appendingPathComponent("\(shot.fileName).png"), options: .atomic)) != nil
             else {
                 print("❌ Nie mogę zapisać podglądu modułu \(def.shortName) (#\(def.id))")
                 return 2
             }
             entries.append(Entry(
-                id: def.id, name: def.shortName,
+                id: def.id, variant: shot.variant, name: def.shortName,
                 width: rep.pixelsWide, height: rep.pixelsHigh,
                 sha256: digest(of: rep)
             ))
@@ -127,6 +198,8 @@ enum ModuleSnapshot {
         let manifest = Manifest(
             formatVersion: formatVersion,
             zoom: Double(ModulePreviewCache.previewZoom),
+            variants: variants,
+            part: part,
             createdAt: ISO8601DateFormatter().string(from: Date()),
             entries: entries
         )
@@ -139,12 +212,20 @@ enum ModuleSnapshot {
             return 2
         }
 
-        print("✅ Odniesienie zapisane: \(entries.count) modułów → \(dir.path)")
+        print("✅ Odniesienie zapisane: \(part.modules.count) modułów, zdjęć \(entries.count) → \(dir.path)")
         print("   Teraz zmieniaj kod rysujący, a potem: swift run G2EditorApp --check-modules")
         return 0
     }
 
     // MARK: - Tryb: porównanie
+
+    private struct Change {
+        let shot: Shot
+        let def: ModuleDef
+        let pixels: Int
+        let total: Int
+        let note: String?
+    }
 
     @MainActor
     private static func compareWithBaseline(root: URL) -> Int32 {
@@ -163,64 +244,73 @@ enum ModuleSnapshot {
             return 2
         }
 
-        let shots = renderAll()
+        // Zestawy ustawień z odniesienia, nie z wiersza poleceń — porównanie ma objąć wszystko,
+        // co sfotografowano.
+        let shots = renderAll(variants: manifest.variants, part: manifest.part)
         guard reportFailures(shots.failed) else { return 2 }
 
-        let baseline = Dictionary(uniqueKeysWithValues: manifest.entries.map { ($0.id, $0) })
+        let baseline = Dictionary(uniqueKeysWithValues: manifest.entries.map {
+            (Shot(id: $0.id, variant: $0.variant), $0)
+        })
         let diffDir = root.appendingPathComponent("diff", isDirectory: true)
         try? FileManager.default.removeItem(at: diffDir)
 
-        var changed: [(def: ModuleDef, pixels: Int, total: Int, note: String?)] = []
+        var changed: [Change] = []
         var added: [ModuleDef] = []
 
-        for def in ModuleDatabase.all {
-            guard let rep = shots.reps[def.id] else { continue }
-            guard let old = baseline[def.id] else {
-                added.append(def)
+        for (shot, def) in allShots(variants: manifest.variants, part: manifest.part) {
+            guard let rep = shots.reps[shot] else { continue }
+            guard let old = baseline[shot] else {
+                if shot.variant == 0 { added.append(def) }
                 continue
             }
             guard old.sha256 != digest(of: rep) else { continue }
 
-            let oldRep = loadCanonical(dir.appendingPathComponent("\(def.id).png"))
+            let oldRep = loadCanonical(dir.appendingPathComponent("\(shot.fileName).png"))
             let mask = oldRep.flatMap { changeMask(before: $0, after: rep) }
             let note = oldRep == nil
                 ? "brak pliku odniesienia"
                 : (mask == nil ? "zmienił się rozmiar: \(old.width)×\(old.height) → \(rep.pixelsWide)×\(rep.pixelsHigh)" : nil)
-            changed.append((
-                def, mask?.changed ?? 0, rep.pixelsWide * rep.pixelsHigh, note
-            ))
+            changed.append(Change(shot: shot, def: def, pixels: mask?.changed ?? 0,
+                                  total: rep.pixelsWide * rep.pixelsHigh, note: note))
 
             if let oldRep {
                 writeDiffSheet(
-                    def: def, before: oldRep, after: rep, mask: mask?.rep,
+                    shot: shot, def: def, before: oldRep, after: rep, mask: mask?.rep,
                     changed: mask?.changed ?? 0, into: diffDir
                 )
             }
         }
 
-        let removed = manifest.entries.filter { shots.reps[$0.id] == nil && ModuleDatabase.module(id: $0.id) == nil }
-        return printReport(changed: changed, added: added, removed: removed, diffDir: diffDir)
+        let removed = manifest.entries.filter { $0.variant == 0 && ModuleDatabase.module(id: $0.id) == nil }
+        return printReport(changed: changed, added: added, removed: removed,
+                           variants: manifest.variants, part: manifest.part, diffDir: diffDir)
     }
 
     private static func printReport(
-        changed: [(def: ModuleDef, pixels: Int, total: Int, note: String?)],
+        changed: [Change],
         added: [ModuleDef],
         removed: [Entry],
+        variants: Int,
+        part: Part,
         diffDir: URL
     ) -> Int32 {
         print("")
         if changed.isEmpty, added.isEmpty, removed.isEmpty {
-            print("✅ Bez zmian — wszystkie \(ModuleDatabase.all.count) modułów wygląda tak samo jak w odniesieniu.")
+            let settings = variants > 1 ? " (każdy w \(variants) zestawach ustawień)" : ""
+            print("✅ Bez zmian — wszystkie \(part.modules.count) modułów wygląda tak samo "
+                + "jak w odniesieniu\(settings).")
             return 0
         }
 
         if !changed.isEmpty {
-            print("⚠️  Zmieniony wygląd — \(changed.count) z \(ModuleDatabase.all.count) modułów:")
+            print("⚠️  Zmieniony wygląd — \(Set(changed.map(\.shot.id)).count) z \(part.modules.count) modułów:")
             for item in changed.sorted(by: { $0.pixels > $1.pixels }) {
                 let pct = item.total > 0 ? Double(item.pixels) * 100 / Double(item.total) : 0
                 let scale = String(format: "%.2f%%", pct)
                 let detail = item.note.map { " — \($0)" } ?? " — \(item.pixels) px (\(scale))"
-                print("   #\(item.def.id) \(item.def.shortName)\(detail)")
+                let settings = item.shot.variant == 0 ? "" : " [ustawienia \(item.shot.variant)]"
+                print("   #\(item.def.id) \(item.def.shortName)\(settings)\(detail)")
             }
             print("")
             print("   Obrazki „przed / po / co się zmieniło\": \(diffDir.path)")
@@ -238,23 +328,38 @@ enum ModuleSnapshot {
 
     // MARK: - Renderowanie
 
+    private static func allShots(variants: Int, part: Part) -> [(shot: Shot, def: ModuleDef)] {
+        (0 ..< variants).flatMap { variant in
+            part.modules.map { (Shot(id: $0.id, variant: variant), $0) }
+        }
+    }
+
     @MainActor
-    private static func renderAll() -> (reps: [Int: NSBitmapImageRep], failed: [ModuleDef]) {
-        let all = ModuleDatabase.all
+    private static func renderAll(variants: Int, part: Part) -> (reps: [Shot: NSBitmapImageRep], failed: [ModuleDef]) {
+        let all = allShots(variants: variants, part: part)
         print("Renderuję \(all.count) podglądów…")
-        var reps: [Int: NSBitmapImageRep] = [:]
+        // `--colored`: moduły w kolejnych kolorach z palety; tylko do oglądania, nie do porównań.
+        let colored = CommandLine.arguments.contains("--colored")
+        var reps: [Shot: NSBitmapImageRep] = [:]
         var failed: [ModuleDef] = []
-        for (index, def) in all.enumerated() {
-            let image = ModulePreviewCache.render(typeID: def.id, zoom: ModulePreviewCache.previewZoom)
-            // Awaryjna ścieżka rysowania w `render` ma inną geometrię — takiego
-            // obrazu nie wolno porównywać, bo dałby fałszywą różnicę.
-            let expected = ModulePreviewCache.previewPointSize(typeID: def.id, zoom: ModulePreviewCache.previewZoom)
-            if image.size == expected, let rep = canonical(image) {
-                reps[def.id] = rep
-            } else {
-                failed.append(def)
+        for (index, item) in all.enumerated() {
+            let def = item.def
+            // `autoreleasepool`: przy tysiącu zdjęć okna i bitmapy AppKitu inaczej czekają w pamięci
+            // do końca programu.
+            autoreleasepool {
+                let image = ModulePreviewCache.render(typeID: def.id, zoom: ModulePreviewCache.previewZoom,
+                                                      settings: settings(for: def, variant: item.shot.variant),
+                                                      moduleColor: colored ? UInt8(1 + def.id % 24) : 0)
+                // Awaryjna ścieżka rysowania w `render` ma inną geometrię — takiego
+                // obrazu nie wolno porównywać, bo dałby fałszywą różnicę.
+                let expected = ModulePreviewCache.previewPointSize(typeID: def.id, zoom: ModulePreviewCache.previewZoom)
+                if image.size == expected, let rep = canonical(image) {
+                    reps[item.shot] = rep
+                } else {
+                    failed.append(def)
+                }
             }
-            if (index + 1) % 40 == 0 { print("   \(index + 1)/\(all.count)") }
+            if (index + 1) % (40 * variants) == 0 { print("   \(index + 1)/\(all.count)") }
         }
         return (reps, failed)
     }
@@ -364,7 +469,7 @@ enum ModuleSnapshot {
 
     @MainActor
     private static func writeDiffSheet(
-        def: ModuleDef, before: NSBitmapImageRep, after: NSBitmapImageRep,
+        shot: Shot, def: ModuleDef, before: NSBitmapImageRep, after: NSBitmapImageRep,
         mask: NSBitmapImageRep?, changed: Int, into dir: URL
     ) {
         let panels: [(String, NSBitmapImageRep)] = [
@@ -415,7 +520,7 @@ enum ModuleSnapshot {
         let safeName = def.shortName.replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: " ", with: "_")
         if let png = sheet.representation(using: .png, properties: [:]) {
-            try? png.write(to: dir.appendingPathComponent("\(def.id)-\(safeName).png"), options: .atomic)
+            try? png.write(to: dir.appendingPathComponent("\(shot.fileName)-\(safeName).png"), options: .atomic)
         }
     }
 

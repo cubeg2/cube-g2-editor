@@ -9,8 +9,9 @@ import Foundation
 public enum SlotPatchDrag: Equatable, Sendable {
     /// A `.pch2` file from the Disk list.
     case file(URL)
-    /// A patch in the G2 banks, by `G2BankEntry.id`.
-    case bankEntry(id: String)
+    /// A patch in the banks of one G2, by `G2BankEntry.id`. `owner` says which G2: with
+    /// several connected, the same id names a different patch on each of them.
+    case bankEntry(id: String, owner: String)
 
     private static let filePrefix = "g2-slot-file:"
     private static let bankPrefix = "g2-slot-bank:"
@@ -18,7 +19,7 @@ public enum SlotPatchDrag: Equatable, Sendable {
     public var payload: String {
         switch self {
         case let .file(url): Self.filePrefix + url.path
-        case let .bankEntry(id): Self.bankPrefix + id
+        case let .bankEntry(id, owner): Self.bankPrefix + owner + "/" + id
         }
     }
 
@@ -26,7 +27,9 @@ public enum SlotPatchDrag: Equatable, Sendable {
         if payload.hasPrefix(Self.filePrefix) {
             self = .file(URL(fileURLWithPath: String(payload.dropFirst(Self.filePrefix.count))))
         } else if payload.hasPrefix(Self.bankPrefix) {
-            self = .bankEntry(id: String(payload.dropFirst(Self.bankPrefix.count)))
+            let parts = payload.dropFirst(Self.bankPrefix.count).split(separator: "/", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            self = .bankEntry(id: String(parts[1]), owner: String(parts[0]))
         } else {
             return nil
         }

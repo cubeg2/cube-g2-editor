@@ -138,6 +138,43 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertEqual(reopened.windows, [.dsp])
     }
 
+    /// At first every window button stands in the top bar; the user's choice survives a restart,
+    /// keeps the order and does not touch the window itself.
+    func testHiddenTopBarButtonsSurviveARestartAndCloseNothing() {
+        let name = UUID().uuidString
+        let (panels, _) = controller(name)
+        XCTAssertEqual(panels.visibleTopBarButtons, PanelController.Panel.topBarButtons)
+
+        panels.toggle(.dsp)
+        panels.setTopBarButton(.dsp, shown: false)
+        panels.setTopBarButton(.colors, shown: false)
+        XCTAssertTrue(panels.isOpen(.dsp))
+
+        let reopened = controller(name).0
+        XCTAssertEqual(reopened.hiddenTopBarButtons, [.dsp, .colors])
+        XCTAssertEqual(reopened.visibleTopBarButtons,
+                       PanelController.Panel.topBarButtons.filter { $0 != .dsp && $0 != .colors })
+
+        reopened.setTopBarButton(.dsp, shown: true)
+        XCTAssertEqual(controller(name).0.hiddenTopBarButtons, [.colors])
+        reopened.showAllTopBarButtons()
+        XCTAssertEqual(controller(name).0.visibleTopBarButtons, PanelController.Panel.topBarButtons)
+    }
+
+    /// All buttons may go; names this version does not know, or that have no button, are ignored.
+    func testAllTopBarButtonsMayBeHiddenAndUnknownNamesAreIgnored() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defaults.set(["levels", "modules", "windowFromTheFuture"], forKey: "g2_top_bar_hidden_buttons")
+        let panels = PanelController(defaults: defaults)
+        XCTAssertEqual(panels.hiddenTopBarButtons, [.levels])
+
+        for panel in PanelController.Panel.topBarButtons {
+            panels.setTopBarButton(panel, shown: false)
+        }
+        XCTAssertTrue(panels.visibleTopBarButtons.isEmpty)
+    }
+
     /// Zapis sprzed rozdzielenia paneli: „DSP wysunięty przy prawej krawędzi" nie ma
     /// już takiego miejsca, więc szuflada zostaje pusta zamiast pokazać coś nie tam.
     func testStateFromTheOldLayoutDoesNotPutAWindowPanelInTheDrawer() throws {
@@ -173,7 +210,7 @@ final class PanelControllerTests: XCTestCase {
         XCTAssertEqual(PanelController.Panel.parameterPages.fixedWindowSize,
                        CGSize(width: 530, height: 144))
         XCTAssertEqual(PanelController.Panel.parameterOverview.fixedWindowSize,
-                       CGSize(width: 530, height: 765))
+                       CGSize(width: 530, height: 787))
         XCTAssertNil(PanelController.Panel.dsp.fixedWindowSize, "obciążenie DSP wolno skalować")
     }
 

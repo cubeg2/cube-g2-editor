@@ -293,19 +293,6 @@ final class G2UsbProtocolTests: XCTestCase {
         XCTAssertEqual(payload, [0x01, 0x3A, 9, 0x40, 1, 5, 3, 42, 0])
     }
 
-    /// Paczka Patch Adjustera: jeden nagłówek bez potwierdzenia, potem molekuła za molekułą.
-    func testSetParametersPayloadPacksSeveralMoleculesBehindOneHeader() {
-        let changes = [
-            G2ParameterChange(area: .voice, moduleID: 5, paramIndex: 3, value: 42),
-            G2ParameterChange(area: .fx, moduleID: 2, paramIndex: 0, value: 7),
-        ]
-        let payload = G2UsbProtocol.setParametersPayload(slot: 2, version: 9, changes: changes, variation: 1)
-        XCTAssertEqual(payload, [0x01, 0x3A, 9,
-                                 0x40, 1, 5, 3, 42, 1,
-                                 0x40, 0, 2, 0, 7, 1])
-        XCTAssertEqual(G2UsbProtocol.setParametersPayload(slot: 2, version: 9, changes: [], variation: 1), [])
-    }
-
     func testSetParameterPayloadEncodesFxAreaAsZero() {
         let payload = G2UsbProtocol.setParameterPayload(slot: 0, version: 0, area: .fx, moduleID: 0, paramIndex: 0, value: 0)
         XCTAssertEqual(payload[4], 0, "fx area must encode as 0")
@@ -474,6 +461,35 @@ final class G2UsbProtocolTests: XCTestCase {
         XCTAssertEqual(Array(batch.prefix(3)), Array(single.prefix(3)))
         XCTAssertEqual(batch.count, single.count + G2UsbProtocol.addModuleMolecule(second).count)
         XCTAssertEqual(Array(batch.prefix(single.count)), single)
+    }
+
+    /// `0x43` w ramce z potwierdzeniem to te same bajty co realtime — różni się tylko bajt
+    /// nagłówka (`COMMAND_REQ` zamiast `COMMAND_WRITE_NO_RESP`). Wiele zakresów = jeden nagłówek.
+    func testMorphRangesBatchCarriesTheSameBytesAsTheRealtimeCommand() {
+        let assignment = G2MorphAssignment(location: 1, moduleID: 5, paramIndex: 3, morph: 2, range: -50)
+        let realtime = G2UsbProtocol.setMorphRangePayload(
+            slot: 1, version: 0x11, location: 1, moduleID: 5, paramIndex: 3, morph: 2, range: -50, variation: 4
+        )
+        let batch = G2UsbProtocol.setMorphRangesPayload(
+            slot: 1, version: 0x11, morphs: [G2BlockMorph(variation: 4, assignment: assignment)]
+        )
+
+        XCTAssertEqual(Array(realtime.suffix(from: 3)), [0x43, 1, 5, 3, 2, 50, 1, 4])
+        XCTAssertEqual(Array(batch.suffix(from: 3)), Array(realtime.suffix(from: 3)))
+        XCTAssertEqual(realtime[1], 0x39, "realtime: WRITE_NO_RESP | SLOT | slot 1")
+        XCTAssertEqual(batch[1], 0x29, "ramka z potwierdzeniem: REQ | SLOT | slot 1")
+        XCTAssertEqual(batch[0], realtime[0])
+        XCTAssertEqual(batch[2], realtime[2], "ta sama wersja slotu")
+
+        var cleared = assignment
+        cleared.range = 0
+        let three = G2UsbProtocol.setMorphRangesPayload(slot: 1, version: 0x11, morphs: [
+            G2BlockMorph(variation: 4, assignment: assignment),
+            G2BlockMorph(variation: 0, assignment: cleared),
+            G2BlockMorph(variation: 7, assignment: assignment),
+        ])
+        XCTAssertEqual(three.count, 3 + 3 * 8, "jeden nagłówek, trzy komunikaty po 8 bajtów")
+        XCTAssertEqual(Array(three[11 ..< 19]), [0x43, 1, 5, 3, 2, 0, 0, 0], "zakres 0 kasuje wpis w wariacji 0")
     }
 
     /// To samo dla kabli — `writeCablePayload` musi zostać sumą nagłówka i molekuły.

@@ -11,7 +11,7 @@
 // Wykres jest zawsze kwadratowy: okno trzyma wysokość = szerokość + stały pas pod spodem
 // (`PanelController.Panel.squareWindowFooter`). W pasie mierniki L/R i korelacji oraz,
 // po rozwinięciu przyciskiem obok „Input", opcje z CueMiksa: kropki albo linie, długość
-// śladu, wygaszanie, pauza. Zoom i komunikat „czekam na dźwięk" leżą NA wykresie.
+// śladu, wygaszanie, pauza. Zoom leży NA wykresie, a komunikat „czekam na dźwięk" w miejscu mierników.
 
 import G2EditorCore
 import SwiftUI
@@ -22,7 +22,8 @@ struct XYPlotPanel: View {
     /// Czułość: 1× = brzeg wykresu to pełne wysterowanie, 8× = brzeg to 1/8 skali.
     /// Patche G2 grają często dużo ciszej niż pełna skala — bez tego cichy dźwięk to
     /// kropka na środku.
-    @AppStorage("xyPlotZoom") private var zoom = 1
+    /// `autoZoom` dobiera ją sam. New name since 2026-12-31, so that everyone starts from Auto.
+    @AppStorage("xyPlotSensitivity") private var zoom = Self.autoZoom
 
     /// Kropki połączone linią (tryb „Line" CueMiksa) zamiast samych kropek.
     @AppStorage("xyPlotLines") private var drawsLines = false
@@ -37,7 +38,13 @@ struct XYPlotPanel: View {
     /// Rozwinięte opcje pod miernikami — przycisk obok „Input".
     @AppStorage(PanelController.Panel.xyPlotOptionsKey) private var optionsShown = false
 
-    private static let zooms = [1, 2, 4, 8]
+    private static let autoZoom = 0
+    /// A Nord on an audio interface often plays 40 dB below full scale, which needs about 64×.
+    private static let zooms = [1, 2, 4, 8, 16, 32, 64, 128]
+
+    private var gain: Double {
+        zoom == Self.autoZoom ? LiveStereoScope.autoGain(peak: scope.plotPeak) : Double(max(1, zoom))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -78,9 +85,18 @@ struct XYPlotPanel: View {
                 Spacer(minLength: 0)
             }
             .frame(height: 20)
-            meterRow("L", level: scope.leftLevel)
-            meterRow("R", level: scope.rightLevel)
-            correlationRow
+            if let message = waitingMessage {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    .frame(height: Self.metersHeight)
+            } else {
+                meterRow("L", level: scope.leftLevel)
+                meterRow("R", level: scope.rightLevel)
+                correlationRow
+            }
             if optionsShown { options }
         }
     }
@@ -130,6 +146,8 @@ struct XYPlotPanel: View {
             .frame(width: Self.captionWidth, height: 8)
     }
 
+    /// Three rows of 10 points with the gaps between them.
+    private static let metersHeight: CGFloat = 38
     private static let labelWidth: CGFloat = 40
     private static let captionWidth: CGFloat = 44
 
@@ -243,21 +261,13 @@ struct XYPlotPanel: View {
                     .padding(6)
                     .help("Value at the edge of the plot — 1 is full scale")
             }
-            .overlay {
-                if let message = waitingMessage {
-                    Text(message)
-                        .multilineTextAlignment(.center)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color.white.opacity(0.6))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4))
-                }
-            }
     }
 
-    /// Komunikat na środku wykresu, gdy nie ma czego rysować (albo macOS podaje ciszę).
+    /// Why there is no sound (macOS may also give silence instead of an error); `nil` = sound comes. It stands under the
+    /// plot in place of the meters, which are dark then, so the window keeps its size and nothing covers the plot.
     private var waitingMessage: String? {
+        guard scope.leftLevel <= LiveStereoScope.meterFloorDB, scope.rightLevel <= LiveStereoScope.meterFloorDB
+        else { return nil }
         let source = LiveAudioSource.stored
         if LiveAudioSourceText.needsChoice(source) { return LiveAudioSourceText.chooseInputs }
         if source.isInterface, let hint = LiveAudioSourceText.permissionHint { return hint }
@@ -271,11 +281,12 @@ struct XYPlotPanel: View {
     private var zoomMenu: some View {
         Menu {
             Picker("Zoom", selection: $zoom) {
+                Text("Auto").tag(Self.autoZoom)
                 ForEach(Self.zooms, id: \.self) { Text("\($0)×").tag($0) }
             }
             .pickerStyle(.inline)
         } label: {
-            Text("Zoom \(zoom)×")
+            Text(zoom == Self.autoZoom ? "Zoom Auto" : "Zoom \(zoom)×")
                 .font(.system(size: 10, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(Color.white.opacity(0.75))
@@ -287,13 +298,12 @@ struct XYPlotPanel: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Sensitivity — zoom in on quiet patches")
+        .help("Sensitivity — Auto fills the plot whatever the level, a fixed zoom shows how loud the sound is")
     }
 
-    /// Wartość na brzegu wykresu: ±1 przy 1×, ±0.125 przy 8×.
+    /// Wartość na brzegu wykresu: ±1 przy 1×, ±0.12 przy 8×.
     private var edgeLabel: String {
-        let edge = 1 / Double(max(1, zoom))
-        return "±" + (edge == 1 ? "1" : String(format: "%g", edge))
+        "±" + String(format: "%.2g", 1 / gain)
     }
 
     /// Osie L i R przez środek, przekątne mono (L = R) i przeciwfazy (L = −R), okrąg
@@ -341,7 +351,7 @@ struct XYPlotPanel: View {
         let history = scope.history.suffix(max(1, length))
         guard !history.isEmpty else { return }
         let half = CGSize(width: size.width / 2, height: size.height / 2)
-        let gain = CGFloat(max(1, zoom))
+        let gain = CGFloat(gain)
         let steps = history.count * Self.slicesPerChunk
         func point(_ chunk: LiveStereoScope.Chunk, _ index: Int) -> CGPoint? {
             let left = CGFloat(chunk.left[index]) * gain

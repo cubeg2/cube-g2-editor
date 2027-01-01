@@ -140,6 +140,8 @@ public struct G2MutatorGenome: Sendable {
         public let freqModeKey: G2Individual.Key?
         /// Grupa brzmieniowa — suwak „Profile & Groups", który ten parametr słucha.
         public let group: G2MutatorGroup
+        /// Składowa suwaka Timbre, którą parametr słucha poza grupą.
+        public let timbrePart: G2MutatorTimbrePart?
         /// Ile stanów ma przycisk albo selektor; `nil` dla gałek i pól liczbowych.
         /// Stąd wiadomo, które parametry potrafią się zmieniać tylko skokiem —
         /// „Smooth" na osi Amount trzyma je na wartości Mother (`G2SmoothAxis`).
@@ -175,6 +177,7 @@ public struct G2MutatorGenome: Sendable {
                     let maxValue = Self.maxValue(moduleTypeID: module.typeID, paramIndex: index)
                     let paramClass = classes[index]
                     let category = Self.category(of: module, paramIndex: index)
+                    let group = G2MutatorGroup.of(paramClass: paramClass, category: category)
                     genes.append(Gene(
                         area: area,
                         moduleID: module.id,
@@ -186,7 +189,9 @@ public struct G2MutatorGenome: Sendable {
                         moduleHeld: held,
                         variationLocked: module.variationLockedParameters.contains(index),
                         freqModeKey: paramClass?.rawValue == G2ParamClass.oscillatorCoarse ? freqModeKey : nil,
-                        group: G2MutatorGroup.of(paramClass: paramClass, category: category),
+                        group: group,
+                        timbrePart: G2MutatorTimbrePart.of(moduleTypeID: module.typeID, paramClass: paramClass,
+                                                           group: group),
                         discreteStates: G2ParameterText.buttonOptions(
                             moduleTypeID: module.typeID, paramIndex: index
                         )?.count
@@ -525,7 +530,8 @@ public enum G2Mutator {
         values.reserveCapacity(genome.genes.count + settingKeys.count)
         var cache: [PatchArea: [Int: G2Module]] = [:]
         for area in [PatchArea.voice, PatchArea.fx] {
-            cache[area] = Dictionary(uniqueKeysWithValues: patch.modules(in: area).map { ($0.id, $0) })
+            cache[area] = Dictionary(patch.modules(in: area).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first })
         }
         for gene in genome.genes {
             guard let module = cache[gene.area]?[gene.moduleID] else { continue }
@@ -612,7 +618,7 @@ public enum G2Mutator {
         for gene in genome.genes {
             guard let base = parent[gene.key] else { continue }
             guard isEnabled(gene, locks: locks, audibility: audibility) else { continue }
-            let weight = groups[gene.group]
+            let weight = groups.weight(of: gene)
             guard weight > 0 else { continue }
             guard Double.random(in: 0 ..< 1, using: &generator) < settings.probability else { continue }
             let moved = applyCurve(gene.curve, max: gene.maxValue, value: base, range: settings.range * weight,
@@ -637,7 +643,7 @@ public enum G2Mutator {
             for gene in genome.genes where isEnabled(gene, locks: locks, audibility: audibility) {
                 guard let old = base[gene.key] else { continue }
                 // Waga grupy: 0 = wartość zostaje, pośrednia = tyle drogi do losowej wartości.
-                let weight = groups[gene.group]
+                let weight = groups.weight(of: gene)
                 guard weight > 0 else { continue }
                 let random = randomValue(for: gene, base: base, using: &generator)
                 child[gene.key] = weight < 1 ? old + (random - old) * weight : random
@@ -898,9 +904,17 @@ public enum G2Mutator {
                 lastArea = gene.area
             }
             guard let value = individual[gene.key] else { continue }
-            bytes.append(Int(value + 1.0))
+            bytes.append(chromosomeByte(value))
         }
         return walk(bytes)
+    }
+
+    /// Bajt rysunku dla wartości kratki — zaokrąglony i przycięty tak samo, jak
+    /// `G2Patch.apply` zapisuje ją do wariacji, plus jeden jak w `MakeParamArray`.
+    /// Wcześniej wartość była obcinana w dół, więc kratka magazynu i ta sama
+    /// wartość w wariacji rysowały się odrobinę inaczej.
+    static func chromosomeByte(_ value: Double) -> Int {
+        max(0, min(127, Int(value.rounded()))) + 1
     }
 
     /// Żółw z `DrawChromosome`: bajty idą parami — pierwszy z pary skręca o
@@ -936,7 +950,8 @@ public enum G2Mutator {
         bytes.reserveCapacity(genome.genes.count + 2)
         var cache: [PatchArea: [Int: G2Module]] = [:]
         for area in [PatchArea.voice, PatchArea.fx] {
-            cache[area] = Dictionary(uniqueKeysWithValues: patch.modules(in: area).map { ($0.id, $0) })
+            cache[area] = Dictionary(patch.modules(in: area).map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first })
         }
         var lastArea: PatchArea?
         for gene in genome.genes {

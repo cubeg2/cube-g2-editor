@@ -8,13 +8,14 @@
 //
 // Kolejność członów jest wyborem użytkownika (2026-09-10) i różni się od oryginału:
 //
-//   Init 1/2 │ Patch: nazwa, kategoria │ Sloty A–D │ Vol, On/Off, Voices │ Wariacje │ Morfy
+//   Init 1/2 │ Patch: nazwa, kategoria │ Perf, sloty A–D │ Vol, On/Off, Voices │ Wariacje │ Morfy
 //
 // Szablony Init idą pierwsze, bo zaczynają pracę nad brzmieniem; morfy ostatnie, bo są
 // najszersze i mają dojeżdżać do prawej krawędzi.
 //
-// Pas ZAWIJA SIĘ: gdy okno jest za wąskie, grupa, która się nie mieści, przechodzi
-// w całości do rzędu niżej (TopBar 2A) → `TopBarFlowLayout`.
+// Pas ZAWIJA SIĘ: gdy okno jest za wąskie, najpierw składają się pary Init 1/2 oraz
+// Init i Edit all (jeden pod drugim, `TopBarFoldingGroup`), a dopiero potem grupa, która
+// się nie mieści, przechodzi w całości do rzędu niżej (TopBar 2A) → `TopBarFlowLayout`.
 //
 // Pas jest JEDNYM komponentem dla trzech układów (View ▸ Slot Layout, `SlotLayout`):
 // jeden pas dla slotu z focusem, cztery rzędy po jednym na slot, albo pas w oknie
@@ -68,11 +69,20 @@ struct SlotBarView: View {
             // Litera slotu otwiera rząd, gdy pasy stoją jeden pod drugim — inaczej nie
             // wiadomo, który rząd to który.
             if layout == .fourRows {
-                SlotSelectorView(state: state, device: device, shown: [slot])
+                HStack(spacing: 8) {
+                    // Tryb jest jeden na całego Norda: przycisk tylko w pierwszym rzędzie,
+                    // w pozostałych puste miejsce trzyma kolumny.
+                    PerformanceModeBarButton(state: state, device: device)
+                        .opacity(slot == 0 ? 1 : 0)
+                        .allowsHitTesting(slot == 0)
+                        .accessibilityHidden(slot != 0)
+                    SlotSelectorView(state: state, device: device, shown: [slot])
+                }
                 topBarFlowDivider()
             }
 
             initButtons
+                .topBarFolds()
 
             topBarFlowDivider()
 
@@ -88,8 +98,11 @@ struct SlotBarView: View {
             // Sloty A–D są zawsze, jak na pasku Clavii (życzenie użytkownika 2026-09-25).
             if layout != .fourRows {
                 topBarFlowDivider()
-                SlotSelectorView(state: state, device: device,
-                                 shown: layout == .windows ? [slot] : nil)
+                HStack(spacing: 8) {
+                    PerformanceModeBarButton(state: state, device: device)
+                    SlotSelectorView(state: state, device: device,
+                                     shown: layout == .windows ? [slot] : nil)
+                }
             }
 
             topBarFlowDivider()
@@ -102,6 +115,7 @@ struct SlotBarView: View {
             topBarFlowDivider()
 
             VariationBarView(state: state, slot: slot)
+                .topBarFolds()
 
             if showOctaveShift {
                 topBarFlowDivider()
@@ -119,8 +133,11 @@ struct SlotBarView: View {
         .background(background)
         .onAppear { editedName = header.name }
         // Po przełączeniu slotu albo wczytaniu innego pliku w polu ma stać nowa nazwa.
-        .onChange(of: header.name) { _, new in
-            guard !nameFocused else { return }
+        // Pole z kursorem przyjmuje nową nazwę (np. z ⌘Z „Rename Patch") tylko wtedy, gdy
+        // nie ma w nim niezatwierdzonego pisania — inaczej wyjście z pola wpisywało
+        // cofniętą nazwę z powrotem i cofanie wyglądało na martwe (zgłoszenie 2026-12-01).
+        .onChange(of: header.name) { old, new in
+            guard !nameFocused || editedName == old else { return }
             editedName = new
         }
         .onChange(of: slot) { _, _ in editedName = header.name }
@@ -149,7 +166,11 @@ struct SlotBarView: View {
             .font(.system(size: TopBarMetrics.labelSize))
             .frame(width: 130)
             .focused($nameFocused)
-            .onSubmit { commitName() }
+            // Enter zatwierdza i oddaje kursor — ⌘Z trafia wtedy do historii patcha, nie do pola.
+            .onSubmit {
+                commitName()
+                nameFocused = false
+            }
             .onExitCommand {
                 editedName = header.name
                 nameFocused = false
@@ -224,7 +245,8 @@ struct SlotBarView: View {
         }
         .help(assignedVoices(asked: index).map {
             "The G2 plays this patch with \($0) of \(index) voices — the rest don't fit on its DSPs (see DSP Load)"
-        } ?? "Voice mode — Legato, Mono, or the number of voices")
+        } ?? helpTip("Voice mode — Legato, Mono, or the number of voices",
+                     "Drag the number up or down to change it"))
     }
 
     /// Ile głosów Nord dał temu slotowi, gdy to MNIEJ niż zamówione — jak „4 (6)" w pasku
@@ -250,11 +272,11 @@ struct SlotBarView: View {
     /// Niezapisana praca ginęła tu bez słowa, więc Init pyta tak samo jak „Open To"
     /// — z własnym przełącznikiem w Settings. Anulowane pytanie nie rusza nawet focusu.
     private var initButtons: some View {
-        HStack(spacing: 3) {
+        TopBarFoldingGroup(spacing: 3) {
             ForEach(InitPatchLibrary.slots, id: \.self) { template in
                 let saved = InitPatchLibrary.exists(template)
-                TopBarButton(content: .text("Init \(template)"), isEnabled: saved) {
-                    guard UnsavedChangesGuard.shared.confirmDiscard(initPatchInto: slot) else { return }
+                TopBarButton(content: .text("Init \(template)"), isEnabled: saved, fillsWidth: true) {
+                    guard UnsavedChangesGuard.shared.confirmDiscard(initPatchInto: slot, in: state) else { return }
                     focusing { state.recallInitPatch(slot: template) }
                     guard state.errorMessage == nil else { return }
                     Task { await device.send(state, onlyFocusedSlot: true) }
@@ -284,7 +306,9 @@ struct SlotBarView: View {
                       onBegin: { focusing { state.beginParameterGesture() } },
                       onChange: { state.setPatchSetting(.patchVolume, value: $0, slot: slot) },
                       onEnd: { state.endParameterGesture() })
-                .help("Patch level (\(volume)) — MIDI CC #7")
+                .help(helpTip("Patch level (\(volume)) — MIDI CC #7",
+                              "Shift-drag: ten times finer",
+                              "Right-click: same level in all variations"))
                 .contextMenu {
                     Button("Set This Volume for All Variations") {
                         focusing { state.copyPatchSettingToAllVariations(.patchVolume, slot: slot) }

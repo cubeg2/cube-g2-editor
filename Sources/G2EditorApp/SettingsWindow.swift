@@ -71,7 +71,9 @@ final class SettingsSelection {
     var tallPageHeight = SettingsWindow.pageHeight
 
     init() {
-        tab = UserDefaults.standard.string(forKey: Self.key).flatMap(SettingsTab.init) ?? .general
+        let stored = UserDefaults.standard.string(forKey: Self.key) ?? ""
+        // Colors to od 2026-12-31 część Display.
+        tab = stored == "colors" ? .display : SettingsTab(rawValue: stored) ?? .general
     }
 }
 
@@ -83,7 +85,7 @@ enum SettingsWindow {
     nonisolated static let contentWidth: CGFloat = 1000
     /// Wysokość części pod paskiem zakładek. `--snapshot-settings` kończy się błędem,
     /// gdy któraś zakładka potrzebuje więcej.
-    nonisolated static let pageHeight: CGFloat = 420
+    nonisolated static let pageHeight: CGFloat = 550
 
     /// Okno się zamyka — zakładki Synth i Performance wysyłają wtedy do Norda to,
     /// co trzymały do wyjścia (jak `TrySendData` przy zamknięciu dialogu oryginału).
@@ -104,10 +106,33 @@ enum SettingsWindow {
     static func show(_ tab: SettingsTab?, state: PatchState, device: DeviceConnection) {
         if let tab { selection.tab = tab }
         if window == nil { makeWindow(state: state, device: device) }
-        window?.title = selection.tab.title
+        follow(state: state, device: device)
         let wasVisible = window?.isVisible == true
         fit(to: selection.tab, animate: wasVisible)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Okno pokazuje ustawienia Norda, w którego oknie użytkownik pracuje. Zakładka
+    /// poprzedniego znika, więc niewysłane zmiany jadą tam, gdzie je zrobiono.
+    static func follow(state: PatchState, device: DeviceConnection) {
+        guard window != nil else { return }
+        if let subject, subject.device !== device {
+            subject.state = state
+            subject.device = device
+        }
+        updateTitle()
+    }
+
+    private static var subject: SettingsSubject?
+
+    /// Przy kilku Nordach tytuł zakładki z ustawieniami urządzenia mówi, którego dotyczą.
+    fileprivate static func updateTitle() {
+        let title = selection.tab.title
+        guard let subject, [.synth, .patch, .performance].contains(selection.tab) else {
+            window?.title = title
+            return
+        }
+        window?.title = NordSessions.shared.titlePrefix(for: subject.state) + title
     }
 
     /// On Shortcuts the window stands at the top of the screen and takes its whole height,
@@ -154,8 +179,10 @@ enum SettingsWindow {
     }
 
     private static func makeWindow(state: PatchState, device: DeviceConnection) {
-        let root = SettingsRoot(selection: selection, state: state, device: device, onTab: {
-            Self.window?.title = $0.title
+        let subject = SettingsSubject(state: state, device: device)
+        self.subject = subject
+        let root = SettingsWindowRoot(selection: selection, subject: subject, onTab: {
+            updateTitle()
             Self.fit(to: $0, animate: true)
         })
         // Pinned to the top: while the window grows or shrinks the tab bar must not move.
@@ -216,6 +243,32 @@ enum SettingsWindow {
             // The next opening starts from the remembered place again.
             SettingsWindow.leaveTall(animate: false)
         }
+    }
+}
+
+/// Czyje ustawienia pokazuje okno.
+@MainActor
+@Observable
+private final class SettingsSubject {
+    var state: PatchState
+    var device: DeviceConnection
+
+    init(state: PatchState, device: DeviceConnection) {
+        self.state = state
+        self.device = device
+    }
+}
+
+private struct SettingsWindowRoot: View {
+    let selection: SettingsSelection
+    let subject: SettingsSubject
+    let onTab: (SettingsTab) -> Void
+
+    var body: some View {
+        SettingsRoot(selection: selection, state: subject.state, device: subject.device, onTab: onTab)
+            .id(ObjectIdentifier(subject.device))
+            // Zmiana nazwy w zakładce Synth albo drugi Nord podłączony przy otwartym oknie.
+            .onChange(of: NordSessions.shared.titlePrefix(for: subject.state)) { SettingsWindow.updateTitle() }
     }
 }
 
@@ -344,9 +397,18 @@ enum SettingsSnapshot {
             let device = DeviceConnection()
             // Bez Norda zakładka Synth pokazałaby sam napis — do zdjęcia przykładowe ustawienia.
             SynthSettingsTab.snapshotSettings = G2SynthSettings()
+            // Próbka przeciąganego modułu (Display) korzysta z podglądów — po przebudowie
+            // rysują się kilka sekund.
+            ModulePreviewCache.shared.warmUp()
+            let previewDeadline = Date().addingTimeInterval(30)
+            while !ModulePreviewCache.shared.allReady, Date() < previewDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            }
             let selection = SettingsSelection()
             let previous = selection.tab
             defer { selection.tab = previous }
+            // `--after <sekundy>`: późniejsza klatka animacji napisu o kawie.
+            let delay = args.firstIndex(of: "--after").flatMap { args.indices.contains($0 + 1) ? Double(args[$0 + 1]) : nil } ?? 0.2
             var tooTall: [String] = []
             for tab in SettingsTab.allCases {
                 selection.tab = tab
@@ -361,7 +423,8 @@ enum SettingsSnapshot {
                 window.contentView = host
                 host.frame = NSRect(origin: .zero, size: size)
                 host.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+                defer { window.orderOut(nil) }
+                RunLoop.main.run(until: Date().addingTimeInterval(delay))
                 guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { continue }
                 host.cacheDisplay(in: host.bounds, to: rep)
                 let url = directory.appendingPathComponent("\(tab.rawValue)\(dark ? "-dark" : "").png")

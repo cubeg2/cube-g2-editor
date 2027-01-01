@@ -94,9 +94,10 @@ struct VariationFaderView: View {
                 }
         )
         .opacity(usable ? 1 : 0.4)
-        .help(comparing
-            ? "Fade between the playing and the compared variation"
-            : "Fade smoothly through the variations – identical neighbours are skipped")
+        .help(helpTip(comparing
+                ? "Fade between the playing and the compared variation"
+                : "Fade smoothly through the variations – identical neighbours are skipped",
+            "Shift-drag: ten times finer"))
     }
 
     private static let knobRadius: CGFloat = 6

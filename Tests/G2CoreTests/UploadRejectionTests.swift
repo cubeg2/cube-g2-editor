@@ -122,6 +122,86 @@ final class UploadRejectionTests: XCTestCase {
         XCTAssertTrue(device.isSlotConfirmed(0))
     }
 
+    /// #228: odmowa zostawia `.connected`, więc edytor uznawał odrzucony patch za wysłany
+    /// i przy najbliższej okazji oddawał go zawartości Norda. Ochrona znika dopiero wtedy,
+    /// gdy Nord przyjmie poprawiony patch.
+    func testRejectedPatchStaysProtectedUntilTheG2AcceptsIt() async {
+        let transport = AnsweringTransport()
+        transport.answers = [[okFrame], [versionChange, rejection]]
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(transport)
+        let device = DeviceConnection(connectedTo: manager)
+        let state = PatchState()
+        state.startEmpty()
+        state.addModule(typeID: 7, area: .voice, column: 0, row: 0)
+        state.markSentToDevice() // poprzednia wersja była w Nordzie
+
+        await device.send(state, onlyFocusedSlot: true)
+
+        XCTAssertNotNil(device.uploadFailure)
+        XCTAssertFalse(state.mayBeReplacedByDevice, "Nord odmówił — patch jest tylko w edytorze")
+
+        let sessionReply = embedded([0x01, 0x08, 0x40, 0x36, 0x00, 0x03])
+        transport.answers = [[okFrame], [sessionReply], [okFrame], [okFrame]]
+        device.syncStructure(slot: 0, patch: state.slots[0])
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertTrue(device.isSlotConfirmed(0))
+        XCTAssertTrue(state.mayBeReplacedByDevice, "przyjęty patch: ekran znów idzie za Nordem")
+    }
+
+    /// #228: druga wysyłka czeka, aż skończy się pierwsza. O tym, czy patch jest w Nordzie,
+    /// rozstrzyga odpowiedź na nią, a nie sam fakt, że stanęła w kolejce.
+    func testQueuedPatchIsNotSentUntilTheG2AnswersIt() async {
+        let transport = AnsweringTransport()
+        let sessionReply = embedded([0x01, 0x08, 0x40, 0x36, 0x00, 0x03])
+        transport.answers = [[okFrame], [sessionReply], [okFrame], [okFrame], [okFrame], // pierwszy przyjęty
+                             [okFrame], [rejection]] // drugi odrzucony
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(transport)
+        let device = DeviceConnection(connectedTo: manager)
+        let state = PatchState()
+        state.startEmpty()
+        state.addModule(typeID: 7, area: .voice, column: 0, row: 0)
+
+        let first = Task { await device.send(state, onlyFocusedSlot: true) }
+        while !device.isSending {
+            await Task.yield()
+        }
+        state.addModule(typeID: 4, area: .voice, column: 1, row: 0)
+        await device.send(state, onlyFocusedSlot: true)
+        XCTAssertTrue(device.isSending, "druga wysyłka ma czekać za pierwszą")
+        XCTAssertFalse(state.mirrorsDevice, "patch w kolejce nie jest jeszcze w Nordzie")
+        await first.value
+
+        XCTAssertNotNil(device.uploadFailure)
+        XCTAssertFalse(state.mirrorsDevice, "drugi patch odrzucony")
+    }
+
+    /// #228: przy czterech slotach odmowa zatrzymuje wysyłkę, więc dalsze sloty nie jadą wcale.
+    /// Przyjęcie samego poprawionego nie robi z całego dokumentu „wysłanego".
+    func testAcceptedCorrectionDoesNotCoverSlotsThatWereNeverSent() async {
+        let transport = AnsweringTransport()
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(transport)
+        let device = DeviceConnection(connectedTo: manager)
+        let state = PatchState()
+        state.startEmpty()
+        state.addModule(typeID: 7, area: .voice, column: 0, row: 0)
+        transport.answers = [[okFrame], [okFrame], [rejection]] // nazwa, SelectSlot, SetPatch
+
+        await device.send(state)
+        XCTAssertFalse(device.isSlotConfirmed(0))
+
+        let sessionReply = embedded([0x01, 0x08, 0x40, 0x36, 0x00, 0x03])
+        transport.answers = [[okFrame], [sessionReply], [okFrame], [okFrame], [okFrame]]
+        device.syncStructure(slot: 0, patch: state.slots[0])
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertTrue(device.isSlotConfirmed(0))
+        XCTAssertFalse(state.mirrorsDevice, "sloty B–D nigdy nie doszły do Norda")
+    }
+
     /// #167: Nord nie nadaje `0x72` dla slotu, który nie gra, więc po wgraniu nowego patcha
     /// do takiego slotu okno DSP Load pokazywało koszt POPRZEDNIEGO patcha. Wysyłka kasuje
     /// odczyt slotu, do którego idzie — do nowego raportu wraca szacunek. Inne sloty zostają.

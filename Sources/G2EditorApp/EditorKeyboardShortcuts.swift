@@ -42,6 +42,10 @@ struct EditorKeyboardShortcuts: NSViewRepresentable {
                 waiting.pendingPaste = nil
                 return true
             }
+            if viewState.find != nil {
+                viewState.closeFind()
+                return true
+            }
             return state.endCanvasComparison(slot: state.selectedSlot)
         }
         guard let command = ShortcutStore.shared.command(for: stroke, in: .patch) else { return false }
@@ -73,6 +77,9 @@ struct EditorKeyboardShortcuts: NSViewRepresentable {
         // The manual has Ctrl+Space for „Shake Cables”, but Space over the canvas moves
         // the view here, so the default is „S”.
         case ShortcutCommand.shakeCables: viewState.shakeCables()
+        case ShortcutCommand.addModule:
+            guard state.isLoaded else { return false }
+            selections?.selection(for: viewState.selectedArea).quickAddRequests += 1
         default: return false
         }
         return true

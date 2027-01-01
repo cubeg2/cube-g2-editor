@@ -7,7 +7,7 @@
 // - porównanie (Shift-klik w wariację): dwa przystanki, grająca ↔ porównywana.
 //
 // Brzmienie „pomiędzy” gra z bufora odsłuchu (zestaw 9, ten sam co Mutatora), więc
-// osiem wariacji i plik zostają nietknięte; „Store Fader Sound To” zapisuje je do
+// osiem wariacji i plik zostają nietknięte; „Save Fader Sound To” zapisuje je do
 // wybranej wariacji. Na przystanku po puszczeniu myszy gra zwykła wariacja.
 //
 // Do Norda: na początku gestu cały bufor jedną paczką (jak odsłuch Mutatora), w trakcie
@@ -108,6 +108,7 @@ public extension PatchState {
         fader.switchStop = G2VariationFade.switchStop(held: fader.switchStop, from: fader.position, to: clamped)
         fader.position = clamped
         variationFaders[slot] = fader
+        followFader(fader, slot: slot)
         guard !faderFlushPending else { return }
         faderFlushPending = true
         Task { @MainActor [weak self] in
@@ -122,9 +123,12 @@ public extension PatchState {
         guard faderGestureSlot == slot else { return }
         faderGestureSlot = nil
         flushVariationFader(slot: slot)
+        fadingSlots.remove(slot)
         guard let fader = variationFaders[slot], fader.stops.indices.contains(Int(fader.position)) else { return }
         if fader.position == fader.position.rounded() {
-            selectVariation(fader.stops[Int(fader.position)], slot: slot)
+            let stop = fader.stops[Int(fader.position)]
+            selectVariation(stop, slot: slot)
+            fadePlayed[slot] = stop
         } else {
             onMutatorAudition?(slot, slots[slot], G2Patch.mutatorVariation)
         }
@@ -151,14 +155,14 @@ public extension PatchState {
         return true
     }
 
-    /// „Store Fader Sound To” — to, co słychać spod fadera, do wariacji `variation`.
+    /// „Save Fader Sound To” — to, co słychać spod fadera, do wariacji `variation`.
     func storeVariationFaderSound(to variation: Int, slot: Int) {
         guard slot == selectedSlot, activeVariationFader(slot: slot) != nil,
               (0 ..< G2Patch.initVariation).contains(variation) else { return }
         let sound = G2Mutator.individual(from: slots[slot], variation: G2Patch.mutatorVariation,
                                          genome: mutatorGenome)
         writeIndividualToVariation(sound, variation: variation)
-        undoManager.setActionName("Store Fader Sound")
+        undoManager.setActionName("Save Fader Sound")
     }
 
     // MARK: - Wnętrze
@@ -173,6 +177,20 @@ public extension PatchState {
             return [header.activeVariation, compared]
         }
         return header.faderStops
+    }
+
+    /// Ruch suwaka myszą w liczbach automatyki — wtyczka pokazuje go i podaje DAW-owi do nagrania.
+    private func followFader(_ fader: VariationFaderState, slot: Int) {
+        var fade = variationFade(slot: slot)
+        fade.pair = fader.comparing
+        if fader.comparing, let first = fader.stops.first, let last = fader.stops.last {
+            fade.from = first
+            fade.to = last
+        }
+        fade.amount = fader.stops.count > 1 ? fader.position / Double(fader.stops.count - 1) : 0
+        if variationFades[slot] != fade { variationFades[slot] = fade }
+        fadePlayed[slot] = G2Patch.mutatorVariation
+        if !fadingSlots.contains(slot) { fadingSlots.insert(slot) }
     }
 
     /// Początek gestu: droga i punkt startu. Trwające przejście w tym samym trybie jedzie
@@ -212,9 +230,17 @@ public extension PatchState {
     private func flushVariationFader(slot: Int) {
         faderFlushPending = false
         guard let fader = variationFaders[slot], slots.indices.contains(slot) else { return }
+        playFaderSound(G2VariationFade.sound(at: fader.position, stops: fader.stops, switchStop: fader.switchStop,
+                                             patch: slots[slot], genome: mutatorGenome(slot: slot)), slot: slot)
+    }
+
+    /// Dźwięk do bufora odsłuchu: pierwszy raz cały bufor jedną paczką, potem same różnice.
+    ///
+    /// Slot, na którym Nord nie stoi, dostaje zawsze całość: jego zmiany czekają w kolejce
+    /// (`DeviceConnection.hold`), a zrzut zastępuje tam poprzedni zrzut — różnice odkładałyby się
+    /// po pięćdziesiąt na sekundę, dopóki Nord tam nie przejdzie.
+    func playFaderSound(_ sound: G2Individual, slot: Int) {
         let buffer = G2Patch.mutatorVariation
-        let sound = G2VariationFade.sound(at: fader.position, stops: fader.stops, switchStop: fader.switchStop,
-                                          patch: slots[slot], genome: mutatorGenome)
         guard slots[slot].activeVariation == buffer else {
             // Pierwszy krok: bufor w całości jedną paczką, potem przełączenie na niego.
             slots[slot].apply(sound, variation: buffer)
@@ -227,6 +253,10 @@ public extension PatchState {
             return
         }
         let changes = slots[slot].apply(sound, variation: buffer)
+        if slot != selectedSlot, let onMutatorAudition {
+            onMutatorAudition(slot, slots[slot], buffer)
+            return
+        }
         if !changes.parameters.isEmpty {
             onLiveParameterBatch?(slot, changes.parameters.map {
                 G2ParameterChange(area: $0.area, moduleID: $0.moduleID, paramIndex: $0.paramIndex, value: $0.value)

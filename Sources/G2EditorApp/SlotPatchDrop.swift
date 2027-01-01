@@ -40,7 +40,9 @@ enum SlotPatchDrop {
         guard device.acceptsPatchChange else { return }
         switch drag {
         case let .file(url): open(url, slot: slot, state: state, device: device)
-        case let .bankEntry(id): load(bankEntry: id, slot: slot, state: state, device: device)
+        case let .bankEntry(id, owner):
+            guard owner == NordSessions.shared.bankOwner(of: state) else { return explainOtherBank(owner: owner) }
+            load(bankEntry: id, slot: slot, state: state, device: device)
         }
     }
 
@@ -57,13 +59,26 @@ enum SlotPatchDrop {
     /// from Finder) opens as it did before: dropped anywhere in the window.
     private static func open(_ url: URL, slot: Int, state: PatchState, device: DeviceConnection) {
         guard url.pathExtension.lowercased() == "pch2" else {
+            if let session = NordSessions.shared.session(of: state) { NordSessions.shared.show(session) }
             FinderOpen.shared.open(url)
             return
         }
-        guard UnsavedChangesGuard.shared.confirmDiscard(slot: slot) else { return }
+        guard UnsavedChangesGuard.shared.confirmDiscard(slot: slot, in: state) else { return }
         state.load(url: url, intoSlot: slot)
         guard state.errorMessage == nil else { return }
         Task { await device.send(state, onlyFocusedSlot: true) }
+    }
+
+    /// A row from the banks of another G2. A G2 gives a bank patch away only through one of
+    /// its own slots, so a copy would cut into what it is playing — the user decides that.
+    private static func explainOtherBank(owner: String) {
+        let sessions = NordSessions.shared
+        let name = sessions.all.first { sessions.bankOwner(of: $0.state) == owner }.map { sessions.label(of: $0) }
+        let alert = NSAlert()
+        alert.messageText = "This patch is stored in another G2"
+        alert.informativeText = "Load it into a slot of \(name.map { "“\($0)”" } ?? "that G2") first and save it as a file. "
+            + "You can then open the file on any G2."
+        alert.runModal()
     }
 
     /// The same as clicking the bank row with this slot focused.

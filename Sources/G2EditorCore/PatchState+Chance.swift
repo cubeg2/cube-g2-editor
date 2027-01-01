@@ -70,8 +70,11 @@ public extension PatchState {
     func addChanceLane(slot: Int, area: PatchArea, sequencerID: Int, trigOutput: Int,
                        label: String = "Chance") -> Int?
     {
+        // A chain has its clock at the first module and its trigger at the last.
+        let parts = sequencerParts(slot: slot, area: area, sequencerID: sequencerID)
+        let firstID = parts[0], sequencerID = parts[parts.count - 1]
         guard slot == selectedSlot, slots.indices.contains(slot), chanceLaneFits(slot: slot, area: area),
-              let sequencer = slots[slot].modules(in: area).first(where: { $0.id == sequencerID }),
+              let sequencer = slots[slot].modules(in: area).first(where: { $0.id == firstID }),
               let layout = SequencerLayout(typeID: sequencer.typeID),
               let sequencerDef = ModuleDatabase.module(id: sequencer.typeID),
               sequencerDef.outputs.indices.contains(trigOutput),
@@ -100,7 +103,8 @@ public extension PatchState {
         // Bars full (= always plays), same length and loop as the sequencer.
         var level: [Int: Int] = [:]
         for step in 0 ..< SequencerLayout.steps { level[step] = 127 }
-        if let loop = layout.loopIndex, loop < sequencer.parameters.count { level[loop] = sequencer.parameters[loop] }
+        if let loop = layout.loopIndex, loop < sequencer.parameters.count { level[loop] = sequencerPatternLoops(slot: slot, area: area, sequencerID: firstID) ? 1 : 0
+        }
         if let length = layout.lengthIndex, length < sequencer.parameters.count {
             level[length] = sequencer.parameters[length]
         }
@@ -109,7 +113,7 @@ public extension PatchState {
         writeEverywhere(slot: slot, area: area, moduleID: triggerID, values: [0: 0, 1: 127])
 
         // The new SeqLev listens to the same clock and reset as the sequencer.
-        for cable in cables where cable.toModule == sequencerID && (cable.toConnector == seqClk || cable.toConnector == seqRst) {
+        for cable in cables where cable.toModule == firstID && (cable.toConnector == seqClk || cable.toConnector == seqRst) {
             addCable(G2Cable(fromModule: cable.fromModule, fromConnector: cable.fromConnector,
                              toModule: levelID, toConnector: cable.toConnector == seqClk ? levelClk : levelRst,
                              color: cable.color, area: area, sourceIsOutput: cable.sourceIsOutput), slot: slot)
@@ -137,7 +141,7 @@ public extension PatchState {
             for variation in 0 ..< G2Patch.initVariation {
                 slots[slot].setParameter(moduleID: moduleID, paramIndex: index, value: value,
                                          in: area, variation: variation)
-                onLiveParameterChange?(slot, area, moduleID, index, value, variation)
+                if !changesStructureAtOnce { onLiveParameterChange?(slot, area, moduleID, index, value, variation) }
             }
         }
     }

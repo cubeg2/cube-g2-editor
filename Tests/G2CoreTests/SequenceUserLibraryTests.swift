@@ -54,15 +54,16 @@ final class SequenceUserLibraryTests: XCTestCase {
         XCTAssertTrue(library.patterns(in: .curves).isEmpty)
     }
 
-    func testSavedValuesAreFittedToSixteenStepsInsideTheirRange() {
+    func testSavedValuesAreFittedToWholeModulesInsideTheirRange() {
         var library = SequenceUserLibrary()
         let saved = library.save(name: "Odd", category: .curves, values: [500, -20] + Array(repeating: 9, count: 20),
                                  gates: [3, 0, 1], length: 99)
-        XCTAssertEqual(saved?.values.count, 16)
+        // 22 values need two chained modules.
+        XCTAssertEqual(saved?.values.count, 32)
         XCTAssertEqual(saved?.values.prefix(3), [127, 0, 9])
-        XCTAssertEqual(saved?.gates.count, 16)
+        XCTAssertEqual(saved?.gates.count, 32)
         XCTAssertEqual(saved?.gates.prefix(4), [1, 0, 1, 0])
-        XCTAssertEqual(saved?.length, 16)
+        XCTAssertEqual(saved?.length, 32)
     }
 
     func testRemove() throws {

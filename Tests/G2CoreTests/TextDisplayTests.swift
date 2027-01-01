@@ -115,8 +115,24 @@ final class TextDisplayTests: XCTestCase {
         )
         XCTAssertEqual(
             g2TextFunction(textFunc: 137, deps: [0, 1], params: [127, 0], knobInfoFunc: 0),
-            "63.5"
+            "64.0"
         )
+    }
+
+    /// Poziomy EnvMulti: jednobiegunowo 0.0…64.0 co pół, dwubiegunowo −64…64 bez plusa.
+    func testEnvMultiLevelsMatchTheOriginalEditor() {
+        func display(_ value: Int, shape: Int) -> String {
+            g2TextFunction(textFunc: 137, deps: [0, 1], params: [value, shape], knobInfoFunc: 0)
+        }
+
+        for shape in 0 ... 3 {
+            XCTAssertEqual([0, 33, 64, 126, 127].map { display($0, shape: shape) },
+                           ["0.0", "16.5", "32.0", "63.0", "64.0"], "shape \(shape)")
+        }
+        for shape in 4 ... 5 {
+            XCTAssertEqual([0, 63, 64, 73, 126, 127].map { display($0, shape: shape) },
+                           ["-64", "-1", "0", "9", "62", "64"], "shape \(shape)")
+        }
     }
 
     func testLevelModuleDefaultsMatchClaviaDisplays() {
@@ -199,5 +215,32 @@ final class TextDisplayTests: XCTestCase {
         for value in [0, 1, 64, 96, 127] {
             XCTAssertEqual(g2InfoFunction(500, val: value), g2InfoFunction(0, val: value))
         }
+    }
+
+    /// Glide w trybie Lin: czas na oktawę ze wzoru oryginalnego edytora. Pozycje 43…127 to zrzuty
+    /// z oryginału, niskie pozycje były dawniej zgadywane i zawyżone nawet piętnaście razy.
+    func testGlideTimeMatchesTheOriginalEditor() {
+        func display(_ value: Int, shape: Int) -> String {
+            g2TextFunction(textFunc: 217, deps: [0, 1], params: [value, shape], knobInfoFunc: 0)
+        }
+
+        let linear = [0: "0.2m/oct", 10: "1.4m/oct", 20: "5.9m/oct", 43: "79m/oct", 64: "480m/oct",
+                      79: "1.4s/oct", 96: "4.1s/oct", 110: "9.1s/oct", 127: "23.5s/oct"]
+        for (value, text) in linear {
+            XCTAssertEqual(display(value, shape: 1), text, "Lin \(value)")
+        }
+        for (value, text) in [43: "84m", 64: "511m", 79: "1.5s", 96: "4.4s", 110: "9.5s", 127: "22.4s"] {
+            XCTAssertEqual(display(value, shape: 0), text, "Log \(value)")
+        }
+    }
+
+    /// SeqVal: w Uni pół jednostki na pozycję (0…64, kropka = połówka), w BiP bez plusa i z 64 na końcu.
+    func testSeqValStepsMatchTheOriginalEditor() {
+        func display(_ value: Int, bipUni: Int) -> String {
+            g2TextFunction(textFunc: 133, deps: [0, 1], params: [value, bipUni], knobInfoFunc: 0)
+        }
+
+        XCTAssertEqual([0, 32, 33, 126, 127].map { display($0, bipUni: 1) }, ["0", "16", "16.", "63", "64"])
+        XCTAssertEqual([0, 63, 64, 73, 126, 127].map { display($0, bipUni: 0) }, ["-64", "-1", "0", "9", "62", "64"])
     }
 }

@@ -78,7 +78,9 @@ struct MasterClockView: View {
             return "The G2 is following an external MIDI clock — the tempo cannot be changed from here."
         }
         return canEditRun
-            ? "Master clock: tempo in BPM (30–240) and Run/Stop."
+            ? helpTip("Master clock: tempo in BPM (30–240) and Run/Stop",
+                      "Drag the number up or down to change the tempo",
+                      "Shift-drag: ten times finer")
             : "A patch file has no master clock — open a performance or connect the G2."
     }
 
@@ -88,6 +90,10 @@ struct MasterClockView: View {
     /// słychać) i do modelu performance'u (żeby Save zapisał to, co widać na pasku).
     private func setBPM(_ value: Int) {
         guard canEditTempo else { return }
+        Self.setBPM(value, state: state, device: device)
+    }
+
+    static func setBPM(_ value: Int, state: PatchState, device: DeviceConnection) {
         let clamped = G2UsbProtocol.clampedBPM(value)
         if state.hasPerformanceSettings { state.performance.masterClock = clamped }
         guard device.status == .connected else { return }

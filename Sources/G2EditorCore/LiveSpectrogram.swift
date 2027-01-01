@@ -152,7 +152,7 @@ public final class LiveAudioTap {
 /// biegnie w prawo**, a **czas płynie w górę** — najnowszy plasterek jest na dole, starsze
 /// wysuwają się ku górze. Jedno tyknięcie zegara = jeden plasterek widma = jeden wiersz.
 ///
-/// Widoki czytają `slices` — bajty 0…255, indeks 0 to 20 Hz, ostatni 20 kHz. Który
+/// Widoki czytają `slices` — bajty 0…255, indeks 0 to 10 Hz, ostatni 22 kHz. Który
 /// wycinek z tego pokazać, wybiera okno (zakres Min/Max) — analiza jest zawsze pełna,
 /// więc zmiana zakresu przestawia także historię, która już jest na ekranie.
 @MainActor
@@ -160,32 +160,46 @@ public final class LiveAudioTap {
 public final class LiveSpectrogram {
     public static let shared = LiveSpectrogram()
 
-    /// Punkty widma w poziomie. Przy 128 krzywa poziomu wyglądała na schodkowatą; 512,
-    /// bo okno potrafi pokazać sam wycinek pasma (np. 100 Hz – 5 kHz) i ma wtedy z czego.
-    public nonisolated static let bins = 512
-    /// Wysokość historii. Przy 20 plasterkach na sekundę to 12 s przeszłości.
-    public nonisolated static let historyRows = 240
-    /// Okno analizy — 4096 próbek przy 96 kHz to 43 ms, czyli bin co 23 Hz.
-    private static let windowSize = 4096
-    /// Pasmo analizy. Okno domyślnie pokazuje z niego 20 Hz – 16 kHz: wyżej emulator ma
+    /// Punkty widma w poziomie — tyle, żeby także wycinek pasma (np. 100 Hz – 5 kHz) był gładki.
+    public nonisolated static let bins = 1024
+    /// Slices per second.
+    nonisolated static let slicesPerSecond = 30
+    /// Wysokość historii: 12 s przeszłości.
+    public nonisolated static let historyRows = 360
+    /// Length of the analysed piece of sound, in seconds. As long as in MOTU CueMix (16384 samples at 44.1 kHz):
+    /// a point every 3 Hz, so bass notes are thin lines. 4096 samples, until 2026-12-31, blurred everything below 200 Hz.
+    private nonisolated static let windowSeconds = 0.34
+    /// Pasmo analizy. Okno domyślnie pokazuje z niego 10 Hz – 16 kHz: wyżej emulator ma
     /// obrazy próbkowania rdzeni DSP, a nie barwę, którą ktoś usłyszy (ten sam sufit,
-    /// na którym stanęły miary w narzędziach Claude'a). Do 20 kHz — dla Norda przez interfejs.
-    public nonisolated static let topHz = 20000.0
-    public nonisolated static let bottomHz = 20.0
-    /// Dół skali głośności. 84 dB to siedem działek po 12 dB — ta sama podziałka,
-    /// co na analizatorze MOTU CueMix, z którego wzięty jest układ.
-    public nonisolated static let floorDB = 84.0
+    /// na którym stanęły miary w narzędziach pomiarowych). Do 22 kHz, jak w MOTU — dla Norda przez interfejs.
+    public nonisolated static let topHz = 22000.0
+    public nonisolated static let bottomHz = 10.0
+    /// Dół skali głośności. Niżej niż krzywa w oknie (−84 dB), bo obraz liczy czerń od najgłośniejszego
+    /// dźwięku (`references`), a Nord przez interfejs potrafi grać o 50 dB poniżej pełnej skali.
+    public nonisolated static let floorDB = 120.0
 
     /// Plasterki od najstarszego do najświeższego. Pusta tablica = nic jeszcze nie zagrało.
     public private(set) var slices: [[UInt8]] = []
 
+    /// How many slices were ever taken: the image adds only the rows that came since it was last drawn.
+    @ObservationIgnored public private(set) var slicesTaken = 0
+
     /// Szczyty z ostatnich sekund, opadające — druga, cieńsza krzywa. Na niej widać
     /// rezonans filtra i formanty, których chwilowe widmo nie zdąży pokazać.
-    public private(set) var peaks: [UInt8] = []
+    public private(set) var peakDecibels: [Double] = []
 
-    /// Najświeższe widmo w decybelach (0 … −84) — to rysuje biała krzywa.
-    public var latestDecibels: [Double] { Self.decibels(slices.last ?? []) }
-    public var peakDecibels: [Double] { Self.decibels(peaks) }
+    /// The brightest colour of every slice, in decibels: it follows how loud the sound is, so quiet playing is as readable
+    /// as loud. A slice keeps its own, as in MOTU CueMix; one value for the whole image made it blink with every beat.
+    @ObservationIgnored public private(set) var references: [Double] = []
+    /// Lowest reference: below it the noise of silence would light up.
+    nonisolated static let quietestReference = -60.0
+    /// Slow both ways, so the beat does not show as stripes; a hit above the reference is just the brightest colour.
+    private nonisolated static let referenceRisePerSecond = 24.0
+    private nonisolated static let referenceFallPerSecond = 1.0
+
+    /// Najświeższe widmo w decybelach (0 … −120) — to rysuje biała krzywa. Not read back from `slices`: their 256 levels
+    /// gave the curve steps of half a decibel.
+    public private(set) var latestDecibels: [Double] = []
 
     /// Jasność 0…255 z powrotem na decybele — ta sama skala w obie strony.
     public nonisolated static func decibels(_ levels: [UInt8]) -> [Double] {
@@ -215,16 +229,7 @@ public final class LiveSpectrogram {
     private var source = LiveAudioSource.virtualG2
     private var timer: Timer?
     private var viewers = 0
-    private let window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized,
-                                     count: LiveSpectrogram.windowSize, isHalfWindow: false)
-    /// Plan FFT powstaje RAZ i służy wszystkim kolumnom — jest niezmienny, a tworzenie go
-    /// przy każdym tyknięciu byłoby jedyną drogą, którą ten zegar mógłby cokolwiek kosztować.
-    /// Zmierzone w wersji wydaniowej: 0,011 ms na kolumnę, czyli 0,2 ms na sekundę obrazu.
-    private let dft = try? vDSP.DiscreteFourierTransform(previous: nil,
-                                                         count: LiveSpectrogram.windowSize,
-                                                         direction: .forward,
-                                                         transformType: .complexComplex,
-                                                         ofType: Float.self)
+    private var analyzer: SpectrumAnalyzer?
 
     private init() {}
 
@@ -233,7 +238,7 @@ public final class LiveSpectrogram {
     public func addViewer() {
         viewers += 1
         guard viewers == 1 else { return }
-        let ticker = Timer(timeInterval: 0.05, repeats: true) { _ in
+        let ticker = Timer(timeInterval: 1 / Double(Self.slicesPerSecond), repeats: true) { _ in
             MainActor.assumeIsolated { LiveSpectrogram.shared.tick() }
         }
         RunLoop.main.add(ticker, forMode: .common)
@@ -250,7 +255,8 @@ public final class LiveSpectrogram {
         health = nil
         healthBase = nil
         slices = []
-        peaks = []
+        (latestDecibels, peakDecibels) = ([], [])
+        references = []
     }
 
     private func tick() {
@@ -259,7 +265,8 @@ public final class LiveSpectrogram {
             if wanted != source {
                 // Inne źródło — stara historia i liczniki emulatora nie mają z nim związku.
                 slices = []
-                peaks = []
+                (latestDecibels, peakDecibels) = ([], [])
+                references = []
                 healthBase = nil
                 health = nil
             }
@@ -270,7 +277,7 @@ public final class LiveSpectrogram {
             if isPlaying { isPlaying = false }
             return
         }
-        guard current.isPlaying, let samples = current.latest(frames: Self.windowSize) else {
+        guard current.isPlaying, let samples = current.latest(frames: Self.windowSize(rate: current.sampleRate)) else {
             // Emulator stanął albo jeszcze nie zagrał (interfejs zniknął). Obraz zostaje
             // na ekranie, ale zamknięte źródło odkładamy — następne tyknięcie otworzy je
             // na nowo, gdy wróci.
@@ -280,17 +287,36 @@ public final class LiveSpectrogram {
             }
             return
         }
-        isPlaying = true
-        if let emulator = current as? LiveAudioTap {
+        if !isPlaying { isPlaying = true }
+        // A few times a second is enough to read, and every change lays out the line of numbers again.
+        if let emulator = current as? LiveAudioTap, health == nil || slicesTaken % 8 == 0 {
             updateHealth(emulator.health)
         }
         guard !isFrozen else { return }
-        let fresh = slice(from: samples, rate: current.sampleRate)
+        let decibels = decibels(from: samples, rate: current.sampleRate)
+        let fresh = Self.levels(decibels)
+        slicesTaken += 1
+        // Before `slices`, which wakes the views.
+        references.append(Self.reference(after: references.last, loudest: decibels.max() ?? -Self.floorDB))
         slices.append(fresh)
         if slices.count > Self.historyRows {
             slices.removeFirst(slices.count - Self.historyRows)
+            references.removeFirst(references.count - Self.historyRows)
         }
-        updatePeaks(with: fresh)
+        latestDecibels = decibels
+        updatePeaks(with: decibels)
+    }
+
+    nonisolated static func reference(after previous: Double?, loudest: Double) -> Double {
+        let wanted = max(loudest, quietestReference)
+        guard let previous else { return wanted }
+        return min(max(wanted, previous - referenceFallPerSecond / Double(slicesPerSecond)),
+                   previous + referenceRisePerSecond / Double(slicesPerSecond))
+    }
+
+    /// Samples of one slice: the power of two nearest to `windowSeconds`, which an input of the interface can give.
+    nonisolated static func windowSize(rate: Double) -> Int {
+        1 << min(15, max(10, Int(log2(max(rate, 1) * windowSeconds).rounded())))
     }
 
     private func updateHealth(_ now: LiveAudioTap.Health) {
@@ -308,78 +334,27 @@ public final class LiveSpectrogram {
                                      backlogMaxFrames: now.backlogMaxFrames)
     }
 
-    /// Szczyt idzie w górę natychmiast, a opada o `peakFallPerTick` — jak wskaźnik
-    /// wychyłowy z przytrzymaniem. 3 jednostki na tyknięcie to ~1 dB, czyli pełny
-    /// zjazd od zera w cztery sekundy.
-    private static let peakFallPerTick: UInt8 = 3
+    /// Szczyt idzie w górę natychmiast, a opada o `peakFallPerSecond` decybeli — jak wskaźnik
+    /// wychyłowy z przytrzymaniem.
+    private static let peakFallPerSecond = 14.0
 
-    private func updatePeaks(with fresh: [UInt8]) {
-        if peaks.count != fresh.count {
-            peaks = fresh
-            return
-        }
-        for index in peaks.indices {
-            let fallen = peaks[index] > Self.peakFallPerTick ? peaks[index] - Self.peakFallPerTick : 0
-            peaks[index] = Swift.max(fallen, fresh[index])
-        }
+    private func updatePeaks(with fresh: [Double]) {
+        guard peakDecibels.count == fresh.count else { return peakDecibels = fresh }
+        // Written once: every write tells the views, and telling them 1024 times took longer than the analysis.
+        let fall = Self.peakFallPerSecond / Double(Self.slicesPerSecond)
+        peakDecibels = zip(peakDecibels, fresh).map { max($0 - fall, $1) }
     }
 
-    /// Jeden plasterek widma: FFT okna, potem odczyt w `bins` punktach rozłożonych
-    /// logarytmicznie — tak, jak słyszy ucho i jak opisana jest oś w CueMiksie.
-    func slice(from samples: [Float], rate: Double) -> [UInt8] {
-        let size = Self.windowSize
-        var real = [Float](repeating: 0, count: size)
-        for index in 0 ..< min(size, samples.count) {
-            real[index] = samples[index] * window[index]
+    /// Jeden plasterek widma w decybelach → `SpectrumAnalyzer`.
+    func decibels(from samples: [Float], rate: Double) -> [Double] {
+        if analyzer?.size != samples.count || analyzer?.rate != rate {
+            analyzer = SpectrumAnalyzer(size: samples.count, rate: rate)
         }
-        let imaginary = [Float](repeating: 0, count: size)
-        guard let dft else { return [UInt8](repeating: 0, count: Self.bins) }
-        let (outReal, outImaginary) = dft.transform(real: real, imaginary: imaginary)
-        let scale = 2 / max(window.reduce(0, +), 1)
-        let bins = size / 2
-        var magnitudes = [Float](repeating: 0, count: bins)
-        for index in 0 ..< bins {
-            magnitudes[index] = (outReal[index] * outReal[index]
-                + outImaginary[index] * outImaginary[index]).squareRoot() * scale
-        }
+        return analyzer?.decibels(from: samples) ?? [Double](repeating: -Self.floorDB, count: Self.bins)
+    }
 
-        let binWidth = rate / Double(size)
-        // Oś jest stała (20 Hz – 20 kHz) niezależnie od częstotliwości próbkowania, żeby
-        // punkt obrazu zawsze znaczył to samo; powyżej połowy próbkowania zostaje czarno.
-        let ratio = Self.topHz / Self.bottomHz
-        var out = [UInt8](repeating: 0, count: Self.bins)
-        let step = pow(ratio, 1 / Double(Self.bins - 1))
-        for bin in 0 ..< Self.bins {
-            // Punkt 0 = lewa krawędź = 20 Hz; ostatni = sufit pasma.
-            let position = Double(bin) / Double(Self.bins - 1)
-            let hz = Self.bottomHz * pow(ratio, position)
-            // W górze skali jedno pole obrazu obejmuje kilka prążków FFT — bierzemy
-            // wtedy NAJGŁOŚNIEJSZY z nich, a nie wartość w jednym punkcie. Inaczej
-            // wąski szczyt (harmoniczna, rezonans filtra) migocze i czyta o 2 dB za
-            // cicho, zależnie od tego, gdzie akurat wypadł między prążkami.
-            let lowHz = hz / step.squareRoot()
-            let highHz = hz * step.squareRoot()
-            guard hz < rate / 2 else { break }
-            let firstBin = Int((lowHz / binWidth).rounded(.up))
-            let lastBin = Int((highHz / binWidth).rounded(.down))
-            var magnitude: Float = 0
-            if lastBin >= firstBin, firstBin >= 1, lastBin < bins {
-                for index in firstBin ... lastBin {
-                    magnitude = Swift.max(magnitude, magnitudes[index])
-                }
-            } else {
-                // Pasmo węższe niż prążek (dół skali) — liniowo między sąsiadami.
-                let place = hz / binWidth
-                let low = Int(place)
-                guard low >= 0, low + 1 < bins else { continue }
-                let fraction = Float(place - Double(low))
-                magnitude = magnitudes[low] * (1 - fraction) + magnitudes[low + 1] * fraction
-            }
-            guard magnitude > 0 else { continue }
-            let decibels = 20 * log10(Double(magnitude))
-            let level = Swift.max(0, Swift.min(1, (decibels + Self.floorDB) / Self.floorDB))
-            out[bin] = UInt8(level * 255)
-        }
-        return out
+    /// Decibels as the bytes 0…255 kept for the image.
+    nonisolated static func levels(_ decibels: [Double]) -> [UInt8] {
+        decibels.map { UInt8(max(0, min(1, ($0 + floorDB) / floorDB)) * 255) }
     }
 }

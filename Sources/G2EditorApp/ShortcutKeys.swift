@@ -105,6 +105,9 @@ extension ShortcutCommand {
         case .mutator: .mutatorWindow
         case .parameterOverview: .parameterOverview
         case .patchAdjuster: .patchAdjuster
+        case .morphs: .morphsWindow
+        case .levels: .levelsWindow
+        case .handControl: .handControl
         case .colors: .colors
         case .spectrogram: .spectrum
         case .xyPlot: .xyPlot

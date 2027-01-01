@@ -217,6 +217,8 @@ public struct BVLED {
     public let xPt: CGFloat
     public let yPt: CGFloat
     public let codeRef: Int
+    /// Diody jednej grupy pokazują wspólną wartość; Gate i Invert mają dwie diody w dwóch grupach.
+    public let groupID: Int
     public let type: BVLEDType
 }
 
@@ -240,7 +242,7 @@ public struct BVLevelShift {
 }
 
 /// Pole tekstowe wyświetlające wartość parametru
-public struct BVTextField {
+public struct BVTextField: Equatable {
     public let id: Int
     public let xPt: CGFloat
     public internal(set) var yPt: CGFloat

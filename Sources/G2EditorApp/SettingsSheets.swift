@@ -89,17 +89,17 @@ struct SettingsPage<Content: View>: View {
 }
 
 /// Szerokość treści strony (bez marginesów) — z niej liczą się szerokości kart.
-private let pageInnerWidth = SettingsWindow.contentWidth - 48
-private let cardSpacing: CGFloat = 12
+let pageInnerWidth = SettingsWindow.contentWidth - 48
+let cardSpacing: CGFloat = 12
 
 /// Szerokość jednej z `count` równych kart w rzędzie.
-private func cardWidth(_ count: Int) -> CGFloat {
+func cardWidth(_ count: Int) -> CGFloat {
     (pageInnerWidth - cardSpacing * CGFloat(count - 1)) / CGFloat(count)
 }
 
 /// Ramka grupy ustawień — ta sama, co karty zakładki Patch. W rzędzie (`GridRow`)
 /// karty dostają wspólną wysokość, więc dolne krawędzie stoją w jednej linii.
-private struct SettingsCard<Content: View>: View {
+struct SettingsCard<Content: View>: View {
     let title: String
     var caption: String?
     var width: CGFloat?
@@ -143,7 +143,7 @@ private struct FieldLabel: View {
 /// świeci kolorem, reszta ma szarą ramkę — jak Voice/FX czy Run w pasku (prośba
 /// użytkownika 2026-10-15, zamiast systemowych segmentów). `tint` pozwala nadać
 /// kolor o tym samym znaczeniu co w belce (Run zielony, wyciszenie czerwone, sloty zielone).
-private struct BarChoice<Value: Hashable>: View {
+struct BarChoice<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [(Value, String)]
     var tint: (Value) -> Color = { _ in .accentColor }
@@ -219,37 +219,96 @@ private struct SendToDeviceBar: View {
 /// `compact` = jedna linijka, gdy pod kartami nie ma miejsca na cały blok (Shortcuts).
 private struct SupportPrompt: View {
     var compact = false
+    @Environment(\.colorScheme) private var colorScheme
 
     /// Druga linijka (prośba użytkownika 2026-10-23).
     private static let thanks = "Building this editor has cost me a lot of time and money \u{2014} "
         + "I\u{2019}ll be truly grateful for any support."
 
+    /// Ile osób już postawiło kawę (Kuba 2026-12-31). Liczba wpisana ręcznie: Ko-fi jej nie podaje.
+    private static let supporters = 6
+    private static let thankYou = "Thank you so much to the \(supporters) people who have already bought me one!"
+
+    /// Jedna pętla: błysk przelatuje po literach, a gdy dojdzie do końca, przycisk rośnie i się
+    /// rozświetla, potem przerwa (prośba Kuby 2026-12-31). Napis sam się nie rusza.
+    private struct Phase {
+        /// Miejsce błysku: 0 = tuż przed pierwszą literą, 1 = tuż za ostatnią.
+        var glint = 0.0
+        var glow = 0.0
+    }
+
+    private static let glintTime = 1.4
+
     var body: some View {
+        KeyframeAnimator(initialValue: Phase(), repeating: true) { phase in
+            prompt(phase)
+        } keyframes: { _ in
+            KeyframeTrack(\.glint) {
+                LinearKeyframe(1, duration: Self.glintTime)
+                LinearKeyframe(1, duration: 0.45 + 0.65 + 1.2)
+            }
+            KeyframeTrack(\.glow) {
+                LinearKeyframe(0, duration: Self.glintTime)
+                CubicKeyframe(1, duration: 0.45)
+                CubicKeyframe(0, duration: 0.65)
+                LinearKeyframe(0, duration: 1.2)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder private func prompt(_ phase: Phase) -> some View {
         if compact {
             HStack(spacing: 10) {
-                Image(systemName: "cup.and.saucer").foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Cube G2 Editor is free and open source. If it helps your music, you can buy me a coffee.")
-                    Text(Self.thanks)
-                }
-                .foregroundStyle(.secondary)
-                button
+                glinting(phase.glint) { compactMessage }
+                button.supportGlow(phase.glow, color: .green)
             }
-            .frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 10) {
-                Image(systemName: "cup.and.saucer")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.secondary)
-                Text("Cube G2 Editor is free and open source.")
-                    .font(.headline)
-                Text("If it helps your music, you can buy me a coffee.")
-                    .foregroundStyle(.secondary)
-                Text(Self.thanks)
-                    .foregroundStyle(.secondary)
-                button.padding(.top, 4)
+                glinting(phase.glint) { message }
+                button.supportGlow(phase.glow, color: .green).padding(.top, 4)
             }
-            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// Napis i na nim ten sam napis w jasnym kolorze, widoczny tylko w wąskim, ukośnym pasie błysku.
+    private func glinting(_ progress: Double, @ViewBuilder _ text: () -> some View) -> some View {
+        let lit = text().foregroundStyle(colorScheme == .dark ? Color.white : Color(red: 0.05, green: 0.62, blue: 0.2))
+        return text().foregroundStyle(.secondary)
+            .overlay {
+                lit.mask {
+                    GeometryReader { area in
+                        let band = 130.0
+                        LinearGradient(colors: [.clear, .white, .white, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: band, height: area.size.height + 20)
+                            .rotationEffect(.degrees(15))
+                            .offset(x: -band - 10 + progress * (area.size.width + band + 20), y: -10)
+                    }
+                }
+                .shadow(color: .green.opacity(0.9), radius: 5)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+    }
+
+    private var compactMessage: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cup.and.saucer")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Cube G2 Editor is free and open source. If it helps your music, you can buy me a coffee.")
+                Text(Self.thanks)
+                Text(Self.thankYou).fontWeight(.semibold)
+            }
+        }
+    }
+
+    private var message: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "cup.and.saucer").font(.system(size: 28))
+            Text("Cube G2 Editor is free and open source.").font(.headline)
+            Text("If it helps your music, you can buy me a coffee.")
+            Text(Self.thanks)
+            Text(Self.thankYou).fontWeight(.semibold)
         }
     }
 
@@ -257,23 +316,19 @@ private struct SupportPrompt: View {
         TopBarButton(content: .text("Support on Ko-fi"), isOn: true, tint: .green) {
             NSWorkspace.shared.open(SplashWindow.kofiURL)
         }
-        .supportPulse(.green)
     }
 }
 
-/// Zachęta do kawy: od przycisku rozchodzi się poświata w jego kolorze — **bez końca**
-/// (prośba użytkownika 2026-10-23; do tego dnia trzy błyski po otwarciu strony i spokój).
-/// Przerwa między błyskami dłuższa od samego błysku, żeby przycisk przyciągał wzrok,
-/// a nie migał.
+/// Zachęta do kawy na karcie powitalnej: przycisk rozświetla się **bez końca** (prośba użytkownika
+/// 2026-10-23; do tego dnia trzy błyski i spokój). Przerwa dłuższa od samego błysku, żeby przycisk
+/// przyciągał wzrok, a nie migał. W oknie ustawień rusza dopiero po błysku na napisie (`SupportPrompt`).
 private struct SupportPulse: ViewModifier {
     let color: Color
 
     func body(content: Content) -> some View {
         content
             .keyframeAnimator(initialValue: 0.0, repeating: true) { view, glow in
-                view
-                    .shadow(color: color.opacity(0.9 * glow), radius: 9 * glow)
-                    .scaleEffect(1 + 0.05 * glow)
+                view.supportGlow(glow, color: color)
             } keyframes: { _ in
                 CubicKeyframe(1, duration: 0.45)
                 CubicKeyframe(0, duration: 0.65)
@@ -286,23 +341,32 @@ extension View {
     func supportPulse(_ color: Color) -> some View {
         modifier(SupportPulse(color: color))
     }
+
+    /// Przycisk od kawy powiększony i rozświetlony: 0 = zwykły, 1 = najmocniej.
+    fileprivate nonisolated func supportGlow(_ glow: Double, color: Color) -> some View {
+        shadow(color: color.opacity(0.9 * glow), radius: 9 * glow)
+            .scaleEffect(1 + 0.05 * glow)
+            .brightness(0.25 * glow)
+    }
 }
 
 /// Karty u góry w swojej naturalnej wysokości, kawa na środku wolnego miejsca pod
 /// nimi — strona zajmuje całą (stałą) wysokość okna.
-private struct CardsWithSupport<Content: View>: View {
+struct CardsWithSupport<Content: View>: View {
     /// Jedna linijka kawy zamiast bloku — gdy karty zajmują prawie całą stronę (General).
     var compactSupport = false
     @ViewBuilder let content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        // Pełna strona (Display) nie ma już wolnego miejsca: mniejsze odstępy, żeby nie wyszła pod pasek zakładek.
+        VStack(alignment: .leading, spacing: compactSupport ? 8 : 18) {
             content.fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             SupportPrompt(compact: compactSupport)
             Spacer(minLength: 0)
         }
-        .frame(height: SettingsWindow.pageHeight - 40)
+        // `minHeight`, nie `height`: za wysoka strona ma urosnąć, żeby `--snapshot-settings` to zobaczył.
+        .frame(minHeight: SettingsWindow.pageHeight - 40)
     }
 }
 
@@ -311,8 +375,10 @@ private struct CardsWithSupport<Content: View>: View {
 struct GeneralSettingsTab: View {
     @AppStorage(KnobControl.storageKey) private var knobControl = KnobControl.vertical.rawValue
     @AppStorage(SilentSlotClick.storageKey) private var silentSlotClick = SilentSlotClick.addToPlaying.rawValue
+    @AppStorage(LoadedPatchKeyboard.storageKey) private var loadedKeyboard = LoadedPatchKeyboard.unchanged.rawValue
     @AppStorage(UnsavedChangesGuard.askOnReplaceKey) private var askOnReplace = true
     @AppStorage(UnsavedChangesGuard.askOnInitPatchKey) private var askOnInitPatch = true
+    @AppStorage(UnsavedChangesGuard.offerSaveInDeviceKey) private var offerSaveInDevice = false
     @AppStorage(CmdSavePreference.storageKey) private var cmdSavesPerformance = false
     @AppStorage(ExpansionBoard.storageKey) private var hasExpansion = false
 
@@ -326,7 +392,7 @@ struct GeneralSettingsTab: View {
             CardsWithSupport(compactSupport: true) {
                 Grid(horizontalSpacing: cardSpacing, verticalSpacing: cardSpacing) {
                     GridRow {
-                        SettingsCard(title: "Knobs", width: cardWidth(3)) {
+                        SettingsCard(title: "Mouse", width: cardWidth(3)) {
                             FieldLabel("Knob Control")
                             BarChoice(selection: $knobControl,
                                       options: KnobControl.allCases.map { ($0.rawValue, $0.title) })
@@ -342,14 +408,17 @@ struct GeneralSettingsTab: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        SettingsCard(title: "Clicking a Silent Slot",
-                                     caption: "What a plain click on a slot button does when that slot is not "
-                                         + "playing. A playing slot is only taken for editing. Shift-click still "
-                                         + "plays or mutes a slot.",
+                        SettingsCard(title: "Slots",
+                                     caption: "Unchanged is the original editor. Add gives a loaded slot "
+                                         + "the keyboard too, Move gives it to that slot alone.",
                                      width: cardWidth(3))
                         {
+                            FieldLabel("Clicking a Silent Slot")
                             RadioChoices(selection: $silentSlotClick,
                                          options: SilentSlotClick.allCases.map { ($0.rawValue, $0.title) })
+                            FieldLabel("Keyboard after Loading a Patch").padding(.top, 4)
+                            BarChoice(selection: $loadedKeyboard,
+                                      options: LoadedPatchKeyboard.allCases.map { ($0.rawValue, $0.title) })
                         }
                         SettingsCard(title: "Saving",
                                      caption: "What \(saveKey) does depends on what is open. "
@@ -358,18 +427,23 @@ struct GeneralSettingsTab: View {
                         {
                             Toggle("Ask to save before opening another patch", isOn: $askOnReplace)
                             Toggle("Ask to save before Init 1 / Init 2", isOn: $askOnInitPatch)
+                            Toggle("Offer to save in the G2 when quitting", isOn: $offerSaveInDevice)
+                                .help("Adds \u{201C}Save in G2\u{2026}\u{201D} to the question about unsaved changes, "
+                                    + "so the patch can go to a bank in the synth instead of a file.")
                             Divider().padding(.vertical, 2)
                             Toggle("\(saveKey) saves whole performance when open", isOn: $cmdSavesPerformance)
                         }
                     }
                     GridRow {
-                        SettingsCard(title: "Folders",
-                                     caption: "Both show up in the Patches drawer (Disk and Blocks). "
-                                         + "Drag a block from the Blocks list onto the patch to insert it.",
+                        SettingsCard(title: "Folders and Manual",
+                                     caption: "Both folders show up in the Patches drawer (Disk and Blocks). "
+                                         + "Drag a block from the Blocks list onto the patch to insert it. "
+                                         + "Right-click a module in the browser to open the manual at its page.",
                                      width: cardWidth(3) * 2 + cardSpacing)
                         {
                             FolderChoice(title: "Patches", library: .patches)
                             FolderChoice(title: "Building Blocks", library: .blocks)
+                            ManualChoice()
                         }
                         .gridCellColumns(2)
                         SettingsCard(title: "Your G2",
@@ -419,6 +493,27 @@ private struct FolderChoice: View {
     }
 }
 
+/// Instrukcja G2: ścieżka, wybór pliku i strona, z której można ją pobrać.
+private struct ManualChoice: View {
+    private let manual = G2Manual.shared
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text("G2 Manual (PDF)")
+                .frame(width: 120, alignment: .leading)
+            Text(manual.path.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "Not chosen (version 1.4)")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(manual.path ?? "")
+            Spacer(minLength: 8)
+            TopBarButton(content: .text("Download from Clavia")) { manual.openDownloadPage() }
+                .help("Opens Clavia's page with the free PDF. Download it, then choose the file here.")
+            TopBarButton(content: .text("Choose…"), fixedWidth: 90) { manual.choose() }
+        }
+    }
+}
+
 // MARK: - Updates
 
 /// Sprawdzanie aktualizacji (`AppUpdates`): numer wersji, przycisk i przełącznik
@@ -446,8 +541,9 @@ struct UpdatesSettingsTab: View {
                                 .font(.title3.monospacedDigit())
                         }
                         SettingsCard(title: "Check for Updates",
-                                     caption: "New versions are published on GitHub. The editor only checks "
-                                         + "and tells you; it never downloads or installs anything by itself.",
+                                     caption: "New versions are published on GitHub, short news on the editor's "
+                                         + "website. The editor only checks and tells you; it never downloads or "
+                                         + "installs anything by itself.",
                                      width: cardWidth(3) * 2 + cardSpacing)
                         {
                             HStack(spacing: 12) {
@@ -464,6 +560,18 @@ struct UpdatesSettingsTab: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                if let news = AppUpdates.shared.news {
+                    // Jeden wiersz: strona ma stałą wysokość, a treść bywa długa.
+                    HStack(spacing: 12) {
+                        Text(news.title).fontWeight(.semibold).lineLimit(1)
+                        Spacer(minLength: 0)
+                        TopBarButton(content: .text("Read More"), isOn: true, tint: .green) {
+                            UpdateWindow.show(.news(news))
+                        }
+                    }
+                    .newsBackground(padding: 8)
+                    .frame(width: pageInnerWidth)
+                }
                 SettingsCard(title: "What's New", width: pageInnerWidth) {
                     ScrollView {
                         Text(Self.releaseNotes)
@@ -471,7 +579,7 @@ struct UpdatesSettingsTab: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.trailing, 8)
                     }
-                    .frame(height: 150)
+                    .frame(height: AppUpdates.shared.news == nil ? 150 : 105)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 SupportPrompt(compact: true).padding(.top, 4)
@@ -513,7 +621,7 @@ struct FeedbackSettingsTab: View {
                             }
                             .padding(.top, 4)
                         } else {
-                            Text("Use the invite link you received with the beta.")
+                            Text("Use the invite link on cubeg2.github.io.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -582,131 +690,6 @@ struct FeedbackSettingsTab: View {
     }
 }
 
-// MARK: - Display
-
-struct DisplaySettingsTab: View {
-    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
-    @AppStorage(CableStyle.storageKey) private var cableStyle = CableStyle.curved3D.rawValue
-    @AppStorage(KnobStyle.storageKey) private var knobStyle = KnobStyle.light.rawValue
-    @AppStorage(KnobRangeSegments.storageKey) private var rangeSegments = KnobRangeSegments.line.rawValue
-    @AppStorage(KnobRangeColor.storageKey) private var rangeColor = KnobRangeColor.green.rawValue
-    @AppStorage(GlowAmount.storageKey) private var glow = 0.0
-    @AppStorage(KnobPointerColor.storageKey) private var pointerColor = KnobPointerColor.white.rawValue
-    @AppStorage(KnobMorphRange.storageKey) private var morphRange = KnobMorphRange.full.rawValue
-    @AppStorage(PanelShading.storageKey) private var panelShading = true
-    @AppStorage(OctaveShiftControl.storageKey) private var showOctaveShift = false
-
-    private static let widths: [CGFloat] = [250, 250, pageInnerWidth - 500 - 2 * cardSpacing]
-
-    var body: some View {
-        SettingsPage {
-            CardsWithSupport {
-                Grid(horizontalSpacing: cardSpacing, verticalSpacing: cardSpacing) {
-                    GridRow {
-                        SettingsCard(title: "Appearance",
-                                     caption: "System follows the light or dark mode set in macOS.",
-                                     width: Self.widths[0])
-                        {
-                            choice($appearance, AppAppearance.allCases.map { ($0.rawValue, $0.title) })
-                                .onChange(of: appearance) { SettingsWindow.applyAppearance(appearance) }
-                            Toggle("Octave buttons (Oct) in the top bar", isOn: $showOctaveShift)
-                                .help("The patch's Octave Shift with − and +, between Variations and Morph Groups. "
-                                    + "Useful on the G2 Engine, which has no Octave Shift buttons.")
-                                .padding(.top, 4)
-                        }
-                        SettingsCard(title: "Patch",
-                                     caption: "Changes show on the patch right away.",
-                                     width: Self.widths[1])
-                        {
-                            FieldLabel("Cables")
-                            Picker("", selection: $cableStyle) {
-                                ForEach(CableStyle.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
-                            }
-                            .labelsHidden()
-                            .fixedSize()
-                            Toggle("3D buttons and screens", isOn: $panelShading)
-                                .onChange(of: panelShading) { ModulePreviewCache.shared.redraw() }
-                                .padding(.top, 4)
-                        }
-                        SettingsCard(title: "Knobs", width: Self.widths[2]) {
-                            knobs
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var knobs: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
-                GridRow {
-                    label("Style")
-                    choice($knobStyle, KnobStyle.allCases.map { ($0.rawValue, $0.title) })
-                }
-                // Pokazujemy tylko opcje, które działają przy wybranym stylu —
-                // zamiast szarych pól: kolor wskaźnika ma tylko Light, wycinka
-                // morfu nie ma Dark, pasek wartości ma tylko Future.
-                if knobStyle == KnobStyle.light.rawValue {
-                    GridRow {
-                        label("Pointer")
-                        choice($pointerColor, KnobPointerColor.allCases.map { ($0.rawValue, $0.title) })
-                    }
-                }
-                if knobStyle != KnobStyle.dark.rawValue {
-                    GridRow {
-                        label("Morph Range")
-                        choice($morphRange, KnobMorphRange.allCases.map { ($0.rawValue, $0.title) })
-                    }
-                }
-                if knobStyle == KnobStyle.future.rawValue {
-                    GridRow {
-                        label("Range")
-                        choice($rangeSegments, KnobRangeSegments.allCases.map { ($0.rawValue, $0.title) })
-                    }
-                    GridRow {
-                        label("Range Color")
-                        choice($rangeColor, KnobRangeColor.allCases.map { ($0.rawValue, $0.title) })
-                    }
-                }
-                GridRow {
-                    label("Glow")
-                    // Podglądy modułów przerysowujemy po puszczeniu suwaka.
-                    Slider(value: $glow, in: GlowAmount.range, step: 0.05) {
-                        Text("Glow")
-                    } minimumValueLabel: {
-                        Text("Off").font(.caption)
-                    } maximumValueLabel: {
-                        Text("Max").font(.caption)
-                    } onEditingChanged: { editing in
-                        if !editing { ModulePreviewCache.shared.redraw() }
-                    }
-                    .labelsHidden()
-                    .frame(width: 220)
-                }
-            }
-            Text("Glow lights up knob ranges (Future style) and LEDs.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .onChange(of: knobStyle) { ModulePreviewCache.shared.redraw() }
-        .onChange(of: pointerColor) { ModulePreviewCache.shared.redraw() }
-        .onChange(of: morphRange) { ModulePreviewCache.shared.redraw() }
-        .onChange(of: rangeSegments) { ModulePreviewCache.shared.redraw() }
-        .onChange(of: rangeColor) { ModulePreviewCache.shared.redraw() }
-    }
-
-    private func label(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary)
-    }
-
-    private func choice<Value: Hashable>(_ selection: Binding<Value>,
-                                         _ options: [(Value, String)]) -> some View
-    {
-        BarChoice(selection: selection, options: options)
-    }
-}
-
 // MARK: - Connection
 
 struct ConnectionSettingsTab: View {
@@ -714,11 +697,12 @@ struct ConnectionSettingsTab: View {
 
     @AppStorage(PatchOpenMode.storageKey) private var patchOpenMode = PatchOpenMode.switchToPatch.rawValue
     @AppStorage(ConnectContentMode.storageKey) private var connectContentMode = ConnectContentMode.sendToDevice.rawValue
+    @AppStorage(ExtraNordMode.storageKey) private var extraNordMode = ExtraNordMode.sameWindow.rawValue
 
     var body: some View {
         @Bindable var device = device
         SettingsPage {
-            CardsWithSupport {
+            CardsWithSupport(compactSupport: true) {
                 Grid(horizontalSpacing: cardSpacing, verticalSpacing: cardSpacing) {
                     GridRow {
                         SettingsCard(title: "When the G2 Connects",
@@ -741,16 +725,31 @@ struct ConnectionSettingsTab: View {
                             RadioChoices(selection: $patchOpenMode,
                                          options: PatchOpenMode.allCases.map { ($0.rawValue, $0.title) })
                         }
-                        SettingsCard(title: "Diagnostics",
-                                     caption: "The USB log also contains what happened before you switched it on. "
-                                         + "Attach it to a bug report.",
-                                     width: cardWidth(3))
-                        {
-                            Toggle("Write USB log to file", isOn: $device.usbLogEnabled)
-                            Button("Reveal USB Log in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: device.usbLogPath)])
+                        VStack(spacing: cardSpacing) {
+                            SettingsCard(title: "More Than One G2",
+                                         caption: "The menu at the left end of the top bar switches between "
+                                             + "them and opens separate windows.",
+                                         width: cardWidth(3))
+                            {
+                                RadioChoices(selection: $extraNordMode,
+                                             options: ExtraNordMode.allCases.map { ($0.rawValue, $0.title) })
                             }
-                            .disabled(!device.usbLogEnabled)
+                            SettingsCard(title: "Diagnostics",
+                                         caption: "The USB log also contains what happened before you switched "
+                                             + "it on. Attach it to a bug report.",
+                                         width: cardWidth(3))
+                            {
+                                HStack {
+                                    Toggle("Write USB log to file", isOn: $device.usbLogEnabled)
+                                    Spacer()
+                                    Button("Show in Finder") {
+                                        NSWorkspace.shared.activateFileViewerSelecting(
+                                            [URL(fileURLWithPath: device.usbLogPath)]
+                                        )
+                                    }
+                                    .disabled(!device.usbLogEnabled)
+                                }
+                            }
                         }
                     }
                 }

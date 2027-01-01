@@ -173,7 +173,7 @@ public extension PatchState {
     /// Why nothing was added, or `added` with the number of the new SeqNote.
     enum AddSequencerResult: Equatable {
         case added(sequencerID: Int)
-        /// No oscillator, envelope or keyboard cable the sequencer could take over.
+        /// No oscillator, envelope or keyboard cable the sequencer could take over, in a patch without a sequencer.
         case noSoundSource
         /// The estimate of the patch plus the new modules would pass 100 % of the cycles or the memory.
         case wontFit
@@ -343,7 +343,9 @@ public extension PatchState {
             cable.sourceIsOutput && cable.fromConnector <= 1
                 && slots[slot].modules(in: .voice).contains { $0.id == cable.fromModule && Self.sequencerKeyboardTypeIDs.contains($0.typeID) }
         }
-        if choices.oscillators.isEmpty, choices.filters.isEmpty, choices.envelopes.isEmpty, !keyboardCables {
+        // The first sequencer took everything over: another one is added with its clock, and cabled by hand.
+        let hasSequencer = slots[slot].modules(in: .voice).contains { SequencerLayout.isSequencer(typeID: $0.typeID) }
+        if !hasSequencer, choices.oscillators.isEmpty, choices.filters.isEmpty, choices.envelopes.isEmpty, !keyboardCables {
             return .noSoundSource
         }
         let after = addSequencerLoad(slot: slot, options: options).after
@@ -464,8 +466,9 @@ public extension PatchState {
                 addCable(G2Cable(fromModule: keyboardID, fromConnector: 1, toModule: clockID, toConnector: clockRst,
                                  color: .yellow, area: .voice), slot: slot)
             }
-            if !slots[slot].cables(in: .voice).contains(where: { $0.toModule == sequencerID && $0.toConnector == seqRst }) {
-                addCable(G2Cable(fromModule: keyboardID, fromConnector: 1, toModule: sequencerID, toConnector: seqRst,
+            let firstID = sequencerParts(slot: slot, area: .voice, sequencerID: sequencerID)[0]
+            if !slots[slot].cables(in: .voice).contains(where: { $0.toModule == firstID && $0.toConnector == seqRst }) {
+                addCable(G2Cable(fromModule: keyboardID, fromConnector: 1, toModule: firstID, toConnector: seqRst,
                                  color: .yellow, area: .voice), slot: slot)
             }
         }
@@ -560,42 +563,66 @@ public extension PatchState {
     }
 
     /// Sync → Rst (the pattern restarts every bar) or off. ClkGen's "Sync every" is set to the pattern's length
-    /// in beats when that is one of its choices (1, 2, 4 … 32).
+    /// in beats when that is one of its choices (1, 2, 4 … 32). In a chain the same pulse parks the later parts.
     private func setRestart(_ on: Bool, slot: Int, clockID: Int, sequencerID: Int, updateBeatSync: Bool, keysReset: Bool) {
         guard let seqRst = Self.input(Self.noteSequencerTypeID, "Rst"),
               let sync = Self.output(Self.clockGeneratorTypeID, "Sync") else { return }
-        for cable in slots[slot].cables(in: .voice) where cable.toModule == sequencerID && cable.toConnector == seqRst {
-            removeCable(cable)
-        }
+        let parts = sequencerParts(slot: slot, area: .voice, sequencerID: sequencerID)
+        disconnect(parts[0], input: seqRst, slot: slot, area: .voice)
         if on {
-            addCable(G2Cable(fromModule: clockID, fromConnector: sync, toModule: sequencerID, toConnector: seqRst,
+            addCable(G2Cable(fromModule: clockID, fromConnector: sync, toModule: parts[0], toConnector: seqRst,
                              color: .yellow, area: .voice), slot: slot)
-            if updateBeatSync, let beatSync = Self.param(Self.clockGeneratorTypeID, "BeatSync"),
-               let raw = beatSyncRaw(slot: slot, sequencerID: sequencerID)
-            {
-                writeEverywhere(slot: slot, area: .voice, moduleID: clockID, values: [beatSync: raw])
-            }
+            if updateBeatSync { writeBeatSync(slot: slot, area: .voice, clockID: clockID, parts: parts) }
         } else if keysReset, let keyboardID = keyboard(in: slot)?.id {
-            addCable(G2Cable(fromModule: keyboardID, fromConnector: 1, toModule: sequencerID, toConnector: seqRst,
+            addCable(G2Cable(fromModule: keyboardID, fromConnector: 1, toModule: parts[0], toConnector: seqRst,
                              color: .yellow, area: .voice), slot: slot)
+        }
+        updateRestart(of: parts, slot: slot, area: .voice)
+    }
+
+    internal func writeBeatSync(slot: Int, area: PatchArea, clockID: Int, parts: [Int]) {
+        guard let beatSync = Self.param(Self.clockGeneratorTypeID, "BeatSync"),
+              let raw = beatSyncRaw(slot: slot, area: area, parts: parts) else { return }
+        writeEverywhere(slot: slot, area: area, moduleID: clockID, values: [beatSync: raw])
+    }
+
+    /// Length of a pattern in beats; `nil` when the step length is not known.
+    internal func patternBeats(slot: Int, area: PatchArea, parts: [Int]) -> Double? {
+        sequencerClock(slot: slot, area: area, sequencerID: parts[0])?.step.map {
+            Double(sequencerPatternLength(slot: slot, area: area, parts: parts)) * $0.beats
         }
     }
 
-    /// ClkGen BeatSync choice (0…5 = 1, 2, 4, 8, 16, 32 beats) for the sequencer's pattern, `nil` when the pattern
-    /// does not last a whole number of those beats.
-    private func beatSyncRaw(slot: Int, sequencerID: Int) -> Int? {
-        guard let module = slots[slot].modules(in: .voice).first(where: { $0.id == sequencerID }),
-              let layout = SequencerLayout(typeID: module.typeID),
-              let step = sequencerClock(slot: slot, area: .voice, sequencerID: sequencerID)?.step else { return nil }
-        let length = layout.lengthIndex.flatMap { module.parameters.indices.contains($0) ? module.parameters[$0] + 1 : nil } ?? 16
-        let beats = Double(length) * step.beats
-        return [1.0, 2, 4, 8, 16, 32].firstIndex(of: beats)
+    /// ClkGen BeatSync choice (0…5 = 1, 2, 4, 8, 16, 32 beats) for a pattern, `nil` when it does not last a whole
+    /// number of those beats. A longer pattern that the same Sync restarts keeps its length.
+    internal func beatSyncRaw(slot: Int, area: PatchArea, parts: [Int]) -> Int? {
+        let choices = [1.0, 2, 4, 8, 16, 32]
+        guard let own = patternBeats(slot: slot, area: area, parts: parts), choices.contains(own),
+              let clockID = sequencerClock(slot: slot, area: area, sequencerID: parts[0])?.clockID else { return nil }
+        let others = slots[slot].modules(in: area)
+            .filter { !parts.contains($0.id) && SequencerLayout(typeID: $0.typeID)?.lengthIndex != nil }
+            .compactMap { module -> Double? in
+                let theirs = sequencerParts(slot: slot, area: area, sequencerID: module.id)
+                guard theirs[0] == module.id, let info = sequencerClock(slot: slot, area: area, sequencerID: module.id),
+                      info.clockID == clockID, info.restartsEveryBar else { return nil }
+                return patternBeats(slot: slot, area: area, parts: theirs)
+            }
+            .filter(choices.contains)
+        return choices.firstIndex(of: max(own, others.max() ?? 0))
     }
 
-    /// The clock behind a sequencer: ClkGen 1/16, or ClkGen 1/96 through a ClkDiv.
+    /// Whether the clock's Sync can restart the pattern right after its last step. A single sequencer of any length may
+    /// be cut by the bar; a chain of 48 steps would never be heard to its end.
+    func sequencerRestartFits(slot: Int, area: PatchArea, sequencerID: Int) -> Bool {
+        let parts = sequencerParts(slot: slot, area: area, sequencerID: sequencerID)
+        return parts.count == 1 || beatSyncRaw(slot: slot, area: area, parts: parts) != nil
+    }
+
+    /// The clock behind a sequencer: ClkGen 1/16, or ClkGen 1/96 through a ClkDiv. A chain is read at its first module.
     func sequencerClock(slot: Int, area: PatchArea, sequencerID: Int) -> SequencerClockInfo? {
-        guard slots.indices.contains(slot),
-              let sequencer = slots[slot].modules(in: area).first(where: { $0.id == sequencerID }),
+        guard slots.indices.contains(slot) else { return nil }
+        let sequencerID = sequencerParts(slot: slot, area: area, sequencerID: sequencerID)[0]
+        guard let sequencer = slots[slot].modules(in: area).first(where: { $0.id == sequencerID }),
               let seqClk = Self.input(sequencer.typeID, "Clk") else { return nil }
         let modules = slots[slot].modules(in: area)
         let cables = slots[slot].cables(in: area)
@@ -635,11 +662,13 @@ public extension PatchState {
         guard slot == selectedSlot, let info = sequencerClock(slot: slot, area: .voice, sequencerID: sequencerID),
               let clockID = info.clockID, info.step != step,
               let seqClk = Self.input(Self.noteSequencerTypeID, "Clk") else { return }
+        let parts = sequencerParts(slot: slot, area: .voice, sequencerID: sequencerID), sequencerID = parts[0]
         undoManager.beginUndoGrouping()
         defer {
             undoManager.setActionName("Change Step Length")
             undoManager.endUndoGrouping()
         }
+        for part in parts.dropFirst() { disconnect(part, input: seqClk, slot: slot, area: .voice) }
         let cables = slots[slot].cables(in: .voice)
         if let feed = cables.first(where: { $0.toModule == sequencerID && $0.toConnector == seqClk && $0.sourceIsOutput }) {
             removeCable(feed)
@@ -650,11 +679,15 @@ public extension PatchState {
             }
         }
         connectClock(slot: slot, clockID: clockID, sequencerID: sequencerID, step: step)
-        if info.restartsEveryBar, let beatSync = Self.param(Self.clockGeneratorTypeID, "BeatSync"),
-           let raw = beatSyncRaw(slot: slot, sequencerID: sequencerID)
-        {
-            writeEverywhere(slot: slot, area: .voice, moduleID: clockID, values: [beatSync: raw])
-        }
+        shareClock(of: parts, slot: slot)
+        if info.restartsEveryBar { writeBeatSync(slot: slot, area: .voice, clockID: clockID, parts: parts) }
+    }
+
+    /// The later parts of a chain listen to the clock of the first.
+    private func shareClock(of parts: [Int], slot: Int) {
+        guard let seqClk = Self.input(Self.noteSequencerTypeID, "Clk"),
+              let source = feeder(of: parts[0], input: seqClk, slot: slot, area: .voice) else { return }
+        for part in parts.dropFirst() { connect(source, to: part, input: seqClk, slot: slot, area: .voice) }
     }
 
     /// Restart every bar on or off. With a held-key mode and restart off, the key restarts the pattern itself.
@@ -676,6 +709,7 @@ public extension PatchState {
         guard slot == selectedSlot, let info = sequencerClock(slot: slot, area: .voice, sequencerID: sequencerID),
               let seqClk = Self.input(Self.noteSequencerTypeID, "Clk") else { return }
         if case let .existing(id) = choice, id == info.clockID { return }
+        let parts = sequencerParts(slot: slot, area: .voice, sequencerID: sequencerID), sequencerID = parts[0]
         undoManager.beginUndoGrouping()
         defer {
             undoManager.setActionName("Change Clock")
@@ -692,6 +726,7 @@ public extension PatchState {
             }
         }
         guard let newClock else { return }
+        for part in parts.dropFirst() { disconnect(part, input: seqClk, slot: slot, area: .voice) }
         let cables = slots[slot].cables(in: .voice)
         if let feed = cables.first(where: { $0.toModule == sequencerID && $0.toConnector == seqClk && $0.sourceIsOutput }) {
             removeCable(feed)
@@ -701,8 +736,11 @@ public extension PatchState {
             }
         }
         connectClock(slot: slot, clockID: newClock, sequencerID: sequencerID, step: info.step ?? .sixteenth)
+        shareClock(of: parts, slot: slot)
         if info.restartsEveryBar {
             setRestart(true, slot: slot, clockID: newClock, sequencerID: sequencerID, updateBeatSync: false, keysReset: false)
+        } else {
+            updateRestart(of: parts, slot: slot, area: .voice, movedFrom: info.clockID)
         }
         // A held-key mode: the key restarts the new clock.
         if sequencerPlayMode(slot: slot, area: .voice, sequencerID: sequencerID)?.usesKeys == true,
@@ -736,6 +774,8 @@ public extension PatchState {
               slots[slot].modules(in: .voice).contains(where: { $0.id == sequencerID && $0.typeID == Self.noteSequencerTypeID }),
               let noteOut = Self.output(Self.noteSequencerTypeID, "Note"),
               let trigOut = Self.output(Self.noteSequencerTypeID, "Trig") else { return nil }
+        // A chain drives the patch from its last module.
+        let sequencerID = sequencerChain(slot: slot, area: .voice, containing: sequencerID)?.last ?? sequencerID
         let cables = slots[slot].cables(in: .voice)
         let modules = slots[slot].modules(in: .voice)
         let noteUsed = cables.contains { $0.fromModule == sequencerID && $0.fromConnector == noteOut && $0.sourceIsOutput }
@@ -756,6 +796,8 @@ public extension PatchState {
               let noteOut = Self.output(Self.noteSequencerTypeID, "Note"),
               let trigOut = Self.output(Self.noteSequencerTypeID, "Trig"),
               let seqRst = Self.input(Self.noteSequencerTypeID, "Rst") else { return }
+        let parts = sequencerParts(slot: slot, area: .voice, sequencerID: sequencerID)
+        let firstID = parts[0], sequencerID = parts[parts.count - 1]
         let patch = slots[slot]
         let modules = patch.modules(in: .voice)
         let cables = patch.cables(in: .voice)
@@ -813,11 +855,12 @@ public extension PatchState {
                 && (cable.fromConnector == noteOut || cable.fromConnector == trigOut)
             let keyRestart = current.usesKeys && cable.fromModule == keyboardID && cable.fromConnector == 1
                 && ((cable.toModule == info?.clockID && cable.toConnector == Self.input(Self.clockGeneratorTypeID, "Rst"))
-                    || (cable.toModule == sequencerID && cable.toConnector == seqRst))
+                    || (cable.toModule == firstID && cable.toConnector == seqRst))
             if fromSequencer || keyRestart { removeCable(cable) }
         }
         wire(slot: slot, sequencerID: sequencerID, clockID: info?.clockID, mode: mode,
              pitchTargets: pitchTargets, gateTargets: gateTargets, extraGateConsumers: extra)
+        updateRestart(of: parts, slot: slot, area: .voice)
         applyVoiceMode(for: mode, slot: slot)
     }
 }

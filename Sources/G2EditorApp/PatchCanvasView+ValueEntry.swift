@@ -106,7 +106,7 @@ extension PatchCanvasView {
                                 onCancel: { valueEntry = nil })
                 .padding(.horizontal, zoom)
                 .frame(width: width * zoom, height: height * zoom)
-                .background(RoundedRectangle(cornerRadius: corner).fill(UIColor.lcdBackground))
+                .background(RoundedRectangle(cornerRadius: corner).fill(theme.lcdBackground))
                 .overlay(RoundedRectangle(cornerRadius: corner)
                     .stroke(Color.accentColor.opacity(0.9), lineWidth: 0.6 * zoom))
                 .position(x: entry.strip.midX * zoom, y: entry.strip.midY * zoom)

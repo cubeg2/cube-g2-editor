@@ -1,0 +1,375 @@
+// DisplaySettingsTab.swift
+// Settings ▸ Display: wygląd kanwy, kabli, gałek i okna. Do 2026-12-31 były to dwie zakładki,
+// Colors i Display. Bez podglądu: zmiany widać od razu na kanwie. Strona pokazuje tylko
+// opcje, które działają w wybranym wyglądzie.
+
+import G2Core
+import G2EditorCore
+import SwiftUI
+
+struct DisplaySettingsTab: View {
+    @AppStorage(CanvasLook.storageKey) private var look = CanvasLook.classic
+    @AppStorage(SocketLook.storageKey) private var sockets = SocketLook.filled
+
+    @AppStorage(CableStyle.storageKey) private var cableStyle = CableStyle.curved3D.rawValue
+    @AppStorage(CableTone.saturationKey) private var cableSaturation = CableTone.defaultSaturation
+    @AppStorage(CableTone.opacityKey) private var cableOpacity = CableTone.defaultOpacity
+    @AppStorage(CableTone.transparentKey) private var cablesTransparent = false
+    @AppStorage(CableTone.widthKey) private var cableWidth = CableTone.defaultWidth
+    @AppStorage(SignalAnimationStyle.strengthKey) private var signalStrength = SignalAnimationStyle.defaultStrength
+    @AppStorage(SignalAnimationStyle.rateKey) private var signalRate = SignalAnimationStyle.defaultRate
+    @AppStorage(SignalAnimationStyle.flashKey) private var signalFlash = SignalAnimationStyle.defaultFlash
+
+    @AppStorage(KnobStyle.storageKey) private var knobStyle = KnobStyle.light.rawValue
+    @AppStorage(KnobRangeSegments.storageKey) private var rangeSegments = KnobRangeSegments.line.rawValue
+    @AppStorage(KnobRangeColor.storageKey) private var rangeColor = KnobRangeColor.green.rawValue
+    @AppStorage(GlowAmount.storageKey) private var glow = 0.0
+    @AppStorage(KnobPointerColor.storageKey) private var pointerColor = KnobPointerColor.white.rawValue
+    @AppStorage(KnobMorphRange.storageKey) private var morphRange = KnobMorphRange.full.rawValue
+
+    @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+    @AppStorage(PanelShading.storageKey) private var panelShading = true
+    @AppStorage(OctaveShiftControl.storageKey) private var showOctaveShift = false
+    @AppStorage(HelpTips.storageKey) private var showHelpTips = true
+
+    @AppStorage(DragGhostStyle.storageKey) private var dragGhostStyle = DragGhostStyle.picture.rawValue
+    @AppStorage(DragGhostLook.opacityKey) private var dragGhostOpacity = DragGhostLook.defaultOpacity
+    @AppStorage(DragGhostLook.darkenKey) private var dragGhostDarken = DragGhostLook.defaultDarken
+    @AppStorage(DragGhostLook.frameWidthKey) private var dragGhostFrameWidth = DragGhostLook.defaultFrameWidth
+    @AppStorage(DragGhostFrameColor.storageKey) private var dragGhostFrameColor = DragGhostFrameColor.defaultColor.rawValue
+
+    private static let column = cardWidth(3)
+
+    private var isLight: Bool {
+        look.isLight
+    }
+
+    var body: some View {
+        SettingsPage {
+            CardsWithSupport(compactSupport: true) {
+                VStack(alignment: .leading, spacing: cardSpacing) {
+                    HStack(alignment: .top, spacing: cardSpacing) {
+                        lookCard
+                        cablesCard
+                        signalCard
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .top, spacing: cardSpacing) {
+                        if isLight {
+                            knobsCard
+                        } else {
+                            CanvasColorCards(look: look, width: Self.column).id(look)
+                        }
+                        VStack(spacing: cardSpacing) {
+                            windowCard
+                            dragCard
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: [look.rawValue, sockets.rawValue, knobStyle, pointerColor, morphRange, rangeColor]) { redrawLibrary() }
+        .onChange(of: rangeSegments) { redrawLibrary() }
+        .onChange(of: panelShading) { redrawLibrary() }
+    }
+
+    private func redrawLibrary() {
+        ModulePreviewCache.shared.redraw()
+    }
+
+    // MARK: - Look
+
+    private var lookCard: some View {
+        SettingsCard(title: "Look", width: Self.column) {
+            BarChoice(selection: $look, options: CanvasLook.allCases.map { ($0, $0.title) })
+            if isLight {
+                Text(look == .oldSchool ? look.summary : "The dark looks have their own colors, sockets and presets.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("Double-click a slider: back to its default.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                // Classic ma te opcje w karcie Knobs, a gniazda zawsze pełne.
+                row("Sockets") {
+                    BarChoice(selection: $sockets, options: SocketLook.allCases.map { ($0, $0.title) })
+                }
+                if knobStyle != KnobStyle.dark.rawValue {
+                    row("Morph Range") { morphRangeChoice }
+                }
+                row("Glow") { glowSlider() }.help("Light around the LEDs and meters.")
+            }
+        }
+    }
+
+    /// Podpis stałej szerokości i kontrolka: w karcie wszystko stoi jedno pod drugim.
+    private func row(_ title: String, @ViewBuilder _ control: () -> some View) -> some View {
+        HStack(spacing: 8) {
+            Text(title).frame(width: 82, alignment: .leading)
+            control()
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 20)
+    }
+
+    // MARK: - Cables, Signal
+
+    private var cablesCard: some View {
+        SettingsCard(title: "Cables", width: Self.column) {
+            HStack(spacing: 8) {
+                Picker("", selection: $cableStyle) {
+                    ForEach(CableStyle.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                BarChoice(selection: $cablesTransparent, options: [(false, "Full"), (true, "Transparent")])
+                    .help("\u{2318}-click Hide in the top bar does the same.")
+            }
+            slider("Width", $cableWidth, in: CableTone.widthRange, standard: CableTone.defaultWidth)
+                .help("Thinner cables for busy patches, thicker ones for a big screen.")
+            slider("Saturation", $cableSaturation, in: CableTone.saturationRange, standard: CableTone.defaultSaturation)
+                .help("Lower: grayer cables, full and transparent alike.")
+            // Suwak rusza tylko kable przezroczyste, więc je od razu pokazuje.
+            slider("Opacity", Binding(get: { cableOpacity }, set: { cableOpacity = $0
+                cablesTransparent = true
+            }), in: CableTone.opacityRange, standard: CableTone.defaultOpacity)
+                .help("How much of a transparent cable is left. Full cables do not change.")
+        }
+    }
+
+    private var signalCard: some View {
+        SettingsCard(title: "Signal on the Cables", width: Self.column) {
+            slider("Strength", $signalStrength, in: SignalAnimationStyle.strengthRange,
+                   standard: SignalAnimationStyle.defaultStrength)
+                .help("How bright the pulses on the cables are.")
+            slider("Rate", $signalRate, in: SignalAnimationStyle.rateRange, standard: SignalAnimationStyle.defaultRate) {
+                String(format: "%.1f /s", Double($0) / 10)
+            }
+            .help("How many pulses a second the generators send. With a Nord connected, modules with a green light "
+                + "(LFOs, envelopes, sequencers) pulse in their real rhythm, and clocks once a beat.")
+            slider("Flash", $signalFlash, in: SignalAnimationStyle.flashRange, standard: SignalAnimationStyle.defaultFlash)
+                .help("How far the flash around a socket spreads. 0 % switches it off.")
+            Text("\u{2318}-click Shake Cables: signal. \u{2318}-click Hide: transparent.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func slider(_ title: String, _ value: Binding<Int>, in range: ClosedRange<Int>, standard: Int,
+                        label: (Int) -> String = { "\($0) %" }) -> some View
+    {
+        row(title) {
+            Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
+                   in: Double(range.lowerBound) ... Double(range.upperBound))
+                .controlSize(.small)
+                .onSliderDoubleClick { value.wrappedValue = standard }
+            SettingReadout(text: label(value.wrappedValue))
+        }
+    }
+
+    // MARK: - Knobs (Classic)
+
+    private var knobsCard: some View {
+        SettingsCard(title: "Knobs", caption: "Glow lights up knob ranges (Future style) and LEDs. "
+            + (look == .oldSchool ? "In Old School the knobs on the patch are white, and the panels keep this style."
+                : "In the dark looks the knobs on the patch are outlines, and the panels keep this style."),
+            width: 2 * Self.column + cardSpacing)
+        {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow {
+                    label("Style")
+                    choice($knobStyle, KnobStyle.allCases.map { ($0.rawValue, $0.title) })
+                }
+                // Pokazujemy tylko opcje, które działają przy wybranym stylu —
+                // zamiast szarych pól: kolor wskaźnika ma tylko Light, wycinka
+                // morfu nie ma Dark, pasek wartości ma tylko Future.
+                if knobStyle == KnobStyle.light.rawValue {
+                    GridRow {
+                        label("Pointer")
+                        choice($pointerColor, KnobPointerColor.allCases.map { ($0.rawValue, $0.title) })
+                    }
+                }
+                if knobStyle != KnobStyle.dark.rawValue {
+                    GridRow {
+                        label("Morph Range")
+                        morphRangeChoice
+                    }
+                }
+                if knobStyle == KnobStyle.future.rawValue {
+                    GridRow {
+                        label("Range")
+                        choice($rangeSegments, KnobRangeSegments.allCases.map { ($0.rawValue, $0.title) })
+                    }
+                    GridRow {
+                        label("Range Color")
+                        choice($rangeColor, KnobRangeColor.allCases.map { ($0.rawValue, $0.title) })
+                    }
+                }
+                GridRow {
+                    label("Glow")
+                    glowSlider().frame(width: 264)
+                }
+            }
+        }
+    }
+
+    private var morphRangeChoice: some View {
+        choice($morphRange, KnobMorphRange.allCases.map { ($0.rawValue, $0.title) })
+            .help("How a knob shows the range of its morph.")
+    }
+
+    private func glowSlider() -> some View {
+        // Podglądy modułów przerysowujemy po puszczeniu suwaka.
+        HStack(spacing: 6) {
+            Slider(value: $glow, in: GlowAmount.range) { editing in
+                if !editing { redrawLibrary() }
+            }
+            .controlSize(.small)
+            .onSliderDoubleClick {
+                glow = 0
+                redrawLibrary()
+            }
+            SettingReadout(text: glow < 0.005 ? "Off" : "\(Int((glow * 100).rounded())) %")
+        }
+    }
+
+    // MARK: - Window
+
+    private var windowCard: some View {
+        SettingsCard(title: "Window", width: Self.column) {
+            choice($appearance, AppAppearance.allCases.map { ($0.rawValue, $0.title) })
+                .onChange(of: appearance) { SettingsWindow.applyAppearance(appearance) }
+                .help("System follows the light or dark mode set in macOS.")
+            Toggle(isLight ? "3D buttons and screens" : "3D screens", isOn: $panelShading)
+                .help(isLight ? "Raised buttons and sunken screens on the modules and panels."
+                    : "Sunken screens on the modules. On the panels also raised buttons.")
+            HStack(spacing: 14) {
+                Toggle("Octave buttons", isOn: $showOctaveShift)
+                    .help("The patch's Octave Shift with − and + in the top bar, between Variations and Morph Groups. "
+                        + "Useful on the G2 Engine, which has no Octave Shift buttons.")
+                Toggle("Button tips", isOn: $showHelpTips)
+                    .onChange(of: showHelpTips) { HelpTips.apply(shown: showHelpTips) }
+                    .help("Shows what a button does when the mouse rests on it.")
+            }
+        }
+    }
+
+    // MARK: - Module While Dragging
+
+    private var dragCard: some View {
+        SettingsCard(title: "Module While Dragging", width: Self.column) {
+            choice($dragGhostStyle, DragGhostStyle.allCases.map { ($0.rawValue, $0.title) })
+                .help("How a module looks over the patch while you drag it from the library.")
+            if dragGhostStyle == DragGhostStyle.picture.rawValue {
+                dragGhostLook
+            }
+        }
+    }
+
+    /// Suwaki grafiki przeciąganego modułu i obok mała próbka — moduł widać nad patchem
+    /// tylko w trakcie przeciągania, więc bez niej ustawiałoby się na ślepo.
+    private var dragGhostLook: some View {
+        // Równo do dołu: kropki z kolorem ramki stoją w linii z suwakiem jej grubości.
+        HStack(alignment: .bottom, spacing: 10) {
+            Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 9) {
+                GridRow {
+                    label("Opacity")
+                    Slider(value: $dragGhostOpacity, in: DragGhostLook.opacityRange)
+                        .onSliderDoubleClick { dragGhostOpacity = DragGhostLook.defaultOpacity }
+                        .help("Lower: more of the patch shows through the module.")
+                }
+                GridRow {
+                    label("Darken")
+                    Slider(value: $dragGhostDarken, in: DragGhostLook.darkenRange)
+                        .onSliderDoubleClick { dragGhostDarken = DragGhostLook.defaultDarken }
+                        .help("Higher: a darker module.")
+                }
+                GridRow {
+                    label("Frame")
+                    // Bez `step`, bo wtedy macOS dorysowuje kreski; zaokrągla sam zapis.
+                    Slider(value: Binding(get: { dragGhostFrameWidth }, set: {
+                        dragGhostFrameWidth = ($0 / DragGhostLook.frameWidthStep).rounded() * DragGhostLook.frameWidthStep
+                    }), in: DragGhostLook.frameWidthRange)
+                        .onSliderDoubleClick { dragGhostFrameWidth = DragGhostLook.defaultFrameWidth }
+                        .help("How thick the frame is. All the way left: no frame.")
+                }
+            }
+            .controlSize(.small)
+            VStack(spacing: 6) {
+                DragGhostSwatch()
+                DragGhostFrameDots(selection: $dragGhostFrameColor)
+            }
+        }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).foregroundStyle(.secondary)
+    }
+
+    private func choice<Value: Hashable>(_ selection: Binding<Value>,
+                                         _ options: [(Value, String)]) -> some View
+    {
+        BarChoice(selection: selection, options: options)
+    }
+}
+
+extension View {
+    /// Dwuklik na suwaku ustawień: wartość domyślna.
+    func onSliderDoubleClick(_ action: @escaping () -> Void) -> some View {
+        overlay(SliderDoubleClick(action: action))
+    }
+}
+
+/// Łapie drugie kliknięcie, zanim dostanie je suwak: systemowy sam śledzi mysz, więc gest SwiftUI
+/// nad nim nie działa. Ta sama konstrukcja co `CanvasRightClickNSView`.
+private struct SliderDoubleClick: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context _: Context) -> SliderDoubleClickView {
+        SliderDoubleClickView()
+    }
+
+    func updateNSView(_ view: SliderDoubleClickView, context _: Context) {
+        view.action = action
+    }
+
+    static func dismantleNSView(_ view: SliderDoubleClickView, coordinator _: ()) {
+        view.stop()
+    }
+}
+
+private final class SliderDoubleClickView: NSView {
+    var action: (() -> Void)?
+    private var monitor: Any?
+
+    override func hitTest(_: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return stop() }
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, event.clickCount == 2, event.window === window,
+                  bounds.contains(convert(event.locationInWindow, from: nil)) else { return event }
+            action?()
+            return nil
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
+/// Wartość obok suwaka: zawsze tej samej szerokości, żeby suwak nie drgał.
+struct SettingReadout: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .frame(width: 36, alignment: .trailing)
+    }
+}

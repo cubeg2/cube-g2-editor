@@ -1387,6 +1387,44 @@ final class MutatorTests: XCTestCase {
         XCTAssertEqual(try power(0), 0, "rząd magazynu do wariacji tak samo")
     }
 
+    /// Kratki 7 i 8 magazynu rysowały się po „v" inaczej niż te same wariacje, choć grały
+    /// tak samo: trafiły do magazynu, zanim gałka w module wyłączonym z mutacji się
+    /// zmieniła, a „v" (i odsłuch) bierze ten moduł z tego, co gra. Kratka ma rysować to,
+    /// co zabrzmi — a ułamkowe wartości zaokrąglać jak zapis do wariacji.
+    func testStorageBoxDrawsWhatTheVariationGetsFromRowCopy() throws {
+        let state = try makeState(fixturePatch())
+        state.mutatorLocks = G2MutatorLocks(enabled: 0xFF, solo: 0)
+        state.mutatorSettings.link = false
+        state.mutatorSettings.setProbability(1)
+        state.mutatorSettings.setRange(0.4)
+        let held = try XCTUnwrap(state.patch.voiceModules.first { !$0.excludedFromMutation })
+        undoStep(on: state) { state.setModulesExcludedFromMutation([held.id], excluded: true) }
+        undoStep(on: state) { state.mutatorMutate() }
+        undoStep(on: state) { state.mutatorDrag(from: .child(0), to: G2MutatorBox(.storage, 6)) }
+        undoStep(on: state) { state.mutatorDrag(from: .child(1), to: G2MutatorBox(.storage, 7)) }
+        undoStep(on: state) { state.mutatorSetFocus(.mother) }
+        undoStep(on: state) {
+            state.setParameter(moduleID: held.id, paramIndex: 0,
+                               value: (held.parameters[0] + 30) % 128, area: .voice)
+        }
+        undoStep(on: state) { state.mutatorMutate() }
+        for column in 0 ..< 6 {
+            undoStep(on: state) { state.mutatorDrag(from: .child(column), to: G2MutatorBox(.storage, column)) }
+        }
+        let genome = state.mutatorGenome
+        let drawn = try (0 ..< 8).map { column in
+            try G2Mutator.chromosome(of: XCTUnwrap(state.mutatorSoundingIndividual(at: G2MutatorBox(.storage, column))),
+                                     genome: genome)
+        }
+
+        undoStep(on: state) { state.mutatorCopyStorageRowToVariations(0) }
+
+        for column in 0 ..< 8 {
+            XCTAssertEqual(drawn[column], G2Mutator.chromosome(of: state.patch, variation: column, genome: genome),
+                           "kratka \(column + 1) rysuje to samo co wariacja po „v\"")
+        }
+    }
+
     /// Kopia wariacji na wariację bierze moduł wyłączony z mutacji z wariacji źródłowej
     /// — tam nic nie jest stare, więc nie ma czego podmieniać na to, co gra.
     func testVariationToVariationCopiesExcludedModuleAsIs() throws {

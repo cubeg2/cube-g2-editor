@@ -15,7 +15,7 @@ import Foundation
 @MainActor
 final class MidiNoteOutput {
     /// Wejście MIDI, które wystawia wirtualny G2.
-    static let virtualG2 = "Virtual G2"
+    nonisolated static let virtualG2 = "Virtual G2"
 
     struct Note: Equatable {
         var key: UInt8
@@ -29,7 +29,8 @@ final class MidiNoteOutput {
 
     /// Wysyła nuty na kanał `channel` (1…16) do wejścia o nazwie `destination`.
     /// Fałsz, gdy takiego wejścia nie ma — wtedy woła się drogę zapasową.
-    func send(_ notes: [Note], channel: Int, to destination: String) -> Bool {
+    /// `at` — czas hosta, o którym CoreMIDI ma je wypuścić (0 = od razu; zegar DAW-a, `MidiClockFollower`).
+    func send(_ notes: [Note], channel: Int, to destination: String, at time: MIDITimeStamp = 0) -> Bool {
         guard let endpoint = endpoint(named: destination) else { return false }
         let words = Self.words(for: notes, channel: channel)
         // Jedna lista mieści pakiet do 64 słów; paczka z wtyczki bywa dłuższa.
@@ -37,7 +38,7 @@ final class MidiNoteOutput {
             var list = MIDIEventList()
             var packet = MIDIEventListInit(&list, ._1_0)
             for var word in words[start ..< min(start + 64, words.count)] {
-                packet = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+                packet = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, time, 1, &word)
             }
             MIDISendEventList(port, endpoint, &list)
         }
@@ -56,15 +57,34 @@ final class MidiNoteOutput {
         }
     }
 
-    /// Wejścia MIDI do wyboru w oknie wtyczki (kabel do Norda). Bez „Virtual G2” — to wejście
-    /// emulatora edytor obsługuje sam.
+    /// Wejścia MIDI do wyboru w oknie wtyczki (kabel do Norda), pod nazwą wyświetlaną — przy porcie
+    /// interfejsu z urządzeniem z Audio MIDI Setup to nazwa urządzenia („Nord Modular G2” zamiast
+    /// „Port 1”, 2026-11-30). Bez „Virtual G2” (wejście emulatora edytor obsługuje sam) i bez
+    /// własnego wejścia zegara „G2 Editor Clock” — nuty wysłane tam nigdzie nie dojdą.
     nonisolated static func destinationNames() -> [String] {
         (0 ..< MIDIGetNumberOfDestinations()).compactMap { index in
-            var value: Unmanaged<CFString>?
-            guard MIDIObjectGetStringProperty(MIDIGetDestination(index), kMIDIPropertyName, &value) == noErr,
-                  let name = value?.takeRetainedValue() as String?, name != virtualG2 else { return nil }
-            return name
+            let endpoint = MIDIGetDestination(index)
+            guard let name = string(endpoint, kMIDIPropertyName),
+                  name != virtualG2, name != MidiClockFollower.destinationName else { return nil }
+            return string(endpoint, kMIDIPropertyDisplayName) ?? name
         }
+    }
+
+    /// Czy jest wejście o tej nazwie — wyświetlanej albo zwykłej (tak zapisywały wtyczki przed 2026-11-30).
+    nonisolated static func hasDestination(named name: String) -> Bool {
+        destination(named: name) != nil
+    }
+
+    private nonisolated static func destination(named name: String) -> MIDIEndpointRef? {
+        let all = (0 ..< MIDIGetNumberOfDestinations()).map { MIDIGetDestination($0) }
+        return all.first { string($0, kMIDIPropertyDisplayName) == name }
+            ?? all.first { string($0, kMIDIPropertyName) == name }
+    }
+
+    private nonisolated static func string(_ object: MIDIObjectRef, _ key: CFString) -> String? {
+        var value: Unmanaged<CFString>?
+        guard MIDIObjectGetStringProperty(object, key, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 
     /// Control Change (`0xB0`) i Pitch Bend (`0xE0`, 14 bitów, środek 8192) jako słowa UMP.
@@ -93,14 +113,7 @@ final class MidiNoteOutput {
 
     private func endpoint(named name: String) -> MIDIEndpointRef? {
         guard prepare() else { return nil }
-        for index in 0 ..< MIDIGetNumberOfDestinations() {
-            let endpoint = MIDIGetDestination(index)
-            var value: Unmanaged<CFString>?
-            guard MIDIObjectGetStringProperty(endpoint, kMIDIPropertyName, &value) == noErr,
-                  let found = value?.takeRetainedValue() else { continue }
-            if found as String == name { return endpoint }
-        }
-        return nil
+        return Self.destination(named: name)
     }
 
     private func prepare() -> Bool {

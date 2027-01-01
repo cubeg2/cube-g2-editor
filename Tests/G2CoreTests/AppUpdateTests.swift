@@ -91,4 +91,51 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertEqual(UpdateCheck.newest(fromReleasesJSON: Data("[]".utf8)), .noReleases)
         XCTAssertEqual(UpdateCheck.newest(fromReleasesJSON: Data(#"{"message": "Not Found"}"#.utf8)), .failed)
     }
+
+    // MARK: - Ogłoszenia
+
+    func testAnnouncementIsReadFromTheNewsFile() throws {
+        let json = """
+        {"id": "survey", "title": "Survey", "text": "Two minutes.", "button": "Open",
+         "url": "https://example.com/form", "until": "2027-01-31"}
+        """
+        guard case let .found(news) = AnnouncementCheck.parse(Data(json.utf8)) else {
+            return XCTFail("expected an announcement")
+        }
+        XCTAssertEqual(news.title, "Survey")
+        XCTAssertEqual(try XCTUnwrap(news.link).title, "Open")
+        // Zapamiętane w ustawieniach wraca takie samo.
+        XCTAssertEqual(try JSONDecoder().decode(Announcement.self, from: JSONEncoder().encode(news)), news)
+    }
+
+    func testEmptyNewsFileClearsAndABrokenOneIsIgnored() {
+        XCTAssertEqual(AnnouncementCheck.parse(Data("{}".utf8)), .empty)
+        // Strona logowania hotelowego wifi, literówka w pliku, brak tytułu.
+        XCTAssertEqual(AnnouncementCheck.parse(Data("<html></html>".utf8)), .failed)
+        XCTAssertEqual(AnnouncementCheck.parse(Data("{\"id\": \"a\",}x".utf8)), .failed)
+        XCTAssertEqual(AnnouncementCheck.parse(Data("{\"id\": \"a\"}".utf8)), .failed)
+    }
+
+    func testAnnouncementButtonOpensOnlyHttps() {
+        func news(_ url: String?, button: String? = "Open") -> Announcement {
+            Announcement(id: "a", title: "T", text: "", button: button, url: url.flatMap(URL.init))
+        }
+        XCTAssertNotNil(news("https://example.com").link)
+        XCTAssertNil(news("http://example.com").link)
+        XCTAssertNil(news("file:///Applications").link)
+        XCTAssertNil(news(nil).link)
+        XCTAssertNil(news("https://example.com", button: nil).link)
+    }
+
+    func testAnnouncementLastsThroughItsLastDay() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Warsaw"))
+        func at(_ month: Int, _ day: Int, _ hour: Int) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: month, day: day, hour: hour)))
+        }
+        let news = Announcement(id: "a", title: "T", text: "", until: "2027-01-31")
+        XCTAssertTrue(try news.isCurrent(now: at(1, 31, 23), calendar: calendar))
+        XCTAssertFalse(try news.isCurrent(now: at(2, 1, 0), calendar: calendar))
+        XCTAssertTrue(try Announcement(id: "a", title: "T", text: "").isCurrent(now: at(12, 1, 0)))
+    }
 }

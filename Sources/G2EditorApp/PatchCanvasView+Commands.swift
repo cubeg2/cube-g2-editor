@@ -25,19 +25,35 @@ extension PatchCanvasView {
     /// trafieniem, a jego menu otwiera się też z każdego gniazda, do którego dochodzi.
     @ViewBuilder
     var contextMenuItems: some View {
-        let lp = CGPoint(x: hoverScreenPt.x / zoom, y: hoverScreenPt.y / zoom)
-
-        if let connector = findConnector(at: lp), let cable = cablesAt(connector: connector).first {
+        switch currentHoverTarget() {
+        case let .socket(cable), let .cable(cable):
             cableMenuItems(for: cable)
-        } else if let hit = findHoverHit(at: lp), !hit.usesModes {
-            parameterMenuItems(for: hit)
-        } else if let id = findModuleBody(at: lp)?.moduleID {
+        case let .control(hit):
+            if hit.usesModes {
+                modeMenuItems(for: hit)
+            } else {
+                parameterMenuItems(for: hit)
+            }
+        case let .module(id):
             moduleMenuItems(for: id)
-        } else if let cable = findCable(at: lp) {
-            cableMenuItems(for: cable)
-        } else {
+        case .background:
             patchBackgroundMenuItems()
         }
+    }
+
+    /// Zapamiętuje, dla czego kanwa się narysowała — ruch myszy porównuje z tym i odświeża ją tylko przy różnicy.
+    private func currentHoverTarget() -> CanvasHoverTarget {
+        let point = CGPoint(x: hoverScreenPt.x / zoom, y: hoverScreenPt.y / zoom)
+        let target = hoverTarget(at: point, control: findHoverHit(at: point))
+        pointer.shown = target
+        return target
+    }
+
+    func hoverTarget(at point: CGPoint, control: ParamHoverHit?) -> CanvasHoverTarget {
+        if let connector = findConnector(at: point), let cable = cablesAt(connector: connector).first { return .socket(cable) }
+        if let control { return .control(control) }
+        if let id = findModuleBody(at: point)?.moduleID { return .module(id) }
+        return findCable(at: point).map(CanvasHoverTarget.cable) ?? .background
     }
 
     private func moduleMenuItems(for id: Int) -> some View {
@@ -79,6 +95,10 @@ extension PatchCanvasView {
 
             Divider()
 
+            manualMenuItem(for: id)
+
+            Divider()
+
             moduleDisconnectMenu(for: id)
 
             Button("Delete", role: .destructive) {
@@ -94,7 +114,7 @@ extension PatchCanvasView {
         return Menu("Disconnect Cables") {
             ForEach(CableDisconnectScope.allCases, id: \.self) { scope in
                 Button(scope.title) { commands.disconnectModuleCables?(targets, scope) }
-                    .disabled((commands.moduleCableCount?(targets, scope) ?? 0) == 0)
+                    .disabled(patch.cables(of: targets, scope: scope, in: area).isEmpty)
             }
         }
         .disabled(commands.disconnectModuleCables == nil)
@@ -133,6 +153,11 @@ extension PatchCanvasView {
             // takim pytaniu całą zawartość schowka — przy grającym patchu (główny wątek
             // zajęty strumieniem z Norda) było to widać jako mruganie listy.
             .disabled(!G2ClipboardContent.hasModulesOnPasteboard)
+
+            Button("Duplicate") {
+                selectIfNeeded(id)
+                duplicateModules(selection.targets)
+            }
 
             Button("Paste Params") {
                 let targets = selectedModuleIDs.contains(id) ? selectedModuleIDs : [id]
@@ -221,6 +246,7 @@ extension PatchCanvasView {
             modules.first { $0.id == parameter.moduleID }?
                 .variationLockedParameters.contains(parameter.paramIndex) ?? false
         }
+        copyToVariationMenu(parameters)
         Button {
             onVariationLock?(parameters, !locked)
         } label: {
@@ -296,6 +322,14 @@ extension PatchCanvasView {
     }
 
     // MARK: - Copy / Paste
+
+    /// Kopiuje moduły na kanwie i zostawia kopie zaznaczone.
+    func duplicateModules(_ ids: Set<Int>, offset: (columns: Int, rows: Int)? = nil) {
+        guard let copies = onDuplicateModules?(ids, offset), !copies.isEmpty else { return }
+        selectedModuleIDs = copies
+        selectedCables.removeAll()
+        activeModuleID = nil
+    }
 
     /// Buduje G2ClipboardContent z aktualnie zaznaczonych modułów i zapisuje na schowek.
     func copySelectedModules() {

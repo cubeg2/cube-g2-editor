@@ -29,6 +29,9 @@ final class CanvasSelection {
     /// Esc odkłada (jak u Clavii: wklejenie to przeciąganie zaczęte z klawiatury).
     var pendingPaste: G2ClipboardContent?
 
+    /// Goes up with every press of the Add Module key; the canvas opens the window at the pointer.
+    var quickAddRequests = 0
+
     var isEmpty: Bool {
         moduleIDs.isEmpty && activeID == nil
     }
@@ -67,5 +70,11 @@ final class CanvasSelectionHub {
 
     func selection(for area: PatchArea) -> CanvasSelection {
         area == .voice ? voice : fx
+    }
+
+    /// Modules waiting to be pasted stay: they may well be meant for the slot being opened.
+    func clear() {
+        voice.clear()
+        fx.clear()
     }
 }

@@ -102,7 +102,7 @@ enum CmdSavePreference {
 struct MainMenuCommands: Commands {
     @FocusedValue(\.patchState) private var focusedState: PatchState?
     @FocusedValue(\.canvasViewState) private var focusedCanvas: CanvasViewState?
-    @FocusedBinding(\.fileOpenRequest) var fileOpen: Bool?
+    @FocusedValue(\.fileOpenRequest) private var focusedFileOpen: Binding<Bool>?
     @FocusedValue(\.openIntoSlotRequest) private var focusedOpenIntoSlot: Binding<Int?>?
     @FocusedValue(\.deviceConnection) private var focusedDevice: DeviceConnection?
     @FocusedValue(\.panelController) private var focusedPanels: PanelController?
@@ -113,17 +113,30 @@ struct MainMenuCommands: Commands {
     /// do menu tylko wtedy, gdy w oknie coś ma fokus klawiatury. Klik w kanwę go nie daje,
     /// więc w zakładce B menu dostawało nil i np. View ▸ Slot Layout stało szare — wracało
     /// dopiero w zakładce A (zgłoszenie użytkownika 2026-09-24). Wtedy stan bierzemy
-    /// wprost z okna kluczowego (`SlotWindows.keyWindowContext`).
-    private var fallback: SlotWindows.KeyWindowContext? {
-        SlotWindows.shared.keyWindowContext
+    /// wprost z okna kluczowego (`NordSessions.keyWindowContext`).
+    private var fallback: NordSessions.KeyWindowContext? {
+        NordSessions.shared.keyWindowContext
     }
 
-    var state: PatchState? { focusedState ?? fallback?.context.state }
-    var canvas: CanvasViewState? { focusedCanvas ?? fallback?.context.viewState }
-    var openIntoSlot: Binding<Int?>? { focusedOpenIntoSlot ?? fallback?.openIntoSlot }
-    var device: DeviceConnection? { focusedDevice ?? fallback?.context.device }
+    /// Przy kilku Nordach o tym, czyj patch edytuje menu, rozstrzyga okno, w którym użytkownik
+    /// pracuje. `focusedValue` bywa wtedy z innego okna, a ⌘X czy ⌘S w cudzym patchu to szkoda.
+    private var several: NordSessions.KeyWindowContext? {
+        NordSessions.shared.menuContext
+    }
+
+    var state: PatchState? { several?.context.state ?? focusedState ?? fallback?.context.state }
+    var canvas: CanvasViewState? { several?.context.viewState ?? focusedCanvas ?? fallback?.context.viewState }
+    var fileOpen: Binding<Bool>? {
+        several?.context.fileOpenRequest ?? focusedFileOpen ?? fallback?.context.fileOpenRequest
+    }
+
+    var openIntoSlot: Binding<Int?>? { several?.openIntoSlot ?? focusedOpenIntoSlot ?? fallback?.openIntoSlot }
+    var device: DeviceConnection? { several?.context.device ?? focusedDevice ?? fallback?.context.device }
     var panels: PanelController? { focusedPanels ?? fallback?.context.panels }
-    var selections: CanvasSelectionHub? { focusedSelections ?? fallback?.selections }
+    var selections: CanvasSelectionHub? {
+        if let several { return several.selections }
+        return focusedSelections ?? fallback?.selections
+    }
 
     var body: some Commands {
         // Karta powitalna (logo, Ko-fi, noty) zamiast systemowego okienka „About".
@@ -135,15 +148,21 @@ struct MainMenuCommands: Commands {
         // „Setup ▸ Options" oryginału (str. 125). Na macOS to samo okno wisi tam,
         // gdzie system każe go szukać: w menu aplikacji, pod ⌘,.
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") { showOptions = true }
-                .keyboardShortcut(",", modifiers: [.command])
-                .disabled(showOptions == nil)
+            Button("Settings…") {
+                if let context = several?.context {
+                    SettingsWindow.show(nil, state: context.state, device: context.device)
+                } else {
+                    showOptions = true
+                }
+            }
+            .keyboardShortcut(",", modifiers: [.command])
+            .disabled(showOptions == nil && several == nil)
         }
 
         // File — zastępujemy domyślne SwiftUI New/Open
         CommandGroup(replacing: .newItem) {
             FileMenuNewButton(state: state, device: device, kind: .patch)
-            FileMenuOpenButton(fileOpen: $fileOpen)
+            FileMenuOpenButton(fileOpen: fileOpen)
             RecentFilesMenu(state: state, device: device)
 
             Divider()
@@ -151,22 +170,24 @@ struct MainMenuCommands: Commands {
             // Oba podmenu wiszą u Clavii na `GetTopPerformance()`; u nas sloty są zawsze cztery,
             // więc działają zawsze, a do Norda jedzie tylko wskazany slot.
             SlotTargetMenu(title: "New To", state: state) { slot in
-                guard let state, UnsavedChangesGuard.shared.confirmDiscard(slot: slot) else { return }
+                guard let state, UnsavedChangesGuard.shared.confirmDiscard(slot: slot, in: state) else { return }
                 state.newPatch(inSlot: slot)
                 guard let device else { return }
                 Task { await device.send(state, onlyFocusedSlot: true) }
             }
             SlotTargetMenu(title: "Open To", state: state) { slot in
                 openIntoSlot?.wrappedValue = slot
-                fileOpen = true
+                fileOpen?.wrappedValue = true
             }
             // Cały patch z pliku jako Building Block — to samo, co przeciągnięcie `.pch2` na kanwę.
-            Button("Insert Patch File…") {
-                guard let state else { return }
-                BuildingBlockInsert.insertFile(into: state, selections: selections)
+            LiveMenuItems {
+                Button("Insert Patch File…") {
+                    guard let state else { return }
+                    BuildingBlockInsert.insertFile(into: state, selections: selections)
+                }
+                .shortcut(.insertPatchFile)
+                .disabled(state?.isLoaded != true)
             }
-            .shortcut(.insertPatchFile)
-            .disabled(state?.isLoaded != true)
 
             Divider()
 
@@ -186,12 +207,7 @@ struct MainMenuCommands: Commands {
 
             // „Save InitPatch1 & 2" (str. 116) — dwa szablony pod przyciskami „Init"
             // w pasku narzędzi.
-            Menu("Save Init Patch") {
-                ForEach(InitPatchLibrary.slots, id: \.self) { slot in
-                    Button("Init \(slot)") { state?.saveInitPatch(slot: slot) }
-                }
-            }
-            .disabled(state?.isLoaded != true)
+            LiveMenuItems { SaveInitPatchMenu(state: state, isEnabled: state?.isLoaded == true) }
 
             // „Save Patch as SysEx" i „Save Performance as SysEx" UKRYTE 2026-11-04 (decyzja
             // użytkownika): niezrobione, a wyszarzone tylko myliły → [[Docs/roadmap]].
@@ -204,7 +220,7 @@ struct MainMenuCommands: Commands {
             FileMenuNewButton(state: state, device: device, kind: .performance)
             // Ten sam picker co Open — akceptuje `.pch2` i `.prf2`. Oryginał ma osobne
             // okno wyboru performance'ów; u nas rozstrzyga rozszerzenie pliku.
-            Button("Load Performance…") { fileOpen = true }
+            Button("Load Performance…") { fileOpen?.wrappedValue = true }
                 .shortcut(.loadPerformance)
                 .disabled(fileOpen == nil)
             FileMenuSavePerfButton(state: state)
@@ -233,6 +249,11 @@ struct MainMenuCommands: Commands {
 
             Divider()
 
+            // Te same trzy polecenia co rząd przycisków w Parameter Overview (⌘⌥7).
+            LiveMenuItems { AutoAssignKnobsMenu(state: state, isEnabled: state?.canAutoAssignKnobs == true) }
+
+            Divider()
+
             // ⌘⌥E — the window then follows the sequencer clicked on the canvas.
             SidePanelMenu(panels: panels, shown: [.sequenceEditor])
 
@@ -243,22 +264,30 @@ struct MainMenuCommands: Commands {
             // patchu, którego G2 nie przyjął (#143) — poprawiona notatka sama do Norda nie jedzie.
             // U Clavii „Download To Slot” — nazwa zmieniona 2026-11-04 na prośbę użytkownika:
             // „Download/Upload” znaczyły w tym menu raz jeden kierunek, raz drugi.
-            Button("Send to G2 Slot") {
-                guard let state, let device else { return }
-                Task { await device.send(state, onlyFocusedSlot: true) }
+            LiveMenuItems {
+                Button("Send to G2 Slot") {
+                    guard let state, let device else { return }
+                    Task { await device.send(state, onlyFocusedSlot: true) }
+                }
+                .shortcut(.sendToSlot)
+                .disabled(state == nil || device?.status != .connected)
             }
-            .shortcut(.sendToSlot)
-            .disabled(state == nil || device?.status != .connected)
+
+            SendPatchMenu(state: state)
         }
 
         // Performance — Clavia menu + Slot switching
         CommandMenu("Performance") {
             // Sekcja 0x11 istnieje tylko w plikach .prf2 — dla patcha nie ma czego pokazać.
-            Button("Performance Settings") { state?.showPerformanceSettings = true }
-                .shortcut(.performanceSettings)
-                .disabled(!(state?.hasPerformanceSettings ?? false))
+            LiveMenuItems {
+                Button("Performance Settings") { state?.showPerformanceSettings = true }
+                    .shortcut(.performanceSettings)
+                    .disabled(!(state?.hasPerformanceSettings ?? false))
+            }
 
-            PerformanceModeButton(device: device)
+            PerformanceModeButton(state: state, device: device)
+
+            SendPerformanceMenu(state: state)
 
             Divider()
 
@@ -275,28 +304,34 @@ struct MainMenuCommands: Commands {
 
         // Synth — Clavia menu
         CommandMenu("Synth") {
+            // Przy kilku Nordach: to samo, co w menu na początku górnego paska.
+            NordMenuItems(device: NordSessions.shared.active.device)
             // Ustawienia samego urządzenia — pozycja zapala się dopiero, gdy Nord odpowie
             // na `0x02`: w pliku patcha ani performance'u tych pól NIE MA.
             SynthSettingsButton(state: state, device: device)
             UploadActiveSlotButton(state: state, device: device)
             // Zapis do banku prawdziwego Norda — od 2026-11-04, tylko tą drogą (jedno
             // miejsce wskazane przez użytkownika) → [[Docs/usb/bank-dump]].
-            Button("Save In Synth…") { state?.showSaveInSynth = true }
-                .shortcut(.saveInSynth)
-                .disabled(state == nil || device?.status != .connected || device?.isBusy == true)
+            LiveMenuItems {
+                Button("Save In Synth…") { state?.showSaveInSynth = true }
+                    .shortcut(.saveInSynth)
+                    .disabled(state == nil || device?.status != .connected || device?.isBusy == true)
+            }
 
             Divider()
 
             // U Clavii „Bank Upload / Bank Download” z punktu widzenia Norda — u nas
             // odwrotnie, z punktu widzenia komputera (decyzja użytkownika 2026-10-13).
             // Działa też z wirtualnym G2 — jego flash ma bank fabryczny (krok 2 bank-dump).
-            Button("Download Banks from G2…") { state?.showBankUpload = true }
-                .shortcut(.downloadBanks)
-                .disabled(device?.status != .connected || device?.bankEntries.isEmpty != false)
-            // Folder do jednego banku Norda — od 2026-11-04 (decyzja użytkownika).
-            Button("Upload Banks to G2…") { state?.showBankDownload = true }
-                .shortcut(.uploadBanks)
-                .disabled(device?.status != .connected || device?.isBusy == true)
+            LiveMenuItems {
+                Button("Download Banks from G2…") { state?.showBankUpload = true }
+                    .shortcut(.downloadBanks)
+                    .disabled(device?.status != .connected || device?.bankEntries.isEmpty != false)
+                // Folder do jednego banku Norda — od 2026-11-04 (decyzja użytkownika).
+                Button("Upload Banks to G2…") { state?.showBankDownload = true }
+                    .shortcut(.uploadBanks)
+                    .disabled(device?.status != .connected || device?.isBusy == true)
+            }
 
             Divider()
 
@@ -313,15 +348,17 @@ struct MainMenuCommands: Commands {
             // „Deassign All MIDI" (instrukcja, str. 130). Dwa polecenia obok niego
             // („…to Selection", „…from Selection") działają na zaznaczeniu, więc siedzą
             // w menu pod prawym przyciskiem nad modułem.
-            Button("Deassign All MIDI") { state?.clearAllMidiControllers() }
-                .shortcut(.deassignAllMidi)
-                .disabled(state?.isLoaded != true)
+            LiveMenuItems {
+                Button("Deassign All MIDI") { state?.clearAllMidiControllers() }
+                    .shortcut(.deassignAllMidi)
+                    .disabled(state?.isLoaded != true)
+            }
 
             Divider()
 
             SidePanelMenu(panels: panels, shown: [
-                .parameterPages, .parameterOverview, .patchAdjuster,
-                .mutator, .keyboard, .colors, .spectrogram, .xyPlot, .dsp,
+                .parameterPages, .parameterOverview, .morphs, .levels, .patchAdjuster,
+                .mutator, .keyboard, .colors, .spectrogram, .xyPlot, .dsp, .handControl,
             ])
 
             Divider()
@@ -334,7 +371,7 @@ struct MainMenuCommands: Commands {
         CommandGroup(replacing: .help) {
             Button("G2 Editor Documentation") {}.disabled(true)
             Button("BVerhue Reference") {}.disabled(true)
-            Button("Nord Modular G2 Manual") {}.disabled(true)
+            Button("Nord Modular G2 Manual") { G2Manual.shared.open() }
         }
     }
 }
@@ -369,6 +406,9 @@ private struct ViewMenuCommands: Commands {
             SidePanelMenu(panels: panels, shown: [.modules, .banks])
             SidebarModeMenu()
             ExtendedToolbarToggle()
+            Menu("Top Bar Buttons") { TopBarButtonsMenuItems(panels: panels) }
+                .disabled(panels == nil)
+            OctaveButtonsToggle()
             PanelShadingToggle()
             SlotLayoutMenu(state: state)
             DragLoadToggle()
@@ -383,11 +423,58 @@ private struct ViewMenuCommands: Commands {
             // Bez skrótu: Space obsługuje „rączkę" (pan) nad canvasem — patrz CanvasZoomPanNSView.
             Button("Shake Cables") { canvas?.shakeCables() }
                 .disabled(canvas == nil)
+            LiveMenuItems {
+                Toggle("Signal Animation", isOn: Binding(
+                    get: { canvas?.signalFlowStart != nil },
+                    set: { _ in canvas?.toggleSignalFlow() }
+                ))
+                .disabled(canvas == nil)
+            }
         }
     }
 }
 
 // MARK: - Widoki komend reagujące na stan @Observable
+
+/// Items that read the patch or the G2. What a `Commands` body reads itself makes every menu again with each change,
+/// and the items with a submenu then blink and cannot be clicked: a sequencer that records sends new steps all the time.
+private struct LiveMenuItems<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+    }
+}
+
+/// A submenu stays as it is while `isEnabled` does.
+private struct AutoAssignKnobsMenu: View {
+    let state: PatchState?
+    let isEnabled: Bool
+
+    var body: some View {
+        Menu("Auto Assign Knobs") {
+            Button("Auto Assign") { state?.autoAssignKnobs(.autoAssign) }
+            Button("Fill Free Pages") { state?.autoAssignKnobs(.fillFree) }
+            Divider()
+            Button("Assign Wizard…") { state?.showKnobAutoAssignWizard = true }
+        }
+        .disabled(!isEnabled)
+    }
+}
+
+private struct SaveInitPatchMenu: View {
+    let state: PatchState?
+    let isEnabled: Bool
+
+    var body: some View {
+        Menu("Save Init Patch") {
+            ForEach(InitPatchLibrary.slots, id: \.self) { slot in
+                Button("Init \(slot)") { state?.saveInitPatch(slot: slot) }
+            }
+        }
+        .disabled(!isEnabled)
+    }
+}
 
 /// New Patch czyści slot z focusem, New Performance czyści wszystkie cztery. Pusty patch idzie od razu do Norda, tak
 /// jak u BVerhue (`aInitPatchExecute` / `aInitPerfExecute`); bez podłączonego urządzenia
@@ -407,10 +494,10 @@ private struct FileMenuNewButton: View {
             guard let state else { return }
             switch kind {
             case .patch:
-                guard guardian.confirmDiscard(slot: state.selectedSlot) else { return }
+                guard guardian.confirmDiscard(slot: state.selectedSlot, in: state) else { return }
                 state.newPatch()
             case .performance:
-                guard guardian.confirmDiscard() else { return }
+                guard guardian.confirmDiscard(in: state) else { return }
                 state.newPerformance()
             }
             guard let device else { return }
@@ -448,10 +535,10 @@ private struct SlotTargetMenu: View {
 }
 
 private struct FileMenuOpenButton: View {
-    @Binding var fileOpen: Bool?
+    let fileOpen: Binding<Bool>?
 
     var body: some View {
-        Button("Open Patch…") { fileOpen = true }
+        Button("Open Patch…") { fileOpen?.wrappedValue = true }
             .shortcut(.openPatch)
             .disabled(fileOpen == nil)
     }
@@ -526,7 +613,7 @@ private struct RecentFilesMenu: View {
         Menu("Open Recent") {
             ForEach(files, id: \.self) { url in
                 Button(url.lastPathComponent) {
-                    guard let state, UnsavedChangesGuard.shared.confirmDiscard(opening: url) else { return }
+                    guard let state, UnsavedChangesGuard.shared.confirmDiscard(opening: url, in: state) else { return }
                     let onlySlot = state.load(url: url)
                     guard state.errorMessage == nil, let device else { return }
                     Task { await device.send(state, onlyFocusedSlot: onlySlot, followDocument: true) }
@@ -598,7 +685,7 @@ private struct UploadActiveSlotButton: View {
     var body: some View {
         Button("Get Active Slot from G2") {
             guard let state, let device else { return }
-            guard UnsavedChangesGuard.shared.confirmDiscard(slot: device.activeSlot) else { return }
+            guard UnsavedChangesGuard.shared.confirmDiscard(slot: device.activeSlot, in: state) else { return }
             Task {
                 guard let upload = await device.uploadActiveSlot() else { return }
                 state.replaceSlotFromDevice(slot: upload.slot, patch: upload.patch, force: true)
@@ -636,18 +723,19 @@ private struct MidiOutButtons: View {
 }
 
 private struct PerformanceModeButton: View {
+    let state: PatchState?
     let device: DeviceConnection?
 
     var body: some View {
         Toggle("Performance Mode", isOn: Binding(
             get: { device?.performanceMode == true },
             set: { on in
-                guard let device else { return }
-                Task { await device.setPerformanceMode(on) }
+                guard let state, let device else { return }
+                PerformanceModeSwitch.set(on, state: state, device: device)
             }
         ))
         .shortcut(.performanceMode)
-        .disabled(device?.status != .connected)
+        .disabled(state == nil || device.map { !PerformanceModeSwitch.isAvailable(on: $0) } ?? true)
     }
 }
 
@@ -816,6 +904,7 @@ private struct OverlayMenu: View {
 /// Widoczność kabli — „ptaszek" oznacza kolor widoczny.
 private struct CablesMenu: View {
     let canvas: CanvasViewState?
+    @AppStorage(CableTone.transparentKey) private var transparent = false
 
     var body: some View {
         Menu("Cables") {
@@ -823,6 +912,7 @@ private struct CablesMenu: View {
                 .shortcut(.showAllCables)
             Button("Hide All") { canvas?.hideAllCables() }
                 .shortcut(.hideAllCables)
+            Toggle("Transparent", isOn: $transparent)
 
             Divider()
 
@@ -868,6 +958,19 @@ private struct ExtendedToolbarToggle: View {
     var body: some View {
         Toggle("Extended Toolbar", isOn: $extendedToolbar)
             .shortcut(.extendedToolbar)
+    }
+}
+
+/// „Oct” − / + w pasku slotu — ten sam przełącznik co w Settings ▸ Display.
+/// Bez Extended Toolbar całego paska slotu nie ma, więc nie ma czego pokazać.
+private struct OctaveButtonsToggle: View {
+    @AppStorage(OctaveShiftControl.storageKey) private var showOctaveShift = false
+    @AppStorage("g2_extended_toolbar") private var extendedToolbar: Bool = true
+
+    var body: some View {
+        Toggle("Octave Buttons", isOn: $showOctaveShift)
+            .shortcut(.octaveButtons)
+            .disabled(!extendedToolbar)
     }
 }
 
@@ -928,6 +1031,26 @@ private struct SidePanelMenu: View {
             .shortcut(ShortcutCommand.panel(panel))
             .disabled(panels == nil)
         }
+    }
+}
+
+/// Which window buttons stand in the top bar — the same list in View ▸ Top Bar Buttons and under
+/// the right mouse button on those buttons. A hidden one keeps its menu item and its shortcut.
+struct TopBarButtonsMenuItems: View {
+    let panels: PanelController?
+
+    var body: some View {
+        ForEach(PanelController.Panel.topBarButtons) { panel in
+            Toggle(panel.title, isOn: Binding(
+                get: { panels?.hiddenTopBarButtons.contains(panel) == false },
+                set: { panels?.setTopBarButton(panel, shown: $0) }
+            ))
+        }
+
+        Divider()
+
+        Button("Show All") { panels?.showAllTopBarButtons() }
+            .disabled(panels?.hiddenTopBarButtons.isEmpty != false)
     }
 }
 
@@ -1002,7 +1125,7 @@ private struct UndoMenuButton: View {
         let busy = device?.acceptsPatchChange == false
         Button(title(name: name, possible: possible)) {
             guard device?.acceptsPatchChange != false else { return }
-            if redo { manager?.redo() } else { manager?.undo() }
+            if redo { state?.redo() } else { state?.undo() }
         }
         .keyboardShortcut("z", modifiers: redo ? [.command, .shift] : [.command])
         .disabled(!possible || busy)
@@ -1042,6 +1165,14 @@ private struct EditPasteboardCommands: View {
             .keyboardShortcut("v", modifiers: [.command])
             .disabled(state?.isLoaded != true)
 
+        // Przy pisaniu nic nie robi — kursor w polu nie ma czego duplikować.
+        Button("Duplicate") {
+            if let window = NSApp.keyWindow, KeyEventScope.isTyping(in: window) { return }
+            duplicate()
+        }
+        .shortcut(.duplicateModules)
+        .disabled(state?.isLoaded != true)
+
         // Bez skrótu: ⌫ jako skrót menu wyprzedziłby KAŻDE pole tekstowe w oknie
         // i zamiast kasować znak, kasowałby moduły.
         Button("Delete", role: .destructive) { forward(#selector(NSText.delete(_:))) { delete() } }
@@ -1052,6 +1183,12 @@ private struct EditPasteboardCommands: View {
         Button("Select All") { forward(#selector(NSText.selectAll(_:))) { selectAll() } }
             .keyboardShortcut("a", modifiers: [.command])
             .disabled(state?.isLoaded != true)
+
+        Divider()
+
+        Button("Find in Patch…") { canvas?.openFind() }
+            .shortcut(.findInPatch)
+            .disabled(state?.isLoaded != true || canvas == nil)
 
         Divider()
 
@@ -1103,9 +1240,20 @@ private struct EditPasteboardCommands: View {
         guard let content = G2ClipboardContent.readFromPasteboard(), !content.modules.isEmpty else { return }
         if let selection {
             selection.pendingPaste = content
-        } else {
-            state?.pasteModules(content, area: area)
+        } else if let state, !ModuleRefusalAlert.shown(for: content.modules.map(\.typeID), area: area, state: state) {
+            state.pasteModules(content, area: area)
         }
+    }
+
+    private func duplicate() {
+        guard let state, let selection else { return }
+        let targets = selection.targets
+        let types = state.patch.modules(in: area).filter { targets.contains($0.id) }.map(\.typeID)
+        if ModuleRefusalAlert.shown(for: types, area: area, state: state) { return }
+        let ids = state.duplicateModules(targets, area: area)
+        guard !ids.isEmpty else { return }
+        selection.clear()
+        selection.moduleIDs = ids
     }
 
     private func delete() {

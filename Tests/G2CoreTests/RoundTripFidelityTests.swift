@@ -155,6 +155,18 @@ final class RoundTripFidelityTests: XCTestCase {
         XCTAssertEqual(PatchParser.textPadBytes(patch.notes).count, 7)
     }
 
+    /// #262: litery spoza Latin-1 zapisujemy w UTF-8, więc tak samo trzeba je przeczytać.
+    /// Bajty mają wrócić bez zmian w każdym przypadku.
+    func testNotesWithLettersOutsideLatin1ComeBack() {
+        for text in ["zażółć gęślą jaźń", "é", "Ã³", "ł"] {
+            XCTAssertEqual(PatchParser.textPadText(PatchParser.textPadBytes(text)), text)
+        }
+        for bytes: [UInt8] in [[0xC3, 0xB3], [0xC5, 0x82], [0xC5], [0xE9, 0x20, 0xC5, 0x82], Array(0 ... 255)] {
+            XCTAssertEqual(PatchParser.textPadBytes(PatchParser.textPadText(bytes)), bytes)
+        }
+        XCTAssertEqual(PatchParser.textPadText([0xC3, 0xB3]), "Ã³") // mieści się w Latin-1, więc czytamy jak dotąd
+    }
+
     // MARK: - Kolejność
 
     func testParametersAndNamesAreSortedByModuleIdEvenWhenTheFileIsNot() throws {

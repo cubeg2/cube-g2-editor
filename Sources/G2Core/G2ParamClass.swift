@@ -57,6 +57,12 @@ public struct G2ParamClass: Hashable, Sendable {
         return Int(values[paramIndex])
     }
 
+    /// Czy oryginalny edytor pozwala przypisać parametr do morfu (bajt +0x0D opisu).
+    /// Parametr, którego tabela nie zna, uznajemy za morfowalny — nie ma na co się powołać.
+    public static func isMorphable(moduleTypeID: Int, paramIndex: Int) -> Bool {
+        !(notMorphable[moduleTypeID]?.contains(paramIndex) ?? false)
+    }
+
     // MARK: Mutator
 
     /// Klasy, których mutator nie rusza — lista z Muta Synth Data (IsEnabled),
@@ -67,6 +73,10 @@ public struct G2ParamClass: Hashable, Sendable {
         0x5D, 0x5E, 0x5F, 0x60, 0x63, 0x67, 0x6A, 0x6F, 0x70, 0x72, 0x74, 0x75, 0x7B, 0x7C,
         0x7D, 0x7E, 0x80, 0x81, 0x84, 0x85, 0x90, 0x91, 0x9F,
     ]
+    /// Siła FM w oscylatorach i filtrze.
+    static let fmAmount: UInt8 = 0x05
+    /// Poziomy źródeł w DrumSynth i OscDual.
+    static let sourceLevel: UInt8 = 0x0F
     /// `FreqCoarse` oscylatorów — jedyna klasa z wyjątkiem w Randomize (tryb Partials).
     static let oscillatorCoarse: UInt8 = 0x02
     /// `FreqMode` oscylatorów (Semi / Freq / Factor / Partial); wartość 3 = Partials.

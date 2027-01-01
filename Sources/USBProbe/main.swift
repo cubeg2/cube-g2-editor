@@ -20,6 +20,7 @@
 //   swift run USBProbe --paramtest-slot D       # czy ParamDump zmienia stan urządzenia
 //   swift run USBProbe --deletetest-slot D      # DeleteModule/DeleteCable krok po kroku
 //   swift run USBProbe --livetest-slot D        # SetParam bez ACK — skutek real-time
+//   swift run USBProbe --unfocusedtest-slot B   # SetParam to a slot that is not selected (focus on another one)
 //   swift run USBProbe --fadetest-slot D        # fader wariacji: ile zmian/s Nord przyjmuje (ucho)
 //   swift run USBProbe --listen 20              # podsłuch: co Nord nadaje SAM (gałka, slot, VU)
 //   swift run USBProbe --slottest               # czy SelectSlot przestawia front Norda
@@ -55,6 +56,7 @@ final class StepClock: @unchecked Sendable {
         return elapsed
     }
 }
+
 
 /// Zbiera powiadomienia urządzenia w trybie `--listen`. `@unchecked Sendable` + zamek,
 /// bo handler wywoływany jest z aktora USB, a raport składamy po jego stronie.
@@ -499,11 +501,11 @@ let morphEarSlot = slotArgument("--morphear-slot")
 /// dźwięk jedzie za kołem, to jedzie przez nasze przypisanie. Po czasie kasuje je i oddaje
 /// ustawienia głośności.
 let morphWheelSlot = slotArgument("--morphwheel-slot")
-/// `--fadetest-slot D [--from 1] [--to 5] [--rates 5,10,20,30,50,100] [--seconds 6] [--note 48] [--single]`
+/// `--fadetest-slot D [--from 1] [--to 5] [--rates 5,10,20,30,50,100] [--seconds 6] [--note 48]`
 /// — pomiar przed faderem wariacji (życzenie #13): **ile zmian parametrów na sekundę Nord
 /// przyjmuje bez trzasków**. Różnice wariacji `--from` i `--to` jadą A → B → A, etap po
-/// etapie coraz gęściej; jedna ramka `0x40` z kilkoma molekułami na klatkę (jak Patch
-/// Adjuster oryginału), z `--single` każda zmiana osobną ramką. Słucha człowiek, sonda
+/// etapie coraz gęściej; każda zmiana osobną ramką `0x40` (z paczki Nord bierze
+/// tylko pierwszą, #267). Słucha człowiek, sonda
 /// mierzy osiągnięte tempo, najdłuższy zapis i to, czy Nord potem odpowiada. Na koniec
 /// wariacja `--from` dostaje z powrotem swoje wartości.
 let fadeTestSlot = slotArgument("--fadetest-slot")
@@ -574,6 +576,10 @@ let playSlot = slotArgument("--play-slot")
 let paramTestSlot = slotArgument("--paramtest-slot")
 let deleteTestSlot = slotArgument("--deletetest-slot")
 let liveTestSlot = slotArgument("--livetest-slot")
+/// `--unfocusedtest-slot B [--focus A] [--many]` — does the G2 take knob changes (`0x40`: one, many at once, a patch
+/// setting) for a slot that is not the selected one? `--focus B` = the same with the slot selected, for comparison;
+/// `--many` = up to 60 modules per area. Reads the slot back and restores it. Playing slots are left alone.
+let unfocusedTestSlot = slotArgument("--unfocusedtest-slot")
 let labelTestSlot = slotArgument("--labeltest-slot")
 let morphNameTestSlot = slotArgument("--morphnametest-slot")
 let listenSeconds: Double? = {
@@ -2094,7 +2100,6 @@ do {
         let to = (intArg("--to") ?? 5) - 1
         let note = UInt8(intArg("--note") ?? 48)
         let seconds = Double(intArg("--seconds") ?? 6)
-        let single = args.contains("--single")
         let rates = args.firstIndex(of: "--rates")
             .flatMap { $0 + 1 < args.count ? args[$0 + 1].split(separator: ",").compactMap { Int($0) } : nil }
             ?? [5, 10, 20, 30, 50, 100]
@@ -2136,7 +2141,7 @@ do {
         print("\n--- FADER WARIACJI, slot \(letter): \"\(patch.name)\" ---")
         print("Wariacja \(from + 1) → \(to + 1) → \(from + 1): \(fades.count) różnych parametrów "
             + "(\(fades.filter(\.jumps).count) przełączników skacze w połowie, reszta płynie)")
-        print("Wysyłka: " + (single ? "każda zmiana osobną ramką `0x40`" : "jedna ramka `0x40` na klatkę (paczka molekuł)"))
+        print("Wysyłka: każda zmiana osobną ramką `0x40`")
         print("Etapy (klatek/s): \(rates.map(String.init).joined(separator: ", ")), każdy \(Int(seconds)) s, nuta \(note)")
         print("\n👉 SŁUCHAJ i zapamiętaj numer etapu, w którym zaczyna trzeszczeć, rwać się albo zostawać w tyle.")
 
@@ -2191,18 +2196,8 @@ do {
                     if !batch.isEmpty {
                         let writeStart = Date()
                         do {
-                            if single {
-                                for change in batch {
-                                    try await manager.setParameterLive(
-                                        slot: slot, area: change.area, moduleID: change.moduleID,
-                                        paramIndex: change.paramIndex, value: change.value, variation: from
-                                    )
-                                    frames += 1
-                                }
-                            } else {
-                                try await manager.setParametersLive(slot: slot, changes: batch, variation: from)
-                                frames += 1
-                            }
+                            try await manager.setParametersLive(slot: slot, changes: batch, variation: from)
+                            frames += batch.count
                         } catch {
                             errors += 1
                         }
@@ -2932,6 +2927,61 @@ do {
         print(restored.voiceModules.contains { $0.id == newID }
             ? "⚠️ Moduł testowy nadal w slocie \(letter)."
             : "✅ Slot \(letter) bez modułu testowego.")
+    } else if let slot = unfocusedTestSlot {
+        let focus = slotArgument("--focus") ?? (slot == 0 ? 1 : 0)
+        let letters = [slot, focus].map { Character(UnicodeScalar(65 + $0)) }
+        let original = patches[Int(slot)]
+        let variation = original.activeVariation
+        let changes = PatchArea.allCases.flatMap { area in
+            original.modules(in: area).filter { !$0.parameters.isEmpty }.prefix(args.contains("--many") ? 60 : 3).map {
+                G2ParameterChange(area: area, moduleID: $0.id, paramIndex: 0, value: $0.parameters[0] == 0 ? 1 : 0)
+            }
+        }
+        let dial = original.morphDial(7, in: variation)
+        let newDial = (dial + 37) % 128
+
+        /// What the G2 holds now, read afresh.
+        func readBack() async throws -> G2Patch {
+            try await Task.sleep(nanoseconds: 300_000_000)
+            await manager.disconnect()
+            try await manager.connect()
+            return await manager.patches[Int(slot)]
+        }
+        func value(_ change: G2ParameterChange, in patch: G2Patch) -> Int? {
+            patch.modules(in: change.area).first { $0.id == change.moduleID }?.parameters[change.paramIndex]
+        }
+
+        print("\n--- KNOBS OF SLOT \(letters[0]) WHILE SLOT \(letters[1]) IS SELECTED, variation \(variation + 1) ---")
+        try await manager.selectSlot(focus)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        if let first = changes.first {
+            try await manager.setParameterLive(slot: slot, area: first.area, moduleID: first.moduleID,
+                                               paramIndex: first.paramIndex, value: first.value, variation: variation)
+            let start = Date()
+            try await manager.setParametersLive(slot: slot, changes: Array(changes.dropFirst()), variation: variation)
+            print(String(format: "%d changes sent in %.1f ms", changes.count - 1, Date().timeIntervalSince(start) * 1000))
+        }
+        try await manager.setPatchSettingLive(slot: slot, moduleID: 1, paramIndex: 7, value: newDial, variation: variation)
+        let after = try await readBack()
+        for (index, change) in changes.enumerated() {
+            let read = value(change, in: after)
+            print("\(read == change.value ? "✅" : "❌") \(index == 0 ? "one" : "many"): \(change.area) module \(change.moduleID) "
+                + "param 0, sent \(change.value), read \(read.map(String.init) ?? "?")")
+        }
+        let readDial = after.morphDial(7, in: variation)
+        print("\(readDial == newDial ? "✅" : "❌") setting: morph 8 dial, was \(dial), sent \(newDial), read \(readDial)")
+
+        // Restored with the slot selected: that way is known to work.
+        try await manager.selectSlot(slot)
+        for change in changes {
+            guard let old = value(change, in: original) else { continue }
+            try await manager.setParameterLive(slot: slot, area: change.area, moduleID: change.moduleID,
+                                               paramIndex: change.paramIndex, value: old, variation: variation)
+        }
+        try await manager.setPatchSettingLive(slot: slot, moduleID: 1, paramIndex: 7, value: dial, variation: variation)
+        let restored = try await readBack()
+        try await manager.selectSlot(0)
+        print(restored == original ? "✅ Slot \(letters[0]) is as it was." : "⚠️ Slot \(letters[0]) differs from before.")
     } else if let slot = liveTestSlot {
         // Test skutku SUB_COMMAND_SET_PARAM (0x40) na żywo. To komenda COMMAND_WRITE_NO_RESP —
         // urządzenie jej nie potwierdza (patrz [[Docs/usb/actor]] „Real-time parametry") —

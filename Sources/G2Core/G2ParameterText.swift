@@ -131,8 +131,11 @@ public enum G2ParameterText {
         if let button = ui.buttonsFlat.first(where: { $0.codeRef == paramIndex }),
            !button.options.isEmpty
         {
-            return ButtonOptions(count: button.options.count,
-                                 labels: button.options.map { $0.trimmingCharacters(in: .whitespaces) },
+            // Lista napisów bywa dłuższa niż zakres parametru (Pad wyjścia: cztery napisy,
+            // dwa stany; LfoA: „Clk" ponad zakres) — nadmiaru sprzęt nie przyjmie.
+            let states = min(button.options.count, maxValue(moduleTypeID: moduleTypeID, paramIndex: paramIndex) + 1)
+            return ButtonOptions(count: states,
+                                 labels: button.options.prefix(states).map { $0.trimmingCharacters(in: .whitespaces) },
                                  infoFunc: button.infoFunc)
         }
         if let button = ui.buttonsRadio.first(where: { $0.codeRef == paramIndex }) {

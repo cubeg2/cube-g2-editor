@@ -70,11 +70,15 @@ public enum G2ValueEntry {
         }
 
         init?(_ text: String) {
-            let pattern = #"([-+]?\d*\.?\d+)\s*([A-Za-z%]*)"#
+            // Bez `\d*\.?\d+`: na macOS 27 `range(of:options: .regularExpression)` z tym
+            // wzorcem nie znajdował liczb bez kropki („500ms", „880", „1Hz") — bug-history #214.
+            let pattern = #"[-+]?(?:\d+\.?\d*|\.\d+)\s*[A-Za-z%]*"#
             guard let match = text.range(of: pattern, options: .regularExpression) else { return nil }
             let found = String(text[match])
             let digits = found.prefix { "+-.0123456789".contains($0) }
-            guard let number = Double(digits) else { return nil }
+            // SeqVal w Uni pisze połówkę samą kropką („16.” = 16,5).
+            guard var number = Double(digits) else { return nil }
+            if found.hasSuffix(".") { number += 0.5 }
             let suffix = found.dropFirst(digits.count).trimmingCharacters(in: .whitespaces).lowercased()
             // Wyświetlacze modułów piszą milisekundy jako „m", a kiloherce jako „k" albo „kHz".
             let (unit, scale): (Unit, Double) = switch suffix {

@@ -57,6 +57,31 @@ final class TransportTests: XCTestCase {
                        LIBUSB_ERROR_NO_DEVICE.rawValue)
     }
 
+    /// #240: ostatni `libusb_exit` czeka na wątek zdarzeń libusb, trzymając blokadę, której ten
+    /// wątek potrzebuje przy odłączeniu Norda — i edytor zawisał na stałe. Wątek ma więc
+    /// przeżyć każde nasze zamknięcie. Lista gniazd niczego nie otwiera ani nie resetuje.
+    func testLibusbEventThreadOutlivesOurContexts() {
+        _ = G2HardwareProbe.nordAddresses()
+        XCTAssertTrue(Self.threadNames().contains("org.libusb.device-hotplug"))
+    }
+
+    private static func threadNames() -> [String] {
+        var threads: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS, let threads else { return [] }
+        defer {
+            vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: threads)),
+                          vm_size_t(Int(count) * MemoryLayout<thread_act_t>.stride))
+        }
+        return (0 ..< Int(count)).compactMap { index in
+            defer { mach_port_deallocate(mach_task_self_, threads[index]) }
+            guard let thread = pthread_from_mach_thread_np(threads[index]) else { return nil }
+            var name = [CChar](repeating: 0, count: 64)
+            guard pthread_getname_np(thread, &name, name.count) == 0 else { return nil }
+            return String(cString: name)
+        }
+    }
+
     /// Emulator nie ma zatrzaskujących się endpointów, więc `clearHalt` musi zwracać
     /// sukces — inaczej `bulkRead` logowałby przy nim błąd bez powodu.
     func testEmulatorHasNothingToUnclog() {

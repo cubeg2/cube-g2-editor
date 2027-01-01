@@ -133,6 +133,25 @@ final class SlotSelectionAfterPatchUploadTests: XCTestCase {
         XCTAssertEqual(result.enabled, [false, false, true, false])
         XCTAssertEqual(result.keyboard, [false, false, true, false])
     }
+
+    /// Setup ▸ Options: the loaded slot takes the keyboard too, or takes it alone. The
+    /// default leaves it where it was, as the original editor does.
+    func testTheKeyboardOptionDecidesWhoFollowsTheKeys() {
+        func keyboard(_ choice: LoadedPatchKeyboard) -> [Bool] {
+            DeviceConnection.slotSelectionAfterPatchUpload(
+                playing: [true, false, false, false], keyboard: [true, false, false, false],
+                target: 1, emptySlots: [], loadedKeyboard: choice
+            ).keyboard
+        }
+        XCTAssertEqual(keyboard(.unchanged), [true, false, false, false])
+        XCTAssertEqual(keyboard(.add), [true, true, false, false])
+        XCTAssertEqual(keyboard(.move), [false, true, false, false])
+    }
+
+    func testTheKeyboardStaysAsInTheOriginalByDefault() {
+        UserDefaults.standard.removeObject(forKey: LoadedPatchKeyboard.storageKey)
+        XCTAssertEqual(LoadedPatchKeyboard.stored, .unchanged)
+    }
 }
 
 /// Źródło dźwięku dla Spectrum i X-Y — wspólne ustawienie obu okien.
@@ -234,5 +253,34 @@ final class MuteWhileLoadingTests: XCTestCase {
         patch.variationSettings[patch.activeVariation].activeMuted = 0
         XCTAssertNil(DeviceConnection.silencedWhileLoading(patch))
         XCTAssertNil(DeviceConnection.silencedWhileLoading(G2Patch()))
+    }
+}
+
+final class CanvasLookTests: XCTestCase {
+    /// Kto nic nie wybrał (albo ma zapis z nowszej wersji), widzi kanwę jak dotąd.
+    func testClassicUnlessChosenOtherwise() {
+        // Tylko ten test rusza zapis: testy idą równolegle, a ustawienia mają wspólne.
+        let saved = UserDefaults.standard.object(forKey: CanvasLook.storageKey)
+        defer { UserDefaults.standard.set(saved, forKey: CanvasLook.storageKey) }
+        UserDefaults.standard.removeObject(forKey: CanvasLook.storageKey)
+        XCTAssertEqual(CanvasLook.stored, .classic)
+        UserDefaults.standard.set("neon", forKey: CanvasLook.storageKey)
+        XCTAssertEqual(CanvasLook.stored, .classic)
+        UserDefaults.standard.set(CanvasLook.darkColor.rawValue, forKey: CanvasLook.storageKey)
+        XCTAssertEqual(CanvasLook.stored, .darkColor)
+    }
+
+    func testSocketsStayFilledUnlessChosenOtherwise() {
+        let savedSockets = UserDefaults.standard.object(forKey: SocketLook.storageKey)
+        defer { UserDefaults.standard.set(savedSockets, forKey: SocketLook.storageKey) }
+        UserDefaults.standard.removeObject(forKey: SocketLook.storageKey)
+        XCTAssertEqual(SocketLook.stored, .filled)
+        UserDefaults.standard.set(SocketLook.outline.rawValue, forKey: SocketLook.storageKey)
+        XCTAssertEqual(SocketLook.stored, .outline)
+    }
+
+    func testLooksWithTheirNames() {
+        XCTAssertEqual(CanvasLook.allCases.map(\.title), ["Old School", "Classic", "Total Dark", "Dark Color"])
+        XCTAssertEqual(CanvasLook.allCases.filter(\.isLight), [.oldSchool, .classic])
     }
 }

@@ -39,6 +39,29 @@ final class MorphTests: XCTestCase {
         state.undoManager.endUndoGrouping()
     }
 
+    // MARK: - Flaga „morfowalny" z oryginału
+
+    /// Automate (typ 57) ma parametr 0 z flagą 0 w opisie oryginału — „Morph Assign"
+    /// go nie dotyczy; parametr 1 flagę ma. Zdjęcie istniejącego przypisania nadal działa.
+    func testParameterWithoutMorphFlagCannotBeAssigned() {
+        var patch = G2Patch()
+        patch.voiceModules = [G2Module(id: 2, typeID: 57, area: .voice)]
+        XCTAssertFalse(G2ParamClass.isMorphable(moduleTypeID: 57, paramIndex: 0))
+        XCTAssertTrue(G2ParamClass.isMorphable(moduleTypeID: 57, paramIndex: 1))
+
+        XCTAssertFalse(patch.setMorphRange(variation: 0, location: 1, moduleID: 2,
+                                           paramIndex: 0, morph: 0, range: 10))
+        XCTAssertTrue(patch.morphs(in: 0).isEmpty)
+        XCTAssertTrue(patch.setMorphRange(variation: 0, location: 1, moduleID: 2,
+                                          paramIndex: 1, morph: 0, range: 10))
+
+        // Przypisanie z pliku innego edytora zostaje i da się je zdjąć.
+        patch.morphAssignments[0].append(G2MorphAssignment(location: 1, moduleID: 2,
+                                                           paramIndex: 0, morph: 1, range: 5))
+        XCTAssertTrue(patch.setMorphRange(variation: 0, location: 1, moduleID: 2,
+                                          paramIndex: 0, morph: 1, range: 0))
+    }
+
     // MARK: - Odczyt z pliku
 
     /// Fixture ma dokładnie jedno przypisanie: wariacja 1, obszar Voice, moduł 2,
@@ -244,15 +267,14 @@ final class MorphTests: XCTestCase {
         patch.setMorphRange(variation: 0, location: 1, moduleID: 2, paramIndex: 0, morph: 1, range: 30)
         patch.setMorphRange(variation: 0, location: 1, moduleID: 2, paramIndex: 1, morph: 1, range: 40)
         let state = makeState(patch)
-        var zeroed = 0
-        state.onMorphRangeChange = { _, _, _, _, _, range, _ in
-            if range == 0 { zeroed += 1 }
-        }
+        var batches: [[G2BlockMorph]] = []
+        state.onAssignmentChanges = { _, changes in batches.append(changes.morphs) }
 
         undoStep(on: state) { state.clearMorph(1) }
 
         XCTAssertTrue(state.patch.morphs(in: 0).isEmpty)
-        XCTAssertEqual(zeroed, 2, "zbiorczej komendy nie ma — każde przypisanie osobno")
+        XCTAssertEqual(batches.count, 1, "wszystkie wpisy jedną paczką z potwierdzeniem")
+        XCTAssertEqual(batches.first?.map(\.assignment.range), [0, 0], "każde przypisanie dostaje zakres 0")
     }
 
     /// Cofnięcie kopii przywraca dokładnie stan sprzed niej — także przypisania,
@@ -264,7 +286,9 @@ final class MorphTests: XCTestCase {
         let before = patch.morphs(in: 0)
         let state = makeState(patch)
         var reported: [(morph: Int, range: Int)] = []
-        state.onMorphRangeChange = { _, _, _, _, morph, range, _ in reported.append((morph, range)) }
+        state.onAssignmentChanges = { _, changes in
+            reported += changes.morphs.map { ($0.assignment.morph, $0.assignment.range) }
+        }
 
         undoStep(on: state) { state.copyMorph(from: 2, to: 6) }
         XCTAssertEqual(state.patch.morphs(in: 0).count, 3)
@@ -286,7 +310,11 @@ final class MorphTests: XCTestCase {
         patch.setMorphRange(variation: 8, location: 1, moduleID: 2, paramIndex: 0, morph: 1, range: 30)
         let state = makeState(patch)
         var zeroed = 0
-        state.onMorphRangeChange = { _, _, _, _, _, range, _ in if range == 0 { zeroed += 1 } }
+        var batches = 0
+        state.onAssignmentChanges = { _, changes in
+            batches += 1
+            zeroed += changes.morphs.filter { $0.assignment.range == 0 }.count
+        }
 
         undoStep(on: state) { state.clearAllMorphs(allVariations: false) }
         XCTAssertTrue(state.patch.morphs(in: 0).isEmpty)
@@ -296,10 +324,12 @@ final class MorphTests: XCTestCase {
         XCTAssertEqual(state.patch.morphs(in: 0).count, 2)
 
         zeroed = 0
+        batches = 0
         undoStep(on: state) { state.clearAllMorphs(allVariations: true) }
         XCTAssertTrue((0 ..< 8).allSatisfy { state.patch.morphs(in: $0).isEmpty })
         XCTAssertEqual(state.patch.morphs(in: 8).count, 1, "wariacja init zostaje")
         XCTAssertEqual(zeroed, 6)
+        XCTAssertEqual(batches, 1, "trzy wariacje idą jedną paczką, nie trzema")
         state.undoManager.undo()
         XCTAssertEqual([0, 3, 7].map { state.patch.morphs(in: $0).count }, [2, 2, 2],
                        "jedno ⌘Z przywraca wszystkie wariacje")

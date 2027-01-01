@@ -300,7 +300,6 @@ public struct G2SilenceGuard {
     /// Parametry, których dół skali przycisza wszystko, co przez moduł idzie — zawory
     /// strażnika i poziomy generatorów, które potrafią zgasić same siebie.
     private static let louderUp: [String: [String]] = moduleValves.merging([
-        "Clip": ["ClipLev"],
         "OscDual": ["SqrLevel", "SawLevel", "SubOctLevel"],
         "DrumSynth": ["MasterLevel", "SlaveLevel"],
     ]) { $0 + $1 }
@@ -409,6 +408,8 @@ public struct G2SilenceGuard {
                     .map { $0 < entry.module.parameters.count && entry.module.parameters[$0] == 0 } ?? true
                 if lowPass { add(ref, entry, filter.frequency, 1) }
             }
+            // ClipLev w górę obcina mocniej, więc ciszej (manual Clavii i pomiar w emulatorze 2026-12-31).
+            if type == "Clip" { add(ref, entry, "ClipLev", -1) }
             if type == "FltHP" || (type == "FltMulti" && outputs == ["HP"]) {
                 add(ref, entry, "Freq", -1)
             }

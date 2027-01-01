@@ -10,7 +10,7 @@
 import Foundation
 
 /// Chord types for the arpeggiator. Intervals in semitones above the chord root.
-public enum ChordType: String, CaseIterable, Identifiable, Sendable {
+public enum ChordType: String, CaseIterable, Codable, Identifiable, Sendable {
     case major, minor, diminished, augmented, sus2, sus4
     case dominant7, major7, minor7, halfDiminished, diminished7, minorMajor7
 
@@ -77,9 +77,39 @@ public enum ChordType: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How an arpeggio gets from one note to the next, so that ideas with the same notes still differ. All of them keep
+/// the direction.
+public enum ArpeggioPace: CaseIterable, Sendable {
+    /// 1 2 3 4, 1 2 2 3, 1 1 2 2 and 1 2 3 2 3 4.
+    case plain, pairs, twice, threes
+
+    func place(_ step: Int) -> Int {
+        switch self {
+        case .plain: step
+        case .pairs: step / 2 + step % 2
+        case .twice: step / 2
+        case .threes: step / 3 + step % 3
+        }
+    }
+}
+
 /// Order in which the chord notes are played.
 public enum ArpeggioDirection: String, CaseIterable, Identifiable, Sendable {
-    case up, down, upDown, downUp, random
+    case up, down, upDown, downUp
+    case zigzag, zigzagDown, outsideIn, insideOut, lowBetween, highBetween
+    case shuffled, wander, random
+
+    public enum Group: String, CaseIterable, Sendable {
+        case straight = "Straight", leaping = "Leaping", chance = "By chance"
+
+        public var directions: [ArpeggioDirection] {
+            switch self {
+            case .straight: [.up, .down, .upDown, .downUp]
+            case .leaping: [.zigzag, .zigzagDown, .outsideIn, .insideOut, .lowBetween, .highBetween]
+            case .chance: [.shuffled, .wander, .random]
+            }
+        }
+    }
 
     public var id: String {
         rawValue
@@ -92,7 +122,34 @@ public enum ArpeggioDirection: String, CaseIterable, Identifiable, Sendable {
         case .down: "Down"
         case .upDown: "Up-Down"
         case .downUp: "Down-Up"
+        case .zigzag: "Zigzag up"
+        case .zigzagDown: "Zigzag down"
+        case .outsideIn: "Outside in"
+        case .insideOut: "Inside out"
+        case .lowBetween: "Lowest in between"
+        case .highBetween: "Highest in between"
+        case .shuffled: "Shuffled"
+        case .wander: "Wander"
         case .random: "Random"
+        }
+    }
+
+    /// Plain words for the tooltip — English.
+    public var summary: String {
+        switch self {
+        case .up: "From the lowest note to the highest"
+        case .down: "From the highest note to the lowest"
+        case .upDown: "Up and back down"
+        case .downUp: "Down and back up"
+        case .zigzag: "Two notes up, one back"
+        case .zigzagDown: "Two notes down, one back"
+        case .outsideIn: "The lowest, the highest, the second lowest and so on, to the middle"
+        case .insideOut: "From the middle to the lowest and the highest"
+        case .lowBetween: "The lowest note comes back after every other one"
+        case .highBetween: "The highest note comes back after every other one"
+        case .shuffled: "One order by chance, over and over"
+        case .wander: "A step up or down each time, by chance"
+        case .random: "Any other note each time"
         }
     }
 }
@@ -173,6 +230,17 @@ public enum SequenceArpeggio {
             return result
         }
 
+        if direction == .wander {
+            var place = 0
+            return (0 ..< count).map { step in
+                if step > 0, ladder.count > 1 {
+                    let isUp = place == 0 || place < ladder.count - 1 && Bool.random(using: &generator)
+                    place += isUp ? 1 : -1
+                }
+                return ladder[place]
+            }
+        }
+
         // Turning points are played once: up-down is c e g e, not c e g g e c.
         let inner = ladder.count > 2 ? Array(ladder.dropFirst().dropLast()) : []
         let cycle: [Int] = switch direction {
@@ -180,8 +248,25 @@ public enum SequenceArpeggio {
         case .down: ladder.reversed()
         case .upDown: ladder + inner.reversed()
         case .downUp: ladder.reversed() + inner
-        case .random: ladder
+        case .zigzag: zigzag(ladder)
+        case .zigzagDown: zigzag(ladder.reversed())
+        case .outsideIn: outsideIn(ladder)
+        case .insideOut: outsideIn(ladder).reversed()
+        case .lowBetween: ladder.count < 2 ? ladder : ladder.dropFirst().flatMap { [ladder[0], $0] }
+        case .highBetween: ladder.count < 2 ? ladder : ladder.dropLast().flatMap { [$0, ladder[ladder.count - 1]] }
+        case .shuffled: ladder.shuffled(using: &generator)
+        case .wander, .random: ladder
         }
         return (0 ..< count).map { cycle[$0 % cycle.count] }
+    }
+
+    /// 1 3 2 4 3 5 and so on.
+    private static func zigzag(_ notes: [Int]) -> [Int] {
+        notes.count < 3 ? notes : [notes[0]] + (2 ..< notes.count).flatMap { [notes[$0], notes[$0 - 1]] }
+    }
+
+    /// 1 5 2 4 3.
+    private static func outsideIn(_ notes: [Int]) -> [Int] {
+        notes.indices.map { $0 % 2 == 0 ? notes[$0 / 2] : notes[notes.count - 1 - $0 / 2] }
     }
 }

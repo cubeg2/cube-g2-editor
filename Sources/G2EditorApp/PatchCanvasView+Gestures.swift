@@ -14,7 +14,9 @@ extension PatchCanvasView {
                 let curLP = CGPoint(x: g.location.x / zoom, y: g.location.y / zoom)
 
                 // ── Inicjalizacja celu na pierwszym evencie ──────────────────
-                if connectorDrag == nil && repatchDrag == nil && dragTarget == nil && moduleDrag == nil && rubberBandStart == nil {
+                if connectorDrag == nil && repatchDrag == nil && dragTarget == nil && moduleDrag == nil
+                    && rubberBandStart == nil && stepPaint == nil && controlPressStart == nil
+                {
                     onCanvasPress?()
                     let shiftHeld = NSEvent.modifierFlags.contains(.shift)
                     if let conn = findConnector(at: startLP) {
@@ -64,6 +66,11 @@ extension PatchCanvasView {
                         activeModuleID = hit.moduleID
                         // Cały ruch gałki = jeden wpis undo (patrz PatchState.beginParameterGesture)
                         onParameterGestureBegan?()
+                    } else if !shiftHeld, let step = findStepButton(at: startLP) {
+                        stepPaintBegin(step, at: startLP)
+                    } else if isModuleControl(at: startLP) {
+                        // Przycisk modułu: przeciąganie z niego nie przesuwa modułu.
+                        controlPressStart = startLP
                     } else if let hit = findModuleBody(at: startLP) {
                         let extras: [(id: Int, startColumn: Int, startRow: Int)]
                         if selectedModuleIDs.contains(hit.moduleID) {
@@ -103,6 +110,10 @@ extension PatchCanvasView {
                 if repatchDrag != nil { repatchDrag?.tipPt = curLP
                     return
                 }
+                if stepPaint != nil { stepPaintContinue(to: curLP)
+                    return
+                }
+                if controlPressStart != nil { return }
 
                 // ── Module drag ──────────────────────────────────────────────
                 if let drag = moduleDrag {
@@ -155,8 +166,10 @@ extension PatchCanvasView {
                 onParameterChange?(target.moduleID, target.paramIndex, newValue)
             }
             .onEnded { g in
-                defer { if dragTarget != nil { onParameterGestureEnded?() }
+                defer { if dragTarget != nil || stepPaint != nil { onParameterGestureEnded?() }
                     if repatchDrag != nil { onStructureGestureEnded?() }
+                    stepPaint = nil
+                    controlPressStart = nil
                     connectorDrag = nil
                     repatchDrag = nil
                     dragTarget = nil
@@ -167,6 +180,16 @@ extension PatchCanvasView {
                 guard !exportingBlock else { return }
                 let endLP = CGPoint(x: g.location.x / zoom, y: g.location.y / zoom)
                 if placePendingPaste(at: endLP) { return }
+
+                // Klik w przycisk z drobnym drgnięciem myszy: gest przeciągania przejął
+                // mysz, więc tap nie przyjdzie — obsłuż go tutaj jak zwykłe kliknięcie.
+                if let start = controlPressStart {
+                    let moved = hypot(g.location.x - g.startLocation.x, g.location.y - g.startLocation.y)
+                    if moved <= Self.controlClickSlop {
+                        handleButtonTap(at: start, screenPos: g.startLocation)
+                    }
+                    return
+                }
 
                 // Rubber-band → toggle zaznaczenia modułów w prostokącie
                 if let rbStart = rubberBandStart, let rbEnd = rubberBandCurrent {
@@ -199,7 +222,11 @@ extension PatchCanvasView {
                         // Cała grupa naraz i jak wstawiana (#177): róg w środku modułu dociąga
                         // do jego bliższej krawędzi, kolumna rozsuwa się tylko o tyle, ile trzeba.
                         let ids = Set([drag.moduleID] + drag.extraModules.map(\.id))
-                        onMoveModules?(ids, dCol, dRow)
+                        if isDuplicatingDrag {
+                            duplicateModules(ids, offset: (dCol, dRow))
+                        } else {
+                            onMoveModules?(ids, dCol, dRow)
+                        }
                     }
                 }
             }
@@ -376,13 +403,117 @@ extension PatchCanvasView {
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
             for btn in ui.buttonsText where btn.type == "Push" && btn.text != "Clr" && btn.text != "Rnd" {
-                let buttonRect = CGRect(x: rect.minX + btn.xPt,
-                                        y: rect.minY + rndClkADiceYPt(module: module, btn: btn, ui: ui),
-                                        width: max(btn.widthPt, 6),
-                                        height: buttonTextHeight(module: module, button: btn))
-                if buttonRect.contains(point) { return (module.id, btn.codeRef) }
+                if buttonTextRect(btn, module: module, ui: ui, in: rect).contains(point) {
+                    return (module.id, btn.codeRef)
+                }
             }
         }
         return nil
+    }
+
+    // MARK: - Przyciski modułu nie przesuwają modułu
+
+    /// Ruch myszy (w punktach ekranu), poniżej którego przeciąganie z przycisku liczy się
+    /// jeszcze jako kliknięcie.
+    static let controlClickSlop: CGFloat = 6
+
+    /// Czy pod punktem jest cokolwiek klikalnego w module: przyciski, ▲/▼, +/-, Push,
+    /// reset gałki albo ikona zamiany modułu. Przeciąganie zaczęte na nich nie przesuwa
+    /// modułu (decyzja użytkownika 2026-12-21).
+    func isModuleControl(at point: CGPoint) -> Bool {
+        if handleButtonTap(at: point, apply: false) { return true }
+        if findIncDecButton(at: point) != nil || findPushButton(at: point) != nil { return true }
+        if findKnobResetButton(at: point) != nil { return true }
+        return modules.contains { module in
+            guard module.typeID != 126,
+                  ModuleReplacementDatabase.candidates(for: module.typeID).count > 1
+            else { return false }
+            let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
+                                              rowOffset: rowOffset, allModules: modules)
+            return PatchLayout.replacementIconRect(in: rect).contains(point)
+        }
+    }
+
+    // MARK: - Przeciąganie po krokach sekwencera
+
+    /// Przeciąganie po rzędzie kroków (przyciski bez napisu, np. Gate w SeqLev, T/G
+    /// w SeqEvent): pierwszy krok przełącza się, a każdy kolejny, nad którym przejedzie
+    /// mysz, dostaje tę samą wartość. Cały ruch to jeden wpis undo.
+    struct StepPaintState {
+        let moduleID: Int
+        /// `yPt` rzędu w module — maluje się tylko w tym rzędzie.
+        let rowY: CGFloat
+        let value: Int
+        var lastPoint: CGPoint
+        var painted: Set<Int>
+    }
+
+    struct StepButtonHit {
+        let module: G2Module
+        let button: BVButtonText
+    }
+
+    /// Krok sekwencera: przycisk tekstowy bez napisu, który się przełącza (nie Push).
+    private static func isStepButton(_ btn: BVButtonText) -> Bool {
+        btn.text.isEmpty && btn.type != "Push"
+    }
+
+    func findStepButton(at point: CGPoint) -> StepButtonHit? {
+        let ro = rowOffset
+        let mods = modules
+        for module in mods {
+            guard let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID) else { continue }
+            let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
+                                              rowOffset: ro, allModules: mods)
+            guard rect.contains(point) else { continue }
+            for btn in ui.buttonsText where Self.isStepButton(btn) {
+                if buttonTextRect(btn, module: module, ui: ui, in: rect).contains(point) {
+                    return StepButtonHit(module: module, button: btn)
+                }
+            }
+        }
+        return nil
+    }
+
+    func stepPaintBegin(_ hit: StepButtonHit, at point: CGPoint) {
+        let codeRef = hit.button.codeRef
+        let current = codeRef < hit.module.parameters.count ? hit.module.parameters[codeRef] : 0
+        let value = current == 0 ? 1 : 0
+        onParameterGestureBegan?()
+        onParameterChange?(hit.module.id, codeRef, value)
+        activeModuleID = hit.module.id
+        stepPaint = StepPaintState(moduleID: hit.module.id, rowY: hit.button.yPt, value: value,
+                                   lastPoint: point, painted: [codeRef])
+    }
+
+    /// Maluje każdy krok rzędu, który przeciął odcinek od poprzedniej pozycji myszy —
+    /// szybki ruch nie przeskakuje kroków.
+    func stepPaintContinue(to point: CGPoint) {
+        guard var paint = stepPaint,
+              let module = modules.first(where: { $0.id == paint.moduleID }),
+              let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID)
+        else { return }
+        let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
+                                          rowOffset: rowOffset, allModules: modules)
+        let from = paint.lastPoint
+        let sweep = CGRect(x: min(from.x, point.x), y: min(from.y, point.y),
+                           width: abs(point.x - from.x), height: abs(point.y - from.y))
+            // Ruch czysto poziomy dałby prostokąt zerowej wysokości, a pusty
+            // prostokąt niczego nie przecina.
+            .insetBy(dx: -0.5, dy: -0.5)
+        for btn in ui.buttonsText where Self.isStepButton(btn) && abs(btn.yPt - paint.rowY) < 1 {
+            guard !paint.painted.contains(btn.codeRef) else { continue }
+            // Pionowo z zapasem wysokości przycisku — ręka nie prowadzi myszy idealnie po rzędzie.
+            let target = buttonTextRect(btn, module: module, ui: ui, in: rect)
+            let zone = target.insetBy(dx: 0, dy: -target.height)
+            guard zone.intersects(sweep) || zone.contains(point) else { continue }
+            paint.painted.insert(btn.codeRef)
+            let current = btn.codeRef < module.parameters.count ? module.parameters[btn.codeRef] : 0
+            if current != paint.value {
+                onParameterChange?(module.id, btn.codeRef, paint.value)
+            }
+        }
+        paint.lastPoint = point
+        stepPaint = paint
     }
 }

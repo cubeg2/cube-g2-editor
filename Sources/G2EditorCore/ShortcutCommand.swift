@@ -92,6 +92,8 @@ public extension ShortcutCommand {
     static let savePerformance = Self("file.savePerformance", .file, "Save Performance")
     static let savePerformanceAs = Self("file.savePerformanceAs", .file, "Save Performance As")
 
+    static let duplicateModules = Self("edit.duplicate", .edit, "Duplicate Modules", KeyStroke("d", .command))
+    static let findInPatch = Self("edit.findInPatch", .edit, "Find in Patch", KeyStroke("f", .command))
     static let saveSelectionAsBlock = Self("edit.saveSelectionAsBlock", .edit, "Save Selection as Block")
 
     static let zoomIn = Self("view.zoomIn", .view, "Zoom In", KeyStroke("=", .command))
@@ -102,6 +104,7 @@ public extension ShortcutCommand {
     static let patchesPanel = Self("view.patches", .view, "Patches", KeyStroke("2", [.option, .command]))
     static let extendedToolbar = Self("view.extendedToolbar", .view, "Extended Toolbar",
                                       KeyStroke("t", .command))
+    static let octaveButtons = Self("view.octaveButtons", .view, "Octave Buttons")
     static let raisedButtons = Self("view.raisedButtons", .view, "3D Buttons and Screens")
     static let layoutSingleBar = Self("view.layoutSingleBar", .view, "Slot Layout: Single Bar",
                                       KeyStroke("s", [.option, .command]))
@@ -115,7 +118,8 @@ public extension ShortcutCommand {
     static let deleteUnusedModules = Self("patch.deleteUnused", .patch, "Delete Unused Modules")
     static let sequenceEditor = Self("patch.sequenceEditor", .patch, "Sequence Editor",
                                      KeyStroke("e", [.option, .command]))
-    static let sendToSlot = Self("patch.sendToSlot", .patch, "Send to G2 Slot", KeyStroke("d", .command))
+    static let sendToSlot = Self("patch.sendToSlot", .patch, "Send to G2 Slot",
+                                 KeyStroke("d", [.shift, .command]))
 
     static let performanceSettings = Self("performance.settings", .performance, "Performance Settings",
                                           KeyStroke("r", .command))
@@ -139,6 +143,9 @@ public extension ShortcutCommand {
                                      KeyStroke("5", [.option, .command]))
     static let parameterOverview = Self("tools.parameterOverview", .tools, "Parameter Overview",
                                         KeyStroke("7", [.option, .command]))
+    static let morphsWindow = Self("tools.morphs", .tools, "Morphs", KeyStroke("g", [.option, .command]))
+    static let levelsWindow = Self("tools.levels", .tools, "Levels", KeyStroke("l", [.option, .command]))
+    static let handControl = Self("tools.handControl", .tools, "Hand Control")
     static let patchAdjuster = Self("tools.patchAdjuster", .tools, "Patch Adjuster",
                                     KeyStroke("8", [.option, .command]))
     static let mutatorWindow = Self("tools.mutator", .tools, "Patch Mutator", KeyStroke("6", [.option, .command]))
@@ -164,6 +171,7 @@ public extension ShortcutCommand {
     static let viewVoice = Self("canvas.viewVoice", .canvas, "View Voice Area", KeyStroke("v"))
     static let viewFX = Self("canvas.viewFX", .canvas, "View FX Area", KeyStroke("f"))
     static let masterClock = Self("canvas.masterClock", .canvas, "Start or Stop Master Clock", KeyStroke("r"))
+    static let addModule = Self("canvas.addModule", .canvas, "Add Module", KeyStroke("m"))
     static let shakeCables = Self("canvas.shakeCables", .canvas, "Shake Cables", KeyStroke("s"))
     static let showValues = Self("canvas.showValues", .canvas, "Show Parameter Values", KeyStroke("f5"))
     static let showMorphGroups = Self("canvas.showMorphGroups", .canvas, "Show Morph Groups", KeyStroke("f6"))
@@ -188,7 +196,7 @@ public extension ShortcutCommand {
     static let mutatorRandomize = Self("mutator.randomize", .mutator, "Randomize", KeyStroke("n"))
     static let mutatorInterpolate = Self("mutator.interpolate", .mutator, "Interpolate", KeyStroke("i"))
     static let mutatorCross = Self("mutator.cross", .mutator, "Cross", KeyStroke("x"))
-    static let mutatorStore = Self("mutator.store", .mutator, "Store", KeyStroke("s"))
+    static let mutatorStore = Self("mutator.store", .mutator, "Save Temporary", KeyStroke("s"))
 }
 
 // MARK: - The list
@@ -197,16 +205,16 @@ public extension ShortcutCommand {
     static let all: [ShortcutCommand] = [
         [newPatch, openPatch, insertPatchFile, save, saveAs, newPerformance, loadPerformance,
          savePerformance, savePerformanceAs],
-        [saveSelectionAsBlock],
+        [duplicateModules, findInPatch, saveSelectionAsBlock],
         [zoomIn, zoomOut, actualSize, zoomToFit, modulesPanel, patchesPanel, extendedToolbar,
-         raisedButtons, layoutSingleBar, layoutWindows, showAllCables, hideAllCables],
+         octaveButtons, raisedButtons, layoutSingleBar, layoutWindows, showAllCables, hideAllCables],
         [patchSettings, patchNotes, deleteUnusedModules, sequenceEditor, sendToSlot],
         slots, variations,
-        [viewVoice, viewFX, masterClock, shakeCables, showValues, showMorphGroups, showKnobs, showMidi],
+        [viewVoice, viewFX, addModule, masterClock, shakeCables, showValues, showMorphGroups, showKnobs, showMidi],
         [performanceSettings, performanceMode, menuSlotA, menuSlotB, menuSlotC, menuSlotD],
         [synthSettings, getActiveSlot, saveInSynth, downloadBanks, uploadBanks, controllerSnapshot, dumpOne],
-        [deassignAllMidi, parameterPages, parameterOverview, patchAdjuster, mutatorWindow, virtualKeyboard,
-         colors, spectrum, xyPlot, dspLoad],
+        [deassignAllMidi, parameterPages, parameterOverview, morphsWindow, levelsWindow, patchAdjuster, mutatorWindow,
+         virtualKeyboard, colors, spectrum, xyPlot, dspLoad, handControl],
         [previousPatch, nextPatch],
         mutatorBoxes,
         [mutatorToMother, mutatorToFather, mutatorMutateFocused, mutatorMutate, mutatorRandomize,
@@ -248,7 +256,9 @@ public struct FixedShortcut: Hashable, Identifiable, Sendable {
         Self(.canvas, "Show All Variation Differences", "hold ⌥"),
         Self(.canvas, "Move the View", "Space + drag"),
         Self(.canvas, "Zoom", "⌘ + scroll"),
+        Self(.canvas, "Duplicate Modules with the Mouse", "⌥ + drag a module"),
         Self(.canvas, "Fine Adjust", "⇧ + drag"),
+        Self(.canvas, "Same Value in All Selected Modules of a Type", "⌘ + drag a knob  or  ⌘↑ ⌘↓"),
         Self(.canvas, "Set a Morph Range with the Mouse", "⌥ + drag a knob"),
         Self(.canvas, "Assign a Knob to the Focused Morph", "⌃ + click"),
         Self(.canvas, "Add to the Selection", "⇧ + click"),

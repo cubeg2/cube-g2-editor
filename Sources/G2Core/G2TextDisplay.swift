@@ -174,38 +174,43 @@ private let glideTime: [Double] = [
     15800, 16800, 17500, 18300, 19200, 20200, 21200, 22400,
 ]
 
-// MARK: - Tablica czasów Glide dla Shape:Lin (zmierzona empirycznie)
+// MARK: - Glide
 
-/// Glide Shape:Lin NIE ma tabeli w źródle referencyjnym (reimplementacja Bruno Verhue
-/// nigdy nie rozróżnia Log/Lin przy formatowaniu Time — potwierdzona luka, bug #18
-/// w Docs/context/bug-history.md). Punkty kotwiczące zmierzone przez użytkownika na
-/// oryginalnym oprogramowaniu Clavia (WINE), ta sama pozycja gałki, Log↔Lin:
-///   index 0   → Log≈0.2m    Lin≈0.2m/oct  (nierozróżnialne przy tej precyzji)
-///   index 43  → Log=84m     Lin=79m/oct
-///   index 64  → Log=511m    Lin=480m/oct
-///   index 79  → Log=1.5s    Lin=1.4s/oct
-///   index 96  → Log=4.4s    Lin=4.1s/oct
-///   index 110 → Log=9.5s    Lin=9.1s/oct
-///   index 127 → Log=22.4s   Lin=23.5s/oct
-/// Interpolacja liniowa między kotwicami — dokładna wartość między nimi nieznana,
-/// ale to najlepsze dostępne przybliżenie bez wymyślonego wzoru.
-private let glideTimeLinAnchors: [(idx: Int, ms: Double)] = [
-    (0, 0.2), (43, 79), (64, 480), (79, 1400), (96, 4100), (110, 9100), (127, 23500),
+/// Przyrost Glide w trybie Lin na takt sterowania, dla pozycji gałki 0…127 — tabela oryginalnego
+/// edytora. Zgodna ze zrzutami z oryginału na pozycjach 0, 43, 64, 79, 96, 110 i 127.
+private let glideLinearStep: [Double] = [
+    699_050, 574_209, 473_895, 392_870, 327_100, 273_460, 229_515, 193_356,
+    163_481, 138_699, 118_064, 100_819, 86357, 74187, 63912, 55211,
+    47820, 41524, 36145, 31537, 27580, 24172, 21231, 18687,
+    16480, 14562, 12892, 11434, 10159, 9042, 8061, 7198,
+    6438, 5766, 5173, 4647, 4181, 3767, 3398, 3069,
+    2776, 2514, 2279, 2069, 1880, 1711, 1558, 1421,
+    1297, 1185, 1084, 992, 909, 834, 766, 704,
+    647, 596, 549, 506, 467, 431, 399, 369,
+    341, 316, 293, 272, 252, 234, 218, 203,
+    189, 176, 164, 153, 142, 133, 124, 116,
+    108, 101, 95, 89, 83, 78, 73, 69,
+    65, 61, 57, 54, 50, 47, 45, 42,
+    40, 37, 35, 33, 31, 30, 28, 26,
+    25, 24, 22, 21, 20, 19, 18, 17,
+    16, 15, 14, 14, 13, 12, 12, 11,
+    10, 10, 9, 9, 8, 8, 8, 7,
 ]
 
-private func glideTimeLin(_ index: Int) -> Double {
-    let v = max(0, min(127, index))
-    let anchors = glideTimeLinAnchors
-    if v <= anchors[0].idx { return anchors[0].ms }
-    if v >= anchors[anchors.count - 1].idx { return anchors[anchors.count - 1].ms }
-    for i in 0 ..< anchors.count - 1 {
-        let a = anchors[i], b = anchors[i + 1]
-        if v >= a.idx, v <= b.idx {
-            let t = Double(v - a.idx) / Double(b.idx - a.idx)
-            return a.ms + t * (b.ms - a.ms)
-        }
-    }
-    return anchors[anchors.count - 1].ms
+/// Czas Glide tak, jak pisze go oryginalny edytor: Log do 1% celu, Lin na oktawę.
+private func g2GlideTime(value: Int, linear: Bool) -> String {
+    let index = max(0, min(127, value))
+    guard linear else { return g2ShortTime(glideTime[index]) }
+    let milliseconds = 245_760_000 / (glideLinearStep[index] * 1500)
+    // Od 10 s oryginał dodaje 50 ms przed zaokrągleniem; tabela Log ma to już w sobie.
+    return g2ShortTime(milliseconds < 10000 ? milliseconds : milliseconds + 50) + "/oct"
+}
+
+/// Krótki zapis czasu: „1.4m”, „79m”, „1.5s”.
+private func g2ShortTime(_ milliseconds: Double) -> String {
+    if milliseconds < 10 { return String(format: "%.1fm", milliseconds) }
+    if milliseconds < 999.5 { return String(format: "%.0fm", milliseconds) }
+    return String(format: "%.1fs", milliseconds / 1000)
 }
 
 // MARK: - Publiczne accessory do tablic
@@ -1413,7 +1418,30 @@ public func g2ModeLabel(modeName: String, value: Int) -> String? {
     }
 }
 
-/// Oblicza string do wyświetlenia w TextField.
+/// Wartości, z których wyświetlacz składa swój napis: parametry i tryby modułu
+/// czytane przez listę zależności pola.
+private struct G2FieldValues {
+    let deps: [Int]
+    let params: [Int]
+    let modes: [Int]
+    /// InfoFunc gałki, której wartość pokazuje pole (dla Text Func 0).
+    let knobInfoFunc: Int
+
+    /// Wartość `i`-tej zależności; zero, gdy jej nie ma.
+    func value(_ i: Int) -> Int {
+        guard i < deps.count else { return 0 }
+        let idx = deps[i]
+        // idx < 0: jest to referencja do modes[] (kodowanie: -n-1 = modes[n])
+        if idx < 0 {
+            let modeIdx = -idx - 1
+            return modeIdx < modes.count ? modes[modeIdx] : 0
+        }
+        return idx < params.count ? params[idx] : 0
+    }
+}
+
+/// Oblicza string do wyświetlenia w TextField. Rodzaje napisów są niżej, po jednej funkcji
+/// na grupę: numery i delegacje, poziomy, częstotliwości, czasy.
 ///
 /// - textFunc:    wartość "Text Func:" z .txt
 /// - deps:        indeksy do params[] (int ≥ 0) lub do modes[] (int < 0, kodowanie: -n-1 = modes[n])
@@ -1427,49 +1455,98 @@ public func g2TextFunction(
     modes: [Int] = [],
     knobInfoFunc: Int
 ) -> String {
-    func depVal(_ i: Int) -> Int {
-        guard i < deps.count else { return 0 }
-        let idx = deps[i]
-        // idx < 0: jest to referencja do modes[] (kodowanie: -n-1 = modes[n])
-        if idx < 0 {
-            let modeIdx = -idx - 1
-            return modeIdx < modes.count ? modes[modeIdx] : 0
-        }
-        return idx < params.count ? params[idx] : 0
-    }
+    let field = G2FieldValues(deps: deps, params: params, modes: modes, knobInfoFunc: knobInfoFunc)
+    return g2NumberFieldText(textFunc, field)
+        ?? g2LevelFieldText(textFunc, field)
+        ?? g2FrequencyFieldText(textFunc, field)
+        ?? g2TimeFieldText(textFunc, field)
+        ?? "\(field.value(0))"
+}
 
-    let v = depVal(0)
-
+/// Numery, kanały i kontrolery MIDI oraz pola, które pokazują napis swojej gałki.
+private func g2NumberFieldText(_ textFunc: Int, _ field: G2FieldValues) -> String? {
+    let v = field.value(0)
     switch textFunc {
     // ── 0: delegacja do InfoFunction knoba (kurs/fine/att/dec/rel etc.) ──────
     case 0:
-        return g2InfoFunction(knobInfoFunc, val: v)
+        return g2InfoFunction(field.knobInfoFunc, val: v)
 
     // ── 2: SeqLen / DlyClk — indeks+1 (MIDI 0 = "1", 15 = "16") ─────────────
     case 2:
         return "\(v + 1)"
 
-    // ── 13: Filter freq Nord (alias InfoFunc 13) ─────────────────────────────
-    case 13:
-        return g2InfoFunction(13, val: v)
-
-    // ── 60: Osc freq — kurs(deps[0]) fine(deps[1]) mode(deps[2]) ─────────────
-    case 60:
-        let course = depVal(0)
-        let fine = depVal(1)
-        let mode = depVal(2)
-        return g2FreqDispValue(mode: mode, course: course, fine: fine)
-
-    // ── 96: Constant/LevAdd — zależne od BiP/Uni ─────────────────────────────
-    case 96:
-        if depVal(1) == 0 {
-            return "\(v == 127 ? 64 : v - 64)"
-        }
-        return String(format: "%.1f", v == 127 ? 64.0 : Double(v) / 2.0)
-
     // ── 99–101: Switch selectors (×4 scaling) ────────────────────────────────
     case 99, 100, 101:
         return "\(v * 4)"
+
+    // ── 109: MIDI channel ────────────────────────────────────────────────────
+    // ── 109: kanał MIDI wejściowy (CtrlRcv, NoteRcv, NoteZone RcvCh) ─────────
+    // PatchMIDIInChannel w oryginale to tabela **18** pozycji
+    // (`Table(…, 0x12, …)`), tak jak `PatchMIDIOutChannel` ma 21 (`0x15`).
+    // Numeracja zaczyna się od zera = kanał 1, potem „This" i „Keyb" —
+    // identycznie jak w definicjach g2ools dla MidiCh_16/17/20.
+    // Wcześniejsze „Any" dla zera nie występuje w oryginale w ogóle (nie ma
+    // takiego napisu w tablicy stringów Clavii) i przesuwało całą numerację o 1.
+    case 109:
+        switch v {
+        case 0 ... 15: return "\(v + 1)"
+        case 16: return "This"
+        default: return "Keyb"
+        }
+
+    // ── 17/27/39: delegacje do sprawdzonych InfoFunction ─────────────────────
+    case 17:
+        return g2InfoFunction(17, val: v)
+
+    case 27:
+        return g2InfoFunction(126, val: v)
+
+    case 39:
+        return g2InfoFunction(39, val: v)
+
+    // ── 179: MIDIValue — surowa liczba ───────────────────────────────────────
+    // W oryginale MIDIValue to jedno wywołanie `IntToStr(value)`.
+    // Nazwę nuty daje osobny `TextFunc 13` (Semitone). Wcześniej 179
+    // renderowało nutę, przez co „Vel" w NoteSend pokazywało E6 zamiast 100,
+    // a „Ctrl"/„Value" w CtrlSend i Automate — nazwy nut zamiast numerów MIDI.
+    // Operator i DXRouter miały z tego powodu własne obejścia; są już zbędne.
+    case 179:
+        return "\(v)"
+
+    // ── 108: MIDI destination ───────────────────────────────────────────────
+    case 108:
+        return g2InfoFunction(108, val: v)
+
+    // ── 166/173: delegacje do sprawdzonych InfoFunction ──────────────────────
+    case 166:
+        return g2InfoFunction(166, val: v)
+
+    case 173:
+        return g2InfoFunction(173, val: v)
+
+    default:
+        return nil
+    }
+}
+
+/// Krok SeqVal jak w oryginalnym edytorze: BiP −64…64 bez plusa, Uni 0…64 co pół, gdzie
+/// kropka na końcu znaczy połówkę („16.” = 16,5). Ostatnia pozycja to w obu trybach 64.
+public func g2SeqValText(_ value: Int, bipolar: Bool) -> String {
+    if value == 127 { return "64" }
+    if bipolar { return "\(value - 64)" }
+    return "\(value / 2)" + (value.isMultiple(of: 2) ? "" : ".")
+}
+
+/// Poziomy, wzmocnienie i wartości sekwencera, przestrojenie w półtonach.
+private func g2LevelFieldText(_ textFunc: Int, _ field: G2FieldValues) -> String? {
+    let v = field.value(0)
+    switch textFunc {
+    // ── 96: Constant/LevAdd — zależne od BiP/Uni ─────────────────────────────
+    case 96:
+        if field.value(1) == 0 {
+            return "\(v == 127 ? 64 : v - 64)"
+        }
+        return String(format: "%.1f", v == 127 ? 64.0 : Double(v) / 2.0)
 
     // ── 102: poziom miksera — value(deps[0]) tryb Exp/Lin/dB(deps[1]) ────────
     // Źródło: dBLin w oryginalnym edytorze (GetDualDependencyTextFunction,
@@ -1477,13 +1554,60 @@ public func g2TextFunction(
     // przełącznika „Exp,Lin,dB" (InfoFunc:169) przestawia CAŁY odczyt na decybele;
     // Exp i Lin pokazują ten sam procent 0–100.
     case 102:
-        return depVal(1) == 2 ? g2MixerDecibels(v) : g2InfoFunction(0, val: v)
+        return field.value(1) == 2 ? g2MixerDecibels(v) : g2InfoFunction(0, val: v)
+
+    // ── 133: SeqVal bipolar/unipolar ─────────────────────────────────────────
+    case 133:
+        return g2SeqValText(v, bipolar: field.value(1) == 0)
+
+    // ── 137: Env Sustain (może zależeć od LevelShift mode) ───────────────────
+    case 137:
+        // Ostatnia pozycja to 64 w obu trybach, dwubiegunowo bez plusa — jak w oryginalnym edytorze.
+        if field.value(1) >= 4 { return "\(v == 127 ? 64 : v - 64)" } // bipolar (mode 4/5)
+        return String(format: "%.1f", v == 127 ? 64.0 : Double(v) / 2.0) // unipolar (mode 0-3)
+
+    // ── 147: LevAmp Gain — Lin jako mnożnik, dB jako poziom ───────────────────
+    case 147:
+        let db = levAmpDb[v]
+        if field.value(1) == 0 {
+            if v == 0 { return "x0.00" }
+            let gain = v == 127 ? 4.0 : pow(10.0, db / 20.0)
+            return String(format: "x%.2f", gain)
+        }
+        return db.isInfinite ? "-oo" : String(format: "%.1f", db)
+
+    case 201:
+        // PShift: półtony (Semi, krok 0,25) i centy Fine — oryginał
+        // PitchShift: "%+2.1f %+4.0f", (semi-64)*0.25 i (fine-64)*50/64
+        // (stałe jak w oryginalnym edytorze; BVerhue pokazuje to samo, tylko ucina centy).
+        // Do 2026-09-27 ekran pomijał Fine — kręcenie nim niczego nie zmieniało.
+        return String(format: "%+2.1f %+4.0f", Double(v - 64) * 0.25, Double(field.value(1) - 64) * 50 / 64)
+
+    default:
+        return nil
+    }
+}
+
+/// Częstotliwości i tempo.
+private func g2FrequencyFieldText(_ textFunc: Int, _ field: G2FieldValues) -> String? {
+    let v = field.value(0)
+    switch textFunc {
+    // ── 13: Filter freq Nord (alias InfoFunc 13) ─────────────────────────────
+    case 13:
+        return g2InfoFunction(13, val: v)
+
+    // ── 60: Osc freq — kurs(deps[0]) fine(deps[1]) mode(deps[2]) ─────────────
+    case 60:
+        let course = field.value(0)
+        let fine = field.value(1)
+        let mode = field.value(2)
+        return g2FreqDispValue(mode: mode, course: course, fine: fine)
 
     // ── 103: LFO freq — value(deps[0]) mode(deps[1]) ─────────────────────────
     // Źródło: g2_file.pas case 103 + G2BPM/G2FloatToStr z g2_types.pas
     // mode: 0=Rate Sub, 1=Rate Lo, 2=Rate Hi, 3=BPM, 4=Clk
     case 103:
-        let mode = depVal(1)
+        let mode = field.value(1)
         switch mode {
         case 0: // Rate Sub — zawsze w sekundach
             return g2FloatToStr(699.0 / Double(v + 1), 4) + "s"
@@ -1501,148 +1625,73 @@ public func g2TextFunction(
             return g2LFOClockStr(v)
         }
 
-    // ── 107: Reverb time ─────────────────────────────────────────────────────
-    case 107:
-        let range = depVal(1)
-        let mult: Double = [3.0, 6.0, 9.0, 12.0][min(range, 3)]
-        let t = mult / 127.0 * Double(v)
-        return g2Time(t)
-
-    // ── 109: MIDI channel ────────────────────────────────────────────────────
-    // ── 109: kanał MIDI wejściowy (CtrlRcv, NoteRcv, NoteZone RcvCh) ─────────
-    // PatchMIDIInChannel w oryginale to tabela **18** pozycji
-    // (`Table(…, 0x12, …)`), tak jak `PatchMIDIOutChannel` ma 21 (`0x15`).
-    // Numeracja zaczyna się od zera = kanał 1, potem „This" i „Keyb" —
-    // identycznie jak w definicjach g2ools dla MidiCh_16/17/20.
-    // Wcześniejsze „Any" dla zera nie występuje w oryginale w ogóle (nie ma
-    // takiego napisu w tablicy stringów Clavii) i przesuwało całą numerację o 1.
-    case 109:
-        switch v {
-        case 0 ... 15: return "\(v + 1)"
-        case 16: return "This"
-        default: return "Keyb"
-        }
-
-    // ── 133: SeqVal bipolar/unipolar ─────────────────────────────────────────
-    case 133:
-        let polar = depVal(1)
-        if polar == 0 { return g2Signed(v - 64) } // bipolar
-        return "\(v)" // unipolar
-
-    // ── 137: Env Sustain (może zależeć od LevelShift mode) ───────────────────
-    case 137:
-        let lsMode = depVal(1)
-        if lsMode >= 4 { return g2Signed(v - 64) } // bipolar (mode 4/5)
-        return String(format: "%.1f", Double(v) / 2.0) // unipolar (mode 0-3)
-
-    // ── 17/27/39: delegacje do sprawdzonych InfoFunction ─────────────────────
-    case 17:
-        return g2InfoFunction(17, val: v)
-
-    case 27:
-        return g2InfoFunction(126, val: v)
-
-    case 39:
-        return g2InfoFunction(39, val: v)
-
-    // ── 140: DelayQuad — czas lub synchronizacja zegara ──────────────────────
-    case 140:
-        return depVal(1) == 0 ? g2DelayStaticTime(value: v, range: depVal(2)) : g2DelayClockSync(v)
-
-    // ── 141: DlySingleA/B i DelayDual — czas zależny od 7-pozycyjnego Range ─
-    case 141:
-        return g2DelayStaticTime(value: v, range: depVal(1))
-
-    // ── 145: DlyEight — liniowe zakresy 0.66–338 ms ──────────────────────────
-    case 145:
-        return g2DelayEightTime(value: v, range: depVal(1))
-
-    // ── 146: DlyStereo — czas lub synchronizacja zegara ──────────────────────
-    case 146:
-        return depVal(1) == 0 ? g2DelayStereoTime(value: v, range: depVal(2)) : g2DelayClockSync(v)
-
-    // ── 147: LevAmp Gain — Lin jako mnożnik, dB jako poziom ───────────────────
-    case 147:
-        let db = levAmpDb[v]
-        if depVal(1) == 0 {
-            if v == 0 { return "x0.00" }
-            let gain = v == 127 ? 4.0 : pow(10.0, db / 20.0)
-            return String(format: "x%.2f", gain)
-        }
-        return db.isInfinite ? "-oo" : String(format: "%.1f", db)
-
-    // ── 179: MIDIValue — surowa liczba ───────────────────────────────────────
-    // W oryginale MIDIValue to jedno wywołanie `IntToStr(value)`.
-    // Nazwę nuty daje osobny `TextFunc 13` (Semitone). Wcześniej 179
-    // renderowało nutę, przez co „Vel" w NoteSend pokazywało E6 zamiast 100,
-    // a „Ctrl"/„Value" w CtrlSend i Automate — nazwy nut zamiast numerów MIDI.
-    // Operator i DXRouter miały z tego powodu własne obejścia; są już zbędne.
-    case 179:
-        return "\(v)"
-
-    // ── 143: Dly Time — deps[0]=Time(0-127), deps[1]=TimeClk(0/1), deps[2]=Range mode ──
-    // Deps w .txt: "timeIdx,clkIdx,S0" → S0 kodowane jako -1 (modes[0]=Range)
-    case 143:
-        let timeClk = depVal(1)
-        let range = depVal(2) // modes[0] — DelayRange
-        if timeClk == 1 {
-            return g2DelayClockSync(v)
-        }
-        return g2DelayTime(value: v, range: range)
-
-    // ── 108: MIDI destination ───────────────────────────────────────────────
-    case 108:
-        return g2InfoFunction(108, val: v)
-
     // ── 110: ClkGen Tempo — zależny od aktywności i źródła zegara ────────────
     case 110:
-        if depVal(1) == 0 { return "--" }
-        return depVal(2) == 1 ? "MASTER" : g2BPM(v) + " BPM"
-
-    // ── 122: Logic Pulse/Delay — trzy skale czasu ────────────────────────────
-    case 122:
-        return g2PulseDelayTime(value: v, range: depVal(1))
+        if field.value(1) == 0 { return "--" }
+        return field.value(2) == 1 ? "MASTER" : g2BPM(v) + " BPM"
 
     // ── 142: Frequency Shift — tabelaryczne zakresy Sub/Lo/Hi ────────────────
     case 142:
-        return g2FreqShift(value: v, range: depVal(1))
-
-    // ── 166/173: delegacje do sprawdzonych InfoFunction ──────────────────────
-    case 166:
-        return g2InfoFunction(166, val: v)
-
-    case 173:
-        return g2InfoFunction(173, val: v)
+        return g2FreqShift(value: v, range: field.value(1))
 
     // ── 197/198/201: wyświetlacze operatora i Pitch Shifter ──────────────────
     case 197:
         return g2OperatorBreakPoint(v)
 
     case 198:
-        return g2OperatorFrequency(value: v, detune: depVal(1), mode: depVal(2))
-
-    case 201:
-        // PShift: półtony (Semi, krok 0,25) i centy Fine — oryginał
-        // PitchShift: "%+2.1f %+4.0f", (semi-64)*0.25 i (fine-64)*50/64
-        // (stałe jak w oryginalnym edytorze; BVerhue pokazuje to samo, tylko ucina centy).
-        // Do 2026-09-27 ekran pomijał Fine — kręcenie nim niczego nie zmieniało.
-        return String(format: "%+2.1f %+4.0f", Double(v - 64) * 0.25, Double(depVal(1) - 64) * 50 / 64)
-
-    // ── 217: Glide time — <1000 → "m", inaczej /1000 → "s" ──────────────────
-    // Log: GLIDE_TIME[v] z g2_types.pas (potwierdzone dokładnie zrzutami z oryginału).
-    // Lin: reimplementacja Bruno Verhue nie ma tej tabeli (potwierdzona luka, bug #18) —
-    // używamy `glideTimeLin()`, interpolacji liniowej między 7 zmierzonymi punktami.
-    case 217:
-        let shape = depVal(1)
-        let isLin = shape == 1
-        let t = isLin ? glideTimeLin(v) : glideTime[max(0, min(127, v))]
-        let suffix = isLin ? "/oct" : ""
-        if t < 1000 {
-            return g2FloatToStrFixed(t, 4) + "m" + suffix
-        }
-        return g2FloatToStrFixed(t / 1000, 4) + "s" + suffix
+        return g2OperatorFrequency(value: v, detune: field.value(1), mode: field.value(2))
 
     default:
-        return "\(v)"
+        return nil
+    }
+}
+
+/// Czasy: opóźnienia, pogłos, impulsy, Glide.
+private func g2TimeFieldText(_ textFunc: Int, _ field: G2FieldValues) -> String? {
+    let v = field.value(0)
+    switch textFunc {
+    // ── 107: Reverb time ─────────────────────────────────────────────────────
+    case 107:
+        let range = field.value(1)
+        let mult: Double = [3.0, 6.0, 9.0, 12.0][min(range, 3)]
+        let t = mult / 127.0 * Double(v)
+        return g2Time(t)
+
+    // ── 140: DelayQuad — czas lub synchronizacja zegara ──────────────────────
+    case 140:
+        return field.value(1) == 0 ? g2DelayStaticTime(value: v, range: field.value(2)) : g2DelayClockSync(v)
+
+    // ── 141: DlySingleA/B i DelayDual — czas zależny od 7-pozycyjnego Range ─
+    case 141:
+        return g2DelayStaticTime(value: v, range: field.value(1))
+
+    // ── 145: DlyEight — liniowe zakresy 0.66–338 ms ──────────────────────────
+    case 145:
+        return g2DelayEightTime(value: v, range: field.value(1))
+
+    // ── 146: DlyStereo — czas lub synchronizacja zegara ──────────────────────
+    case 146:
+        return field.value(1) == 0 ? g2DelayStereoTime(value: v, range: field.value(2)) : g2DelayClockSync(v)
+
+    // ── 143: Dly Time — deps[0]=Time(0-127), deps[1]=TimeClk(0/1), deps[2]=Range mode ──
+    // Deps w .txt: "timeIdx,clkIdx,S0" → S0 kodowane jako -1 (modes[0]=Range)
+    case 143:
+        let timeClk = field.value(1)
+        let range = field.value(2) // modes[0] — DelayRange
+        if timeClk == 1 {
+            return g2DelayClockSync(v)
+        }
+        return g2DelayTime(value: v, range: range)
+
+    // ── 122: Logic Pulse/Delay — trzy skale czasu ────────────────────────────
+    case 122:
+        return g2PulseDelayTime(value: v, range: field.value(1))
+
+    // ── 217: Glide time — deps[0]=Time, deps[1]=Shape (0 = Log, 1 = Lin) ─────
+    case 217:
+        return g2GlideTime(value: v, linear: field.value(1) == 1)
+
+    default:
+        return nil
     }
 }

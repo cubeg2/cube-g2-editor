@@ -24,9 +24,8 @@ import SwiftUI
 
 @MainActor
 final class SlotWindows {
-    static let shared = SlotWindows()
-
-    /// Okno główne aplikacji — rejestruje je `EditorWindowSetup` z `RootView`.
+    /// Okno edytora tego Norda (slot A): główne albo własne okno kolejnego Norda.
+    /// Ustawia je `NordSessions`.
     weak var editorWindow: NSWindow? {
         didSet {
             watchEditorKey()
@@ -59,17 +58,18 @@ final class SlotWindows {
     private var dropHints: [ObjectIdentifier: NSWindow] = [:]
 
     /// Wspólna nazwa grupy zakładek — tylko okna z tą samą wpinają się w jeden pas.
-    static let tabbingIdentifier = "g2-slot-windows"
+    /// Każdy Nord ma własną — slot jednego nie może wpaść między sloty drugiego.
+    private let tabbingIdentifier = "g2-slot-windows-\(UUID().uuidString)"
 
-    private init() {
+    init() {
         // `willMove` przychodzi tylko wtedy, gdy okno ciągnie użytkownik — przesunięcia
         // z kodu (spinanie zakładek, `setFrame`) go nie wysyłają.
         NotificationCenter.default.addObserver(
             forName: NSWindow.willMoveNotification, object: nil, queue: .main
-        ) { note in
+        ) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let window = note.object as? NSWindow else { return }
-                SlotWindows.shared.watchDrop(of: window)
+                self?.watchDrop(of: window)
             }
         }
     }
@@ -112,7 +112,7 @@ final class SlotWindows {
             }
             return
         }
-        editor.tabbingIdentifier = Self.tabbingIdentifier
+        editor.tabbingIdentifier = tabbingIdentifier
         var anchor = windows.keys.max().flatMap { windows[$0] } ?? editor
         for slot in wanted where windows[slot] == nil {
             let window = open(slot, context: context, openIntoSlot: openIntoSlot)
@@ -147,16 +147,16 @@ final class SlotWindows {
         let windows = allWindows
         var groups: [NSWindowTabGroup] = []
         for window in windows {
-            tabObservers.append(window.observe(\.tabGroup) { _, _ in
-                MainActor.assumeIsolated { SlotWindows.shared.scheduleTidy() }
+            tabObservers.append(window.observe(\.tabGroup) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.scheduleTidy() }
             })
             if let group = window.tabGroup, !groups.contains(where: { $0 === group }) {
                 groups.append(group)
             }
         }
         for group in groups {
-            tabObservers.append(group.observe(\.windows) { _, _ in
-                MainActor.assumeIsolated { SlotWindows.shared.scheduleTidy() }
+            tabObservers.append(group.observe(\.windows) { [weak self] _, _ in
+                MainActor.assumeIsolated { self?.scheduleTidy() }
             })
         }
     }
@@ -226,9 +226,12 @@ final class SlotWindows {
         // Póki przycisk wciśnięty, strefy upuszczenia są widoczne (`showDropHints`) —
         // ale dopiero gdy okno ruszyło, żeby zwykły klik w pasek tytułu nic nie zapalał.
         let origin = window.frame.origin
-        let timer = Timer(timeInterval: 0.05, repeats: true) { timer in
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                let shared = SlotWindows.shared
+                guard let shared = self else {
+                    timer.invalidate()
+                    return
+                }
                 let point = NSEvent.mouseLocation
                 guard NSEvent.pressedMouseButtons & 1 == 0 else {
                     if window.frame.origin != origin {
@@ -318,20 +321,22 @@ final class SlotWindows {
         return NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
     }
 
-    struct KeyWindowContext {
-        let context: PanelContext
-        let openIntoSlot: Binding<Int?>
-        let selections: CanvasSelectionHub?
+    /// Zaznaczenie kanwy okna slotu — dla menu głównego (`NordSessions.keyWindowContext`).
+    func selections(of window: NSWindow) -> CanvasSelectionHub? {
+        windows.first { $0.value === window }.flatMap { selections[$0.key] }
     }
 
-    /// Stan dla menu głównego, gdy kluczowe jest okno slotu B–D — patrz
-    /// `MainMenuCommands.fallback`. Poza oknami slotów `nil`: tam menu ma swoje wartości.
-    var keyWindowContext: KeyWindowContext? {
-        guard let key = NSApp.keyWindow,
-              let slot = windows.first(where: { $0.value === key })?.key,
-              let context, let openIntoSlot
-        else { return nil }
-        return KeyWindowContext(context: context, openIntoSlot: openIntoSlot, selections: selections[slot])
+    /// Któreś z okien slotów jest kluczowe.
+    var isKey: Bool {
+        windows.values.contains(where: \.isKeyWindow)
+    }
+
+    /// Okno przechodzi do innego Norda albo się zamyka: okna slotów znikają, a ta sesja
+    /// nie trzyma już żadnego okna.
+    func release() {
+        if let context, let openIntoSlot { sync(layout: .single, context: context, openIntoSlot: openIntoSlot) }
+        pendingSync = nil
+        editorWindow = nil
     }
 
     func register(selections hub: CanvasSelectionHub, slot: Int) {
@@ -349,7 +354,7 @@ final class SlotWindows {
     }
 
     private func open(_ slot: Int, context: PanelContext, openIntoSlot: Binding<Int?>) -> NSWindow {
-        let root = SlotWindowRoot(context: context, openIntoSlot: openIntoSlot, slot: slot)
+        let root = SlotWindowRoot(context: context, openIntoSlot: openIntoSlot, slot: slot, slotWindows: self)
         let controller = NSHostingController(rootView: root)
         // Rozmiar okna należy do grupy zakładek, nie do treści — bez tego hosting
         // przestawiałby okno przy każdym przerysowaniu pasa.
@@ -357,7 +362,7 @@ final class SlotWindows {
         let window = NSWindow(contentViewController: controller)
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.tabbingMode = .preferred
-        window.tabbingIdentifier = Self.tabbingIdentifier
+        window.tabbingIdentifier = tabbingIdentifier
         window.isReleasedWhenClosed = false
         window.contentMinSize = NSSize(width: 900, height: 600)
         window.title = Self.title(slot: slot, state: context.state)
@@ -403,7 +408,8 @@ final class SlotWindows {
         let letters = ["A", "B", "C", "D"]
         let letter = letters.indices.contains(slot) ? letters[slot] : "\(slot + 1)"
         let name = state.header(slot: slot).name
-        return name.isEmpty ? "Slot \(letter)" : "Slot \(letter) — \(name)"
+        let title = name.isEmpty ? "Slot \(letter)" : "Slot \(letter) — \(name)"
+        return NordSessions.shared.titlePrefix(for: state) + title
     }
 
     // MARK: - Okno główne
@@ -420,18 +426,17 @@ final class SlotWindows {
         let centre = NotificationCenter.default
         editorObservers.append(centre.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: editor, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                let shared = SlotWindows.shared
-                guard !shared.windows.isEmpty, !shared.isTidying else { return }
+                guard let shared = self, !shared.windows.isEmpty, !shared.isTidying else { return }
                 shared.state?.focusSlot(0)
             }
         })
         editorObservers.append(centre.addObserver(
             forName: NSWindow.willCloseNotification, object: editor, queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                let shared = SlotWindows.shared
+                guard let shared = self else { return }
                 for slot in Array(shared.windows.keys) {
                     shared.close(slot)
                 }
@@ -466,6 +471,7 @@ private struct SlotWindowRoot: View {
     let context: PanelContext
     let openIntoSlot: Binding<Int?>
     let slot: Int
+    let slotWindows: SlotWindows
     @State private var zoomPanController = CanvasZoomPanController()
     @State private var selections = CanvasSelectionHub()
 
@@ -492,7 +498,7 @@ private struct SlotWindowRoot: View {
         .focusedValue(\.deviceConnection, context.device)
         .focusedValue(\.panelController, context.panels)
         .background(WindowTitle(title: SlotWindows.title(slot: slot, state: context.state)))
-        .onAppear { SlotWindows.shared.register(selections: selections, slot: slot) }
+        .onAppear { slotWindows.register(selections: selections, slot: slot) }
     }
 }
 
@@ -527,7 +533,7 @@ private struct DropHintView: View {
 
 /// Tytuł okna AppKit z drzewa SwiftUI. `navigationTitle` działa na oknie sceny, nie
 /// na oknie z `NSHostingController` — tu tytuł zakładki ma iść za nazwą patcha.
-private struct WindowTitle: NSViewRepresentable {
+struct WindowTitle: NSViewRepresentable {
     let title: String
 
     func makeNSView(context _: Context) -> NSView {

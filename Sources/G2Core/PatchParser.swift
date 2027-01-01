@@ -89,78 +89,6 @@ public class PatchParser {
 
     // MARK: Public interface
 
-    // MARK: - Save (patch-in-place: zastępuje sekcje CableList w oryginalnych bajtach)
-
-    /// Nadpisuje sekcje CableList w oryginalnych bajtach pliku.
-    /// Zwraca zmodyfikowane `Data` gotowe do zapisu na dysk.
-    /// Pozostałe sekcje (moduły, parametry, nazwy) pozostają nienaruszone.
-    public static func saveCables(originalData: Data, patches: [G2Patch]) throws -> Data {
-        var bytes = [UInt8](originalData)
-        let (headerLength, _) = try parseTextHeader(bytes)
-        let binaryStart = headerLength + 1 + 2 // \0 + 2 bajty wersji
-
-        var offset = binaryStart
-
-        // Indeks iteracji każdego (typ sekcji × areaFlag) → do mapowania na slot
-        var sectionCounts: [UInt16: Int] = [:]
-
-        // Zbieramy zakresy do zamiany: (startByte, endByte, newBytes)
-        var replacements: [(range: Range<Int>, newBytes: [UInt8])] = []
-
-        while offset < bytes.count {
-            guard offset + 3 <= bytes.count else { break }
-            let sectionType = bytes[offset]
-            let length = Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2])
-            let dataStart = offset + 3
-            let dataEnd = dataStart + length
-            guard dataEnd <= bytes.count else { break }
-
-            if sectionType == SectionType.cableList.rawValue {
-                let areaFlag: UInt16 = length > 0 ? UInt16(bytes[dataStart] >> 6) : 0
-                let key = UInt16(sectionType) << 2 | areaFlag
-                let slotIdx = sectionCounts[key, default: 0]
-                sectionCounts[key] = slotIdx + 1
-                let target = min(slotIdx, patches.count - 1)
-
-                let area: PatchArea = areaFlag == 1 ? .voice : .fx
-                let cables = patches[target].cables(in: area)
-                let newSection = try serializeCableSection(cables: cables,
-                                                           area: area,
-                                                           seed: Array(bytes[dataStart ..< dataEnd]))
-
-                // sekcja = [type(1)] + [len hi(1)] + [len lo(1)] + [data]
-                let newLen = newSection.count
-                let header = [UInt8(sectionType),
-                              UInt8((newLen >> 8) & 0xFF),
-                              UInt8(newLen & 0xFF)]
-                replacements.append((range: offset ..< dataEnd, newBytes: header + newSection))
-            }
-
-            let areaFlag: UInt16 = length > 0 ? UInt16(bytes[dataStart] >> 6) : 0
-            let key = UInt16(sectionType) << 2 | areaFlag
-            if sectionType != SectionType.cableList.rawValue {
-                sectionCounts[key] = (sectionCounts[key] ?? 0) + 1
-            }
-
-            offset = dataEnd
-        }
-
-        // Aplikuj zamiany od końca żeby nie przesuwać offsetów
-        for rep in replacements.reversed() {
-            bytes.replaceSubrange(rep.range, with: rep.newBytes)
-        }
-
-        let crcStart = headerLength + 1
-        let crcLen = bytes.count - 2 - crcStart
-        if crcLen > 0, bytes.count >= 2 {
-            let crc = calcCRC16(bytes, from: crcStart, length: crcLen)
-            bytes[bytes.count - 2] = UInt8((crc >> 8) & 0xFF)
-            bytes[bytes.count - 1] = UInt8(crc & 0xFF)
-        }
-
-        return Data(bytes)
-    }
-
     // MARK: - Szkielet pustego patcha
 
     /// Bajty pustego `.pch2` — szkielet, w który `saveAll` wpisuje dowolny patch, gdy nie ma
@@ -500,12 +428,10 @@ public class PatchParser {
         try bs.writeBits(8, value: UInt32(named.count))
         for mod in named {
             try bs.writeBits(8, value: UInt32(mod.id))
-            // Null-terminated ASCII, max 16 znaków (format BVerhue WriteName / pch2csd):
+            // Null-terminated ISO-Latin1, max 16 znaków (format BVerhue WriteName / pch2csd):
             // - krótsze niż 16: zapis znaków + \0
             // - dokładnie 16: zapis znaków bez \0 (brak miejsca)
-            var nameBytes = [UInt8](mod.label.utf8.prefix(16))
-            if nameBytes.count < 16 { nameBytes.append(0) }
-            for b in nameBytes {
+            for b in G2UsbProtocol.claviaString(mod.label) {
                 try bs.writeBits(8, value: UInt32(b))
             }
         }
@@ -794,8 +720,8 @@ public class PatchParser {
     }
 
     /// Ustawienia performance'u wpisane w **gotowe bajty sekcji `0x11`** — wzięte z pliku
-    /// albo z odpowiedzi urządzenia. Zmieniamy tylko pola, które rozumiemy; nazwy slotów
-    /// i nierozpoznane bajty nagłówka sekcji zostają bajt w bajt, tak samo jak przy
+    /// albo z odpowiedzi urządzenia. Zmieniamy tylko pola, które rozumiemy (z nazwami slotów);
+    /// nierozpoznane bajty sekcji zostają bajt w bajt, tak samo jak przy
     /// zapisie do pliku (`rewritePerformanceSection` — jeden kod dla obu dróg).
     ///
     /// `nil` = to nie jest sekcja 0x11 albo jej układ nie zgadza się z opisanym; wtedy
@@ -810,7 +736,8 @@ public class PatchParser {
         guard body.count == length,
               let rewritten = rewritePerformanceSection(original: body, performance: performance)
         else { return nil }
-        return Array(originalSection.prefix(3)) + rewritten
+        // Nazwy slotów są zmiennej długości — długość liczymy z nowej treści, nie z dawnej.
+        return section(.performanceDescription, rewritten)
     }
 
     public static func slotSectionStream(fileData: Data, slot: Int) throws -> [UInt8] {
@@ -1259,16 +1186,17 @@ public class PatchParser {
                     }
                 }
 
-                if moduleRef != nil {
+                // Zero wariacji = sekcja nie niesie wartości; moduł zostaje, jakby go w niej nie było.
+                if moduleRef != nil, let firstVariation = allVariations.first {
                     if area == .voice {
                         if let idx = patch.voiceModules.firstIndex(where: { $0.id == moduleIndex }) {
-                            patch.voiceModules[idx].parameters = allVariations[0]
+                            patch.voiceModules[idx].parameters = firstVariation
                             patch.voiceModules[idx].parameterVariations = allVariations
                             patch.voiceModules[idx].hasParameterEntry = true
                         }
                     } else {
                         if let idx = patch.fxModules.firstIndex(where: { $0.id == moduleIndex }) {
-                            patch.fxModules[idx].parameters = allVariations[0]
+                            patch.fxModules[idx].parameters = firstVariation
                             patch.fxModules[idx].parameterVariations = allVariations
                             patch.fxModules[idx].hasParameterEntry = true
                         }
@@ -1875,7 +1803,14 @@ public class PatchParser {
     /// dowolną treść bajt w bajt; wcześniejszy odczyt Latin-1 z zapisem w UTF-8
     /// wydłużał sekcję o bajt na każdym znaku spoza ASCII.
     private static func parseTextPad(_ patch: inout G2Patch, data: [UInt8]) {
-        patch.notes = String(bytes: data, encoding: .isoLatin1) ?? ""
+        patch.notes = textPadText(data)
+    }
+
+    /// Treść notatek z bajtów. UTF-8 tylko wtedy, gdy ma znaki spoza Latin-1 — to dokładnie te
+    /// notatki, które `textPadBytes` tak zapisuje; każda inna wraca bajt w bajt jako Latin-1.
+    static func textPadText(_ bytes: [UInt8]) -> String {
+        if let utf8 = String(bytes: bytes, encoding: .utf8), utf8.data(using: .isoLatin1) == nil { return utf8 }
+        return String(bytes: bytes, encoding: .isoLatin1) ?? ""
     }
 
     /// Bajty notatek do zapisu. Znaki spoza Latin-1 (użytkownik może je wkleić)

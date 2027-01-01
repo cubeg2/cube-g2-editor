@@ -30,7 +30,8 @@ import SwiftUI
 /// pokaże nieświeży obrazek. Lista odpowiada audytowi odczytów z 2026-09-11:
 /// `activeModuleID`, `focusedMorph`, `patch.morphs`, `momentaryFlash`,
 /// `vocoderSelectedPreset`, `seqNoteZoomLevel`, `seqNoteScrollOffset`,
-/// `octaveButtonFlash`, `faderButtonFlash`, `incDecHold`; od 2026-09-26 `knobStyle` i `panelShading`.
+/// `octaveButtonFlash`, `faderButtonFlash`, `incDecHold`; od 2026-09-26 `knobStyle` i `panelShading`,
+/// od 2026-12-30 `theme`.
 struct ModuleRasterKey: Equatable {
     var module: G2Module
     /// Wysokość efektywna (do sąsiada z dołu) — zmienia się, gdy sąsiad się przesunie.
@@ -49,6 +50,7 @@ struct ModuleRasterKey: Equatable {
     var incDecHold: IncDecHold?
     var knobStyle: KnobLook
     var panelShading: Bool
+    var theme: CanvasTheme.Identity
 
     struct FaderFlash: Equatable {
         var codeRef: Int
@@ -68,12 +70,22 @@ final class ModuleRasterCache {
     struct Entry {
         var key: ModuleRasterKey
         var image: CGImage
+
+        var bytes: Int {
+            image.bytesPerRow * image.height
+        }
     }
 
     /// Powiększenie, w którym powstają obrazki. Kanwa wkleja je przeskalowane
     /// o `zoom / rasterZoom`; `0` = jeszcze nieustalone.
     var rasterZoom: CGFloat = 0
+    /// Położenie kabli dla animacji sygnału, ważne do pierwszej zmiany kabli albo układu.
+    var signalFlow: (key: PatchCanvasView.CableRasterKey, scene: SignalFlowScene)?
     private var entries: [Int: Entry] = [:]
+    /// Images that left `entries` and may come back: another slot or area shown for a while, ⌘Z after a delete.
+    /// Until 2026-12-31 they were thrown away, so every return to a slot drew its modules twice: on the canvas and
+    /// into new images (~90 ms for 100 modules). Four of a module: one for each slot.
+    private var parked = ParkedResults<Int, Entry>(perID: 4, byteLimit: 64 << 20)
     /// Moduły, których obrazek jest do zrobienia albo do odświeżenia — zbierane w trakcie
     /// rysowania, renderowane zaraz po nim (`flushPending`).
     private var pending: [Int: PendingRender] = [:]
@@ -109,16 +121,26 @@ final class ModuleRasterCache {
     func beginPass(moduleIDs: Set<Int>) {
         recentlyDrawn.removeAll(keepingCapacity: true)
         for moduleID in Array(entries.keys) where !moduleIDs.contains(moduleID) {
-            entries.removeValue(forKey: moduleID)
+            if let entry = entries.removeValue(forKey: moduleID) { parked.add(entry, id: moduleID, bytes: entry.bytes) }
         }
+    }
+
+    private func store(_ entry: Entry, moduleID: Int) {
+        if let old = entries.updateValue(entry, forKey: moduleID) { parked.add(old, id: moduleID, bytes: old.bytes) }
     }
 
     /// Obrazek do wklejenia, jeśli jest i jest aktualny (`exact`), albo nieświeży —
     /// lepszy na jedną klatkę niż nic. `nil` = modułu jeszcze nie ma w pamięci.
     func image(for moduleID: Int, key: ModuleRasterKey) -> (entry: Entry, exact: Bool)? {
         recentlyDrawn.insert(moduleID)
-        guard let entry = entries[moduleID] else { return nil }
-        return (entry, entry.key == key)
+        if let entry = entries[moduleID], entry.key == key { return (entry, true) }
+        if let known = parked.take(id: moduleID, where: { $0.key == key }) {
+            store(known, moduleID: moduleID)
+            // A job waiting for this module belongs to what was shown before.
+            settling.removeValue(forKey: moduleID)
+            return (known, true)
+        }
+        return entries[moduleID].map { ($0, false) }
     }
 
     /// Zamawia obrazek; rysowanie odbywa się po zakończeniu bieżącego przebiegu kanwy —
@@ -140,7 +162,7 @@ final class ModuleRasterCache {
         var rendered = false
         for (moduleID, job) in batch {
             guard let image = job.render(job.key, job.def) else { continue }
-            entries[moduleID] = Entry(key: job.key, image: image)
+            store(Entry(key: job.key, image: image), moduleID: moduleID)
             rendered = true
         }
         if rendered { onRendered?() }
@@ -178,7 +200,7 @@ final class ModuleRasterCache {
         for (moduleID, item) in settling where item.due <= now {
             settling.removeValue(forKey: moduleID)
             guard let image = item.job.render(item.job.key, item.job.def) else { continue }
-            entries[moduleID] = Entry(key: item.job.key, image: image)
+            store(Entry(key: item.job.key, image: image), moduleID: moduleID)
             rendered = true
         }
         scheduleSettle()
@@ -193,6 +215,7 @@ final class ModuleRasterCache {
         rasterZoom = zoom
         pending.removeAll()
         settling.removeAll()
+        parked.removeAll()
         for moduleID in Array(entries.keys) where !recentlyDrawn.contains(moduleID) {
             entries.removeValue(forKey: moduleID)
         }

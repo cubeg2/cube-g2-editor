@@ -104,6 +104,7 @@ struct PanelContent: View {
         case .banks:
             BanksPanel(state: context.state, device: context.device,
                        library: context.library, onOpenFile: context.onOpenFile)
+                .equatable()
         case .dsp:
             DSPLoadPanel(device: context.device, state: context.state)
         case .keyboard:
@@ -114,6 +115,18 @@ struct PanelContent: View {
             ParameterOverviewPanel(state: context.state)
         case .mutator:
             MutatorPanel(state: context.state, panels: context.panels)
+        case .morphs:
+            MorphsPanel(state: context.state) { area, moduleID in
+                context.panels.onSelectModule?(area, moduleID)
+                context.viewState.scroll(toModule: moduleID, in: area)
+            }
+        case .levels:
+            LevelsPanel(state: context.state, device: context.device, viewState: context.viewState) { module in
+                context.panels.onSelectModule?(module.area, module.moduleID)
+                context.viewState.scroll(toModule: module.moduleID, in: module.area)
+            }
+        case .handControl:
+            HandControlPanel(state: context.state, device: context.device)
         case .patchAdjuster:
             PatchAdjusterPanel(state: context.state)
         case .colors:
@@ -128,6 +141,10 @@ struct PanelContent: View {
                 .background(MutatorColor.panelBackground)
         case .sequenceEditor:
             SequenceEditorPanel(state: context.state, panels: context.panels, device: context.device)
+                .environment(\.showModuleOnPatch) { area, moduleID in
+                    context.panels.onSelectModule?(area, moduleID)
+                    context.viewState.scroll(toModule: moduleID, in: area)
+                }
         }
     }
 }

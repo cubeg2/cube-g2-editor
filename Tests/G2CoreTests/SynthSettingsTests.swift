@@ -187,6 +187,17 @@ final class SynthSettingsTests: XCTestCase {
         XCTAssertEqual(written[start + 20] & 0x40, 0x40)
     }
 
+    /// Wzorzec sprzed przełączenia trybu nie może go cofnąć — tryb idzie z ustawień.
+    func testModeComesFromTheSettingsNotFromAnOldReply() throws {
+        var settings = try XCTUnwrap(G2UsbProtocol.decodeSynthSettings(Self.payloadFromPhoto))
+        for mode in [true, false] {
+            settings.performanceMode = mode
+            let written = try XCTUnwrap(G2UsbProtocol.synthSettingsPayload(applying: settings,
+                                                                           to: Self.payloadFromPhoto))
+            XCTAssertEqual(G2UsbProtocol.decodeSynthSettings(written)?.performanceMode, mode)
+        }
+    }
+
     /// Krótsza nazwa skraca komunikat o tyle znaków, ile ubyło — pole jest zmiennej długości.
     func testShorterNameShortensThePayload() throws {
         var settings = try XCTUnwrap(G2UsbProtocol.decodeSynthSettings(Self.payloadFromPhoto))

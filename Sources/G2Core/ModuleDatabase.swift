@@ -1515,7 +1515,7 @@ public enum ModuleDatabase {
                 outputs: [
                     ConnectorDef(name: "Out", color: .audio, horiz: 19, vert: 1),
                 ],
-                paramNames: ["FreqCoarse", "FreqFine", "Kbt", "PitchMod", "FreqMode", "Width", "WidthMod", "Active"],
+                paramNames: ["FreqCoarse", "FreqFine", "Kbt", "PitchMod", "FreqMode", "WidthMod", "Width", "Active"],
                 modeNames: []
             ),
             ModuleDef(

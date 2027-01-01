@@ -122,7 +122,10 @@ enum PatchLayout {
     // MARK: - Row offset (removes blank space above first module)
 
     static func minRow(modules: [G2Module]) -> Int {
-        modules.map(\.row).min() ?? 0
+        // No array on the way: the canvas asks for it at every jack it draws.
+        guard var row = modules.first?.row else { return 0 }
+        for module in modules where module.row < row { row = module.row }
+        return row
     }
 
     // MARK: - Computed geometry
@@ -134,6 +137,11 @@ enum PatchLayout {
         return (column, row)
     }
 
+    /// The column that covers this x — for a module put where the pointer is, not dragged by its corner.
+    static func column(under x: CGFloat) -> Int {
+        max(0, Int(floor((x - padding) / xSpan)))
+    }
+
     /// Rect modułu z efektywną wysokością (gap-based).
     static func moduleRect(_ module: G2Module, def: ModuleDef?,
                            rowOffset: Int = 0,
@@ -143,6 +151,14 @@ enum PatchLayout {
             ? moduleHeight(typeID: module.typeID, def: def)
             : effectiveHeight(module: module, def: def, allModules: allModules)
         return moduleRect(module, height: h, rowOffset: rowOffset)
+    }
+
+    /// Czy punkt leży na module albo tuż obok (`margin`) — licząc pełną wysokość, zanim ktoś zapyta, ile
+    /// z niej zasłania moduł poniżej. Trafianie myszą odrzuca tym prawie wszystkie moduły patcha.
+    static func isNear(_ module: G2Module, def: ModuleDef?, point: CGPoint, margin: CGFloat, rowOffset: Int) -> Bool {
+        let left = padding + CGFloat(module.column) * xSpan, top = padding + CGFloat(module.row - rowOffset) * ySpan
+        guard point.x >= left - margin, point.x <= left + moduleWidth + margin, point.y >= top - margin else { return false }
+        return point.y <= top + CGFloat(moduleHeight(typeID: module.typeID, def: def)) * ySpan + margin
     }
 
     /// Rect modułu o znanej już wysokości w wierszach (np. z `effectiveHeights`).

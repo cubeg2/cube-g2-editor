@@ -62,6 +62,32 @@ final class AddSequencerTests: XCTestCase {
         XCTAssertEqual(try keyboardCables(state).count, fed.count)
     }
 
+    /// The first sequencer took the oscillators and envelopes over: a second one is still added, on the same
+    /// clock, with free outputs — and the first keeps its cables.
+    func testSecondSequencerSharesTheClockAndLeavesTheFirstAlone() throws {
+        let state = try makeOscillatorState()
+        // Two clicks in the app are two undo steps; here they fall into one event.
+        state.undoManager.groupsByEvent = false
+        state.undoManager.beginUndoGrouping()
+        guard case let .added(first) = state.addSequencer(slot: 0) else { return XCTFail("first") }
+        state.undoManager.endUndoGrouping()
+        let outputs = { (id: Int) in state.slots[0].cables(in: .voice).filter { $0.fromModule == id && $0.sourceIsOutput } }
+        let before = outputs(first)
+        XCTAssertNil(state.addSequencerObstacle(slot: 0))
+        state.undoManager.beginUndoGrouping()
+        guard case let .added(second) = state.addSequencer(slot: 0) else { return XCTFail("second") }
+        state.undoManager.endUndoGrouping()
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(outputs(first), before)
+        XCTAssertTrue(outputs(second).isEmpty)
+        let modules = state.slots[0].modules(in: .voice)
+        XCTAssertEqual(modules.filter { $0.typeID == PatchState.clockGeneratorTypeID }.count, 1, "one clock for both")
+        XCTAssertNotNil(state.sequencerClock(slot: 0, area: .voice, sequencerID: second))
+        state.undoManager.undo()
+        XCTAssertFalse(state.slots[0].modules(in: .voice).contains { $0.id == second }, "one ⌘Z removes the second")
+        XCTAssertTrue(state.slots[0].modules(in: .voice).contains { $0.id == first })
+    }
+
     func testPatchWithNothingToDriveIsLeftAlone() throws {
         var patch = G2Patch()
         patch.voiceModules = try [module(1, def("LfoA"))]

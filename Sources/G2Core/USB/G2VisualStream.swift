@@ -161,10 +161,17 @@ public enum G2VisualStream {
     /// Zmierzone na żywym Nordzie 2026-09-06: patch z ośmioma `SeqCtr` i dziewięcioma
     /// LFO dawał w `0x39` **dokładnie dziewięć** żywych wpisów — tyle, ile LFO. Wpisy
     /// dalej niż dziewiąty były stale zgaszone, czyli urządzenie ich w ogóle nie ma.
+    ///
+    /// Kolejność jest według `GroupId`, a `codeRef` to numer diody w module. W danych panelu
+    /// obie diody modułów Gate i Invert mają `CodeRef` 0,
+    /// więc do 2026-12-30 świeciła tylko jedna z nich, i to za obie. Kolejność bramek jak
+    /// w g2fx (`ModuleType.java`: `led("Gate1"), led("Gate2")`); na Nordzie niesprawdzona.
     public static func singleLeds(typeID: Int) -> [BVLED] {
         guard !ledGroupModuleTypes.contains(typeID),
               let ui = ModuleUIDatabase.shared.uiDef(forID: typeID) else { return [] }
-        return ui.leds
+        return ui.leds.sorted { $0.groupID < $1.groupID }.enumerated().map { index, led in
+            BVLED(id: led.id, xPt: led.xPt, yPt: led.yPt, codeRef: index, groupID: led.groupID, type: led.type)
+        }
     }
 
     /// Ile wpisów (po 2 bajty) zajmuje w strumieniu moduł danego typu.
@@ -183,6 +190,9 @@ public enum G2VisualStream {
             patch.modules(in: area).sorted { $0.id < $1.id }
         }
     }
+
+    /// Entries the G2 sends of one slot; modules past them are not reported (see `entryCapacity`).
+    public static let entriesPerMessage = 40
 
     /// Ile wpisów mieści się w payloadzie tej długości. Komunikat ma **stałą wielkość**
     /// (81 B = 1 + 40 wpisów, zmierzone na żywym sprzęcie 2026-09-04 — identyczna dla

@@ -834,7 +834,7 @@ public enum G2UsbProtocol {
     }
 
     /// Nazwa w formacie Clavii: do 16 znaków, a gdy jest krótsza — **jeden** bajt zera
-    /// na koniec (nie dopełnienie do 16). Tak samo pisze ją BVerhue
+    /// na koniec (nie dopełnienie do 16). Kodowanie: ISO-Latin1. Tak samo pisze ją BVerhue
     /// (`TG2Message.WriteClaviaString`) i tak samo czyta urządzenie.
     ///
     /// Że to jest forma, której Nord OCZEKUJE, wiadomo od 2026-09-07: nazwa performance'u
@@ -853,7 +853,7 @@ public enum G2UsbProtocol {
     /// `internal`, a nie `private` — `private` w Swift sięga tylko do końca pliku,
     /// a nazwę urządzenia zapisuje tą samą funkcją `G2SynthSettings.swift`.
     static func claviaString(_ text: String) -> [UInt8] {
-        var bytes = [UInt8](text.utf8.prefix(16))
+        var bytes = G2ModuleName.latin1Bytes(text)
         if bytes.count < 16 { bytes.append(0) }
         return bytes
     }
@@ -1139,23 +1139,6 @@ public enum G2UsbProtocol {
         [subSetParam, location, UInt8(moduleID), UInt8(paramIndex), UInt8(value), UInt8(variation & 0xFF)]
     }
 
-    /// **Kilka zmian parametrów w jednej ramce** — tak Patch Adjuster oryginału wypuszcza
-    /// wszystkie ataki albo wszystkie rezonanse naraz: `CPatch::ApplyDistribution` zbiera
-    /// po jednej molekule Param Change na parametr, a `RealTimeBubbleOutput` wysyła
-    /// całą listę jednym komunikatem. Nagłówek jest ten sam co w `setParameterPayload`
-    /// (`COMMAND_WRITE_NO_RESP`, bez potwierdzenia), molekuły idą jedna za drugą.
-    /// Pusta lista daje pustą tablicę — nie ma czego wysyłać.
-    /// **Niezweryfikowane na żywym sprzęcie** (paczki molekuł strukturalnych — tak).
-    public static func setParametersPayload(slot: UInt8, version: UInt8,
-                                            changes: [G2ParameterChange], variation: Int) -> [UInt8]
-    {
-        guard !changes.isEmpty else { return [] }
-        return [commandTag, commandNoRespSlot(slot), version] + changes.flatMap { change in
-            setParameterMolecule(location: change.area == .voice ? 1 : 0, moduleID: change.moduleID,
-                                 paramIndex: change.paramIndex, value: change.value, variation: variation)
-        }
-    }
-
     /// `S_ASSIGN_KNOB` (0x25) — **przypina parametr do gałki panelu** (0–119, czyli
     /// 15 stron po 8). Bajt po numerze parametru trzyma obszar w dwóch najstarszych
     /// bitach i `isLed` w kolejnych dwóch, reszta zerami; numer gałki idzie jako słowo
@@ -1265,12 +1248,34 @@ public enum G2UsbProtocol {
                                             moduleID: Int, paramIndex: Int,
                                             morph: Int, range: Int, variation: Int) -> [UInt8]
     {
+        [commandTag, commandNoRespSlot(slot), version]
+            + setMorphRangeMolecule(location: location, moduleID: moduleID, paramIndex: paramIndex,
+                                    morph: morph, range: range, variation: variation)
+    }
+
+    /// Sam komunikat `0x43`, bez nagłówka ramki — patrz `batchPayload`.
+    public static func setMorphRangeMolecule(location: UInt8, moduleID: Int, paramIndex: Int,
+                                             morph: Int, range: Int, variation: Int) -> [UInt8]
+    {
         let clamped = max(-128, min(127, range))
         return [
-            commandTag, commandNoRespSlot(slot), version, subSetMorphRange,
+            subSetMorphRange,
             location, UInt8(moduleID & 0xFF), UInt8(paramIndex & 0x7F), UInt8(morph & 0x0F),
             UInt8(abs(clamped) & 0xFF), clamped < 0 ? 1 : 0, UInt8(variation & 0xFF),
         ]
+    }
+
+    /// **Kilka zakresów morfów w jednej ramce z potwierdzeniem** (`COMMAND_REQ`) — zbiorcze
+    /// zmiany (Clear All, Copy, wklejanie, zerowanie morfów kasowanego modułu). Oryginał
+    /// wysyła zmianę morfu przy takich edycjach jako komendę w bąblu, nie jako realtime;
+    /// tak robi też edytor Jana den Bestena od v0.9.0 → [[Docs/context/jan-editor-comparison]].
+    /// **Niezweryfikowane na żywym sprzęcie.**
+    public static func setMorphRangesPayload(slot: UInt8, version: UInt8, morphs: [G2BlockMorph]) -> [UInt8] {
+        batchPayload(slot: slot, version: version, molecules: morphs.map {
+            setMorphRangeMolecule(location: $0.assignment.location, moduleID: $0.assignment.moduleID,
+                                  paramIndex: $0.assignment.paramIndex, morph: $0.assignment.morph,
+                                  range: $0.assignment.range, variation: $0.variation)
+        })
     }
 
     /// `S_SEL_VARIATION` (0x6A) — **wybór wariacji slotu**, czyli tego zestawu wartości

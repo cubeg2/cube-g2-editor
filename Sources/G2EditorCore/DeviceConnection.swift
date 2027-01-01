@@ -23,7 +23,14 @@ public final class DeviceConnection {
         case error(String)
     }
 
-    public private(set) var status: Status = .searching
+    public private(set) var status: Status = .searching {
+        didSet { if status == .connected { hasLiveDevice = true } }
+    }
+
+    /// Było połączenie i nikt jeszcze po nim nie posprzątał (`tick`, `disconnect`). Sam `status`
+    /// tego nie powie: nieudana gałka zdąży przestawić go na `.error`, zanim pętla zauważy
+    /// brak Norda (#227).
+    @ObservationIgnored private var hasLiveDevice = false
 
     /// Slot AKTYWNY na urządzeniu. Zmienia się w obie strony: gdy użytkownik przełączy
     /// slot w edytorze (`selectTargetSlot`) i gdy przełączy go na froncie Norda
@@ -61,7 +68,11 @@ public final class DeviceConnection {
     /// Czy Nord stoi w trybie **Performance** (cztery sloty razem), czy **Patch**
     /// (gra jeden). `nil`, dopóki urządzenie nie odpowie. Czytane przy łączeniu
     /// (`0x02` → bit trybu), przestawiane komendą `0x3E`.
-    public private(set) var performanceMode: Bool?
+    public private(set) var performanceMode: Bool? {
+        didSet {
+            if let performanceMode { synthSettings?.performanceMode = performanceMode }
+        }
+    }
 
     /// Ustawienia samego urządzenia (okno Synth Settings): nazwa Norda, kanały MIDI,
     /// strojenie, pedał, Memory Protect. `nil` bez połączenia — tych danych nie ma
@@ -159,6 +170,8 @@ public final class DeviceConnection {
     /// slot buttons. The G2 reports a slot only when its meters change, so a value stands
     /// until the next report.
     public private(set) var slotLevels = [Int](repeating: 0, count: G2UsbProtocol.maxSlots)
+    /// The last half minute of the meters of every slot, for the Levels window.
+    public let levels = LevelRecorder()
 
     /// Obciążenie DSP każdego slotu, po jednym odczycie na obszar (`0x72`). Urządzenie
     /// nadaje je samo po każdej zmianie struktury patcha, więc panel pokazuje stan
@@ -209,7 +222,7 @@ public final class DeviceConnection {
     /// Zmierzone 2026-11-13 na G2 V1.62: pliki do 64 KB przyjmowane bez zawieszenia.
     /// Próg równa się twardemu limitowi ramki USB — okno w praktyce nie odpala dla żadnego
     /// realnego pliku (największy znany: 64 288 B < 65 535 B) → [[Docs/usb/protocol-map]].
-    public static let largeUploadThreshold = 65535
+    public nonisolated static let largeUploadThreshold = 65535
 
     /// Wysyłka, o którą pytamy: co to jest („Slot B” / „Performance”), czym jest („patch” /
     /// „performance”) i ile bajtów ma komunikat.
@@ -244,6 +257,32 @@ public final class DeviceConnection {
     /// slot był budowany (baza ponownej wysyłki).
     private var unconfirmedSlots: [Int: Data?] = [:]
 
+    /// Dokument w drodze do Norda (`send`, `resend`). „Wysłany" staje się dopiero wtedy, gdy
+    /// Nord potwierdzi jego sloty — także później, gdy przyjmie dopiero poprawiony patch
+    /// (`syncStructure`) albo gdy wysyłka czekała za inną → `settleDelivery` (#228).
+    @ObservationIgnored private weak var awaitingDelivery: PatchState?
+
+    /// Ile razy z rzędu łączenie urwało się po otwarciu urządzenia (#235).
+    @ObservationIgnored var interruptedConnects = 0
+    static let maxInterruptedConnects = 3
+
+    /// Zmiana zrobiona, gdy Nord nie mógł jej przyjąć (#233, #234): w trakcie wysyłki, bo ta
+    /// niesie kopię sprzed zmiany, albo po błędzie komunikacji, zanim `tick` uzna łącze za sprawne.
+    private struct HeldEdit {
+        let slot: Int
+        /// Ten sam klucz pod rząd = ta sama gałka w ruchu: liczy się ostatnia wartość.
+        let key: [Int]?
+        let send: @MainActor (DeviceConnection) -> Void
+    }
+
+    /// W kolejności, w jakiej je zrobiono — zwolnienie morfu przed skasowaniem jego modułu
+    /// i przypisanie po dodaniu modułu nie mogą zamienić się miejscami.
+    @ObservationIgnored private var heldEdits: [HeldEdit] = []
+    /// Ile wysyłek (`send`, `upload`) trwa, licząc przerwy między ich krokami.
+    @ObservationIgnored private var deliveries = 0
+    /// Slot wybrany w edytorze w trakcie wysyłki — jej koniec ustawia fokus Norda po swojemu.
+    @ObservationIgnored private var slotChosenDuringDelivery: Int?
+
     /// Log surowych bajtów USB na konsolę. Domyślnie WYŁĄCZONY: `print` wykonuje się
     /// wewnątrz aktora USB, więc przy ruchu gałki (dziesiątki ramek/s) kosztuje na tym
     /// samym torze, którym lecą komendy. Włączany ręcznie, gdy trzeba zobaczyć transport.
@@ -256,6 +295,9 @@ public final class DeviceConnection {
     }
 
     // MARK: - Wejścia z aplikacji (ustawia `RootView`)
+
+    /// The G2 confirmed a whole patch in these slots: what it sends about them now concerns that patch.
+    public var onSlotsDelivered: ((_ slots: Set<Int>) -> Void)?
 
     /// Zawartość slotów ściągnięta z urządzenia po połączeniu.
     public var onPatchesDownloaded: (([G2Patch]) -> Void)?
@@ -271,7 +313,8 @@ public final class DeviceConnection {
     /// Przełączenie slotu na froncie urządzenia.
     public var onDeviceSlotChange: ((Int) -> Void)?
     /// Selekcja slotów (grające, klawiatura) zmieniona przyciskami slotów w edytorze
-    /// i przyjęta przez Norda — dokument ma ją zapisać razem z performance'em (bug #174).
+    /// i przyjęta przez Norda albo zmieniona na panelu Norda — dokument ma ją zapisać
+    /// razem z performance'em (bug #174, #211).
     public var onSlotSelectionEdited: ((_ enabled: [Bool], _ keyboard: [Bool]) -> Void)?
     /// Przełączenie wariacji na froncie urządzenia.
     public var onDeviceVariationChange: ((_ slot: Int, _ variation: Int) -> Void)?
@@ -286,7 +329,8 @@ public final class DeviceConnection {
     public var onDevicePatchReloaded: ((_ slot: Int, _ patch: G2Patch) -> Void)?
     /// Wszystkie cztery sloty odczytane na nowo — Nord ogłosił zmianę, ale nie powiedział
     /// którego slotu dotyczy (patrz `G2UsbProtocol.subResponsePerformanceRelease`).
-    public var onDevicePatchesReloaded: (([G2Patch]) -> Void)?
+    /// `requested` — prosił o to użytkownik w edytorze, więc podmiana idzie do historii.
+    public var onDevicePatchesReloaded: ((_ patches: [G2Patch], _ requested: Bool) -> Void)?
     /// Patch, który edytor trzyma dla danego slotu — potrzebny, żeby rozłożyć strumień
     /// VU na moduły (komunikat nie niesie żadnej adresacji, patrz `G2VisualStream`).
     public var patchForSlot: ((Int) -> G2Patch?)?
@@ -294,13 +338,25 @@ public final class DeviceConnection {
     /// odmawia, gdy użytkownik ma otwarty własny plik — połączenie samo w sobie nie
     /// może kasować czyjejś pracy.
     public var mayReplaceEditorContent: (() -> Bool)?
-    /// Urządzenie wstało, a w edytorze już jest patch użytkownika (`mayReplaceEditorContent`
-    /// = fałsz). Argument: czy to wirtualny G2 — ten dostaje patch zawsze, przy Nordzie
+    /// Nord właśnie się połączył i ma w slotach podane patche: co z zawartością edytora
+    /// (`PatchState.meetDevice`).
+    public var onDeviceMet: ((_ devicePatches: [G2Patch]) -> PatchState.DeviceMeeting)?
+    /// Urządzenie wstało, a w edytorze jest patch użytkownika, którego ono nie ma
+    /// (`PatchState.DeviceMeeting.editorDecides`). Argument: czy to wirtualny G2 — ten dostaje patch zawsze, przy Nordzie
     /// decyduje opcja `ConnectContentMode`.
     public var onEditorContentAtConnect: ((_ virtualDevice: Bool) async -> Void)?
     /// Połączenie się urwało (kabel, wyłączony Nord) — od tej chwili zmiany w edytorze
     /// do Norda nie docierają.
     public var onDeviceLost: (() -> Void)?
+
+    /// Z którym G2 się połączyć — przydział przy kilku Nordach (`NordRoster`). `nil` z pytania
+    /// = teraz z żadnym; bez przydziału łączymy się z pierwszym z brzegu.
+    public var connectionTarget: (() async -> G2ConnectionTarget?)?
+    /// Gniazdo, w którym siedzi Nord — zostaje po zerwaniu, żeby było wiadomo, do czyjej
+    /// sesji wraca. Wirtualny G2 go nie zmienia.
+    public private(set) var deviceAddress: G2DeviceAddress?
+    /// Początek każdej linii logu USB; przy kilku Nordach log jest jeden na wszystkie.
+    @ObservationIgnored public var usbLogTag = ""
 
     private let manager: G2MidiManager
     private var autoConnectTask: Task<Void, Never>?
@@ -322,6 +378,10 @@ public final class DeviceConnection {
     private var ignoreDeviceReloadsUntil = Date.distantPast
     /// Ostatnia zgłoszona zmiana strukturalna — następna czeka na nią (patrz `syncStructure`).
     private var structureSyncTask: Task<Void, Never>?
+    /// Structure changes queued or on their way.
+    private var structureSyncsInFlight = 0
+    /// Values set meanwhile, in order → `waitForStructure`.
+    private var waitingParameters: [(key: [Int], slot: Int, change: G2ParameterChange, variation: Int)] = []
     /// Przesłuchanie zgłoszone w trakcie innego — wygrywa najnowsze (patrz `sendMutatorAudition`).
     private var pendingAudition: (slot: Int, patch: G2Patch, variation: Int)?
     private var auditionTask: Task<Void, Never>?
@@ -330,7 +390,11 @@ public final class DeviceConnection {
     /// Wysyłka zgłoszona w trakcie innej wysyłki — jedno miejsce, wygrywa najnowsza.
     private var pendingUpload: (patches: [G2Patch], activeSlot: Int, performance: G2PerformanceSettings?,
                                 fileData: Data?, slotFiles: [Data?], fileName: String, firstSlot: Int,
-                                headerSent: Bool, giveBack: PatchState.SlotPlayState?)?
+                                headerSent: Bool, lights: SlotLights)?
+    /// Slots a patch is being loaded into. The app follows the focus there meanwhile
+    /// (`selectTargetSlot`), and that is not a click on a silent slot: the load itself
+    /// switches the slot on and decides about the keyboard.
+    private var loadingSlots: Set<Int> = []
 
     public init() {
         manager = G2MidiManager()
@@ -341,6 +405,31 @@ public final class DeviceConnection {
     init(connectedTo manager: G2MidiManager) {
         self.manager = manager
         status = .connected
+        hasLiveDevice = true
+    }
+
+    /// Testy: przed połączeniem, z transportem w pamięci.
+    init(connectingWith manager: G2MidiManager) {
+        self.manager = manager
+    }
+
+    /// Testy: jeden obieg pętli samoczynnego łączenia, bez czekania na nią.
+    func tickForTesting() async {
+        await tick()
+    }
+
+    /// Testy: samo łączenie, bez pętli i jej czekania.
+    func attemptConnectForTesting() async {
+        await attemptConnect()
+    }
+
+    /// Testy: odbiór powiadomień, który normalnie rusza przy łączeniu.
+    func startNotificationsForTesting() async throws {
+        try await startNotifications()
+    }
+
+    var heldEditCountForTesting: Int {
+        heldEdits.count
     }
 
     func awaitStructureSyncForTesting() async {
@@ -377,17 +466,20 @@ public final class DeviceConnection {
         switch deviceState {
         case .polling:
             if status != .connected { status = .connected }
+            releaseHeldEdits()
         case .connecting:
             return
         case .disconnected, .error:
             // `.error` po zerwanym kablu: aktor sam zamknął urządzenie, więc kolejne
             // `connect()` zacznie od zera. Nie pokazujemy tego jako błędu aplikacji —
             // z punktu widzenia użytkownika Nord po prostu zniknął.
-            if status == .connected {
+            if hasLiveDevice {
+                hasLiveDevice = false
                 // Pytanie o duży patch nie może wisieć gdy urządzenia już nie ma.
                 answerLargeUpload(send: false)
                 clearVisuals()
                 slotLevels = slotLevels.map { _ in 0 }
+                levels.silence()
                 patchLoad = [:]
                 assignedVoices = nil
                 bankEntries = []
@@ -398,6 +490,8 @@ public final class DeviceConnection {
                 isVirtualDevice = false
                 resetClock()
                 confirmSlots(0 ..< G2UsbProtocol.maxSlots)
+                awaitingDelivery = nil
+                heldEdits = []
                 status = .searching
                 onDeviceLost?()
             }
@@ -410,17 +504,25 @@ public final class DeviceConnection {
         // otwiera port na ułamek sekundy — pokazywane wtedy „Connecting…" (dłuższe niż
         // „No G2") przesuwało co chwilę wszystko na prawo od wskaźnika w pasku.
         do {
+            if let connectionTarget {
+                guard let target = await connectionTarget() else {
+                    status = .searching
+                    return
+                }
+                await manager.setTarget(target)
+            }
             await setLogging(usbLogEnabled)
             // Wskaźniki chodzą ZAWSZE. Przełącznik „Live Meters" zniknął z belki
             // 2026-09-11: wyłączenie ich nic nie przyspieszało, a odbierało edytorowi
             // jedyny podgląd tego, co naprawdę gra. Zawór u źródła
             // (`setVisualStreamEnabled`) zostaje — przyda się przy transferach hurtem.
             await manager.setVisualStreamEnabled(true)
-            try await manager.connect(readPatches: true) {
-                Task { @MainActor [weak self] in self?.status = .connecting }
+            try await manager.connect(readPatches: true) { [weak self] in
+                Task { @MainActor in self?.status = .connecting }
             }
             deviceIdentity = await manager.identity
             isVirtualDevice = await manager.isEmulator
+            if let address = await manager.deviceAddress { deviceAddress = address }
             try await startNotifications()
             try await manager.selectSlot(UInt8(activeSlot))
             // Nagłówek performance'u — bez niego przyciski slotów po podłączeniu
@@ -439,11 +541,16 @@ public final class DeviceConnection {
             synthSettingsRaw = synth?.raw
             performanceMode = synth?.settings.performanceMode
             await refreshClockInfo()
+            interruptedConnects = 0
             status = .connected
             scheduleVoiceRefresh()
-            if mayReplaceEditorContent?() ?? true {
-                await onPatchesDownloaded?(manager.patches)
-            } else {
+            let devicePatches = await manager.patches
+            switch onDeviceMet?(devicePatches) ?? .takeDevice {
+            case .takeDevice:
+                onPatchesDownloaded?(devicePatches)
+            case .alreadyThere:
+                break
+            case .editorDecides:
                 // Edytor ma własny patch. Wirtualny G2 startuje pusty, więc dostaje go od razu
                 // (#121). Przy Nordzie do 2026-10-15 nie robiliśmy nic — ekran pokazywał
                 // patch z edytora, a Nord grał swoje; teraz rozstrzyga `ConnectContentMode`.
@@ -474,6 +581,14 @@ public final class DeviceConnection {
         } catch G2UsbError.deviceNotFound {
             status = .searching // Nord nie jest podłączony — czekamy dalej, bez alarmu
         } catch {
+            // Urządzenie otwarte, a odczyt ustawień zawiódł (#235). Zostawione tak wyglądało
+            // przy następnym obiegu jak gotowe połączenie, bez ustawień synta, banków i patcha
+            // z Norda — więc zamykamy je i łączymy od nowa. Nordowi, który zawodzi za każdym
+            // razem, zostaje połączenie niepełne: lepsze niż żadne.
+            if case .polling = await manager.state {
+                interruptedConnects += 1
+                if interruptedConnects < Self.maxInterruptedConnects { await manager.disconnect() }
+            }
             status = .error(error.localizedDescription)
         }
     }
@@ -497,6 +612,7 @@ public final class DeviceConnection {
         onDeviceLost?()
         clearVisuals()
         slotLevels = slotLevels.map { _ in 0 }
+        levels.silence()
         patchLoad = [:]
         assignedVoices = nil
         bankEntries = []
@@ -510,6 +626,9 @@ public final class DeviceConnection {
         synthSettingsRaw = nil
         resetClock()
         confirmSlots(0 ..< G2UsbProtocol.maxSlots)
+        awaitingDelivery = nil
+        heldEdits = []
+        hasLiveDevice = false
         status = .searching
     }
 
@@ -544,18 +663,21 @@ public final class DeviceConnection {
     private func startNotifications() async throws {
         notificationTask?.cancel()
         await manager.setNotificationFilter(Self.handledSubCommands)
-        // Bufor celowo płytki: to kolejka OPÓŹNIENIA. Gdy UI nie nadąża, głęboki bufor
-        // nie gubi zdarzeń, tylko odsuwa je w czasie — przy 256 pozycjach ruch gałki
-        // z Norda mógł dojechać na ekran kilka sekund później. Wolimy zgubić zdarzenie
-        // pośrednie niż pokazywać stan sprzed sekund; wartość i tak jest „ostatnia wygrywa".
-        let (stream, continuation) = AsyncStream<G2Notification>.makeStream(
-            bufferingPolicy: .bufferingNewest(32)
-        )
-        await manager.setNotificationHandler { note in continuation.yield(note) }
+        // Skrzynka zamiast długiej kolejki: gdy UI nie nadąża, zaległe wartości tej samej gałki
+        // i wskaźnika sklejają się w jedną, a zmiana slotu, wariacji czy patcha czeka na swoją
+        // kolej. Strumień tylko budzi — jedno „coś przyszło" wystarczy na wszystko, co leży.
+        let mailbox = NotificationMailbox()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        await manager.setNotificationHandler { note in
+            mailbox.add(note)
+            continuation.yield()
+        }
         notificationTask = Task { @MainActor [weak self] in
-            for await note in stream {
-                guard let self else { break }
-                self.handle(note)
+            for await _ in stream {
+                for note in mailbox.takeAll() {
+                    guard let self, !Task.isCancelled else { return }
+                    self.handle(note)
+                }
             }
         }
     }
@@ -581,6 +703,7 @@ public final class DeviceConnection {
         case G2UsbProtocol.subResponseSelectSlot:
             guard let newSlot = G2UsbProtocol.decodeSelectSlot(note.payload) else { return }
             activeSlot = Int(newSlot)
+            releaseHeldEdits()
             // Focus przeniesiony na froncie Norda na slot, którego edytor w ogóle nie ma
             // (otwarty `.pch2` to jeden slot, a urządzenie ma cztery): użytkownik prosi
             // o coś, czego nie pokazujemy — czytamy synta w całości i dopiero wtedy
@@ -601,21 +724,27 @@ public final class DeviceConnection {
             guard !isSending, !isEchoOfOwnUpload,
                   let header = PatchParser.parseUsbPerformanceHeader(payload: note.payload)
             else { return }
+            let before = (playingSlots, keyboardSlots)
             devicePerformance = header.settings
             devicePerformanceName = header.name
             devicePerformanceSection = header.section
+            reportSlotSelectionFromDevice(since: before)
             applyClock(from: header.settings)
             onDeviceGlobalPagesChange?(header.settings.globalPagesEnabled)
             scheduleVoiceRefresh()
 
         case G2UsbProtocol.subResponseSlotSelection:
             guard let enabled = G2UsbProtocol.decodeSlotSelection(note.payload) else { return }
+            let before = (playingSlots, keyboardSlots)
             applyPlayingSlots(enabled)
+            reportSlotSelectionFromDevice(since: before)
             scheduleVoiceRefresh()
 
         case G2UsbProtocol.subResponseKeyboardFocus:
             guard let keyboard = G2UsbProtocol.decodeSlotSelection(note.payload) else { return }
+            let before = (playingSlots, keyboardSlots)
             applyKeyboardSlots(keyboard)
+            reportSlotSelectionFromDevice(since: before)
 
         case G2UsbProtocol.subResponseSelectVariation:
             guard let variation = note.payload.first else { return }
@@ -677,8 +806,12 @@ public final class DeviceConnection {
 
     /// Czy to, co właśnie przyszło, jest jeszcze echem naszej własnej wysyłki
     /// (patrz `ignoreDeviceReloadsUntil`).
+    ///
+    /// A structure change can wait in the queue longer than that time lasts (another question to the G2
+    /// is still open). As long as one is on its way, a new slot version is its echo: read back as a patch
+    /// loaded on the G2, it would clear the undo history and the file of the slot (#279).
     private var isEchoOfOwnUpload: Bool {
-        Date() < ignoreDeviceReloadsUntil
+        structureSyncsInFlight > 0 || Date() < ignoreDeviceReloadsUntil
     }
 
     /// Wskaźniki rozkładamy tylko dla slotu, który jest na ekranie — dla pozostałych
@@ -707,7 +840,9 @@ public final class DeviceConnection {
 
     private func updateMeters(slot: Int, payload: [UInt8]) {
         guard let patch = patchForSlot?(slot) else { return }
-        let readings = G2VisualStream.decodeVolumeData(payload, layout: layout(for: patch, slot: slot))
+        let layout = layout(for: patch, slot: slot)
+        let readings = G2VisualStream.decodeVolumeData(payload, layout: layout)
+        levels.record(readings.meters, slot: slot, patch: patch, signature: layout.signature)
         if slotLevels.indices.contains(slot), let level = G2VisualStream.slotLevel(readings, patch: patch),
            slotLevels[slot] != level
         {
@@ -717,11 +852,11 @@ public final class DeviceConnection {
         guard slot == activeSlot else { return }
         // Bez tego porównania canvas przerysowywałby się 20×/s także wtedy, gdy nic nie
         // gra i wszystkie wskaźniki stoją na zerze.
-        guard readings.meters != meters || readings.ledGroups != ledGroups || slot != meterSlot
-        else { return }
-        meterSlot = slot
-        meters = readings.meters
-        ledGroups = readings.ledGroups
+        // Każde pole osobno: zapis tej samej wartości też budzi widoki, więc ruch samych
+        // wskaźników odświeżał wszystkie wiersze Sequence Editora (czytają `ledGroups`).
+        if slot != meterSlot { meterSlot = slot }
+        if readings.meters != meters { meters = readings.meters }
+        if readings.ledGroups != ledGroups { ledGroups = readings.ledGroups }
     }
 
     /// Pojedyncze diody (`0x39`) — obwiednie, LFO, „Link" sekwencera. Ten sam odsiew co
@@ -730,7 +865,7 @@ public final class DeviceConnection {
         guard slot == activeSlot, let patch = patchForSlot?(slot) else { return }
         let readings = G2VisualStream.decodeLedData(payload, layout: layout(for: patch, slot: slot))
         guard readings != leds || slot != meterSlot else { return }
-        meterSlot = slot
+        if slot != meterSlot { meterSlot = slot }
         leds = readings
     }
 
@@ -948,40 +1083,59 @@ public final class DeviceConnection {
             // komunikatów po `0x1F` odbieramy w trakcie własnych komend, a te potrafią
             // wyrzucić zaległy pakiet razem ze śmieciami (`resynchronizeExtended`).
             await self.withLoadProgress("Loading from the G2…") {
-                if let header = try? await self.readDevicePerformanceHeader() {
-                    self.devicePerformance = header.settings
-                    self.devicePerformanceName = header.name
-                    self.devicePerformanceSection = header.section
-                    self.applyClock(from: header.settings)
-                    self.onDeviceGlobalPagesChange?(header.settings.globalPagesEnabled)
-                    // Nowy performance = nowy stan zegara. Oryginał pyta o niego dokładnie
-                    // w tym momencie: `CSynth` zapala flagę „informacja o zegarze
-                    // nieaktualna" przy odtwarzaniu modelu synta, a `CleanDirtyData`
-                    // wysyła wtedy `SendClockInfoRequests` → [[Docs/ui/master-clock]] §6.2.
-                    await self.refreshClockInfo()
-                    self.scheduleVoiceRefresh()
-                    // Focus też jest w nagłówku (bity 3–2 drugiego bajtu sekcji 0x11)
-                    // i oryginał bierze go WŁAŚNIE STĄD: `HandlePerformanceHeaderDump`
-                    // zgłasza `FocusedSlotChangedFromSynth` i robi `PatchViewSelect`
-                    // tym samym bajtem, którym robi to obsługa 0x09. Performance
-                    // załadowany na froncie przestawia focus BEZ osobnego 0x09, więc
-                    // bez tego ramka zostawała na slocie sprzed zmiany.
-                    self.activeSlot = header.settings.focusedSlot
+                await self.adoptDevicePerformanceHeader()
+                if self.mayReplaceEditorContent?() ?? true {
+                    await self.adoptDevicePatches()
                 }
-                guard self.mayReplaceEditorContent?() ?? true else { return }
-                do {
-                    let patches = try await self.manager.reloadAllPatches()
-                    self.clearVisuals()
-                    self.confirmSlots(0 ..< G2UsbProtocol.maxSlots)
-                    self.onDevicePatchesReloaded?(patches)
-                    // Widok idzie na slot, który ma focus NA URZĄDZENIU. Bez tego edytor po
-                    // przejęciu zawartości Norda zostawałby na slocie A, choć na froncie
-                    // świeci już inny — a to właśnie przełączenie focusu bywa powodem odczytu.
-                    self.onDeviceSlotChange?(self.activeSlot)
-                } catch {
-                    self.status = .error(error.localizedDescription)
+                // `0x1F` przychodzi też po przycisku PERF na Nordzie i nie mówi, jaki tryb
+                // jest teraz. Pytanie idzie na końcu: gdyby zawiodło, patche już są.
+                if let synth = try? await self.manager.readSynthSettings() {
+                    self.synthSettings = synth.settings
+                    self.synthSettingsRaw = synth.raw
+                    self.performanceMode = synth.settings.performanceMode
                 }
             }
+        }
+    }
+
+    /// Nagłówek performance'u z Norda po zmianie całej zawartości: selekcja, zegar, focus.
+    private func adoptDevicePerformanceHeader() async {
+        guard let header = try? await readDevicePerformanceHeader() else { return }
+        devicePerformance = header.settings
+        devicePerformanceName = header.name
+        devicePerformanceSection = header.section
+        applyClock(from: header.settings)
+        onDeviceGlobalPagesChange?(header.settings.globalPagesEnabled)
+        // Nowy performance = nowy stan zegara. Oryginał pyta o niego dokładnie
+        // w tym momencie: `CSynth` zapala flagę „informacja o zegarze
+        // nieaktualna" przy odtwarzaniu modelu synta, a `CleanDirtyData`
+        // wysyła wtedy `SendClockInfoRequests` → [[Docs/ui/master-clock]] §6.2.
+        await refreshClockInfo()
+        scheduleVoiceRefresh()
+        // Focus też jest w nagłówku (bity 3–2 drugiego bajtu sekcji 0x11)
+        // i oryginał bierze go WŁAŚNIE STĄD: `HandlePerformanceHeaderDump`
+        // zgłasza `FocusedSlotChangedFromSynth` i robi `PatchViewSelect`
+        // tym samym bajtem, którym robi to obsługa 0x09. Performance
+        // załadowany na froncie przestawia focus BEZ osobnego 0x09, więc
+        // bez tego ramka zostawała na slocie sprzed zmiany.
+        activeSlot = header.settings.focusedSlot
+    }
+
+    /// Cztery sloty z Norda do edytora. `requested` — prosił o nie użytkownik (zmiana trybu):
+    /// czytamy wszystkie bez względu na numery wersji, a podmiana jest krokiem Undo.
+    private func adoptDevicePatches(requested: Bool = false) async {
+        do {
+            let patches = try await manager.reloadAllPatches(force: requested)
+            clearVisuals()
+            confirmSlots(0 ..< G2UsbProtocol.maxSlots)
+            heldEdits = []
+            onDevicePatchesReloaded?(patches, requested)
+            // Widok idzie na slot, który ma focus NA URZĄDZENIU. Bez tego edytor po
+            // przejęciu zawartości Norda zostawałby na slocie A, choć na froncie
+            // świeci już inny — a to właśnie przełączenie focusu bywa powodem odczytu.
+            onDeviceSlotChange?(activeSlot)
+        } catch {
+            status = .error(error.localizedDescription)
         }
     }
 
@@ -994,6 +1148,7 @@ public final class DeviceConnection {
                 // wskazują już na cudze moduły — do czasu następnego pakietu lepiej nic.
                 if slot == meterSlot { clearVisuals() }
                 confirmSlots([slot])
+                dropHeldEdits(slots: slot ..< slot + 1)
                 onDevicePatchReloaded?(slot, patch)
             } catch {
                 status = .error(error.localizedDescription)
@@ -1159,6 +1314,16 @@ public final class DeviceConnection {
 
     // MARK: - Wyjścia do urządzenia
 
+    /// What an upload of a single patch does with the playing slots, keyboard and focus.
+    public enum SlotLights: Equatable, Sendable {
+        /// A load: the slot starts playing, the keyboard follows `LoadedPatchKeyboard`.
+        case load
+        /// A patch of a performance whose settings say which slots play: nothing changes.
+        case keep
+        /// ⌘Z of a load: the slots and focus from before come back.
+        case restore(PatchState.SlotPlayState)
+    }
+
     private static let slotLabels = ["A", "B", "C", "D"]
 
     /// Wgrywa zawartość edytora do Norda. Tak działa oryginał Clavii: slot urządzenia jest
@@ -1182,31 +1347,93 @@ public final class DeviceConnection {
     /// `firstSlot` mówi, do którego slotu trafia pierwszy patch z tablicy. Domyślne zero
     /// obsługuje otwarcie pliku (cały dokument od slotu A); File → New Patch czyści tylko
     /// slot z focusem i wysyła jeden pusty patch pod jego numer.
+    /// `lights` — what a single patch does with the playing slots and keyboard (`SlotLights`).
     /// `headerSent` mówi, że sekcja `0x11` z tymi samymi ustawieniami **już leży
     /// w urządzeniu** (wysłał ją `send(_:)` przed slotami). Wtedy sloty grające,
     /// klawiatura i zegar są nią opisane i nie powtarzamy ich osobnymi komendami.
     public func upload(patches: [G2Patch], activeSlot: Int, performance: G2PerformanceSettings? = nil,
                        fileData: Data? = nil, slotFiles: [Data?] = [], fileName: String = "",
                        firstSlot: Int = 0, headerSent: Bool = false,
-                       giveBack: PatchState.SlotPlayState? = nil) async
+                       lights: SlotLights = .load) async
     {
         guard status == .connected, !patches.isEmpty else { return }
+        // Te patche niosą już wszystko, co widać — także zmiany, które na nie czekały.
+        dropHeldEdits(slots: firstSlot ..< firstSlot + patches.count)
         if isSending {
             pendingUpload = (patches, activeSlot, performance, fileData, slotFiles, fileName, firstSlot,
-                             headerSent, giveBack)
+                             headerSent, lights)
             return
         }
+        deliveries += 1
         await performUpload(patches: patches, activeSlot: activeSlot, performance: performance,
                             fileData: fileData, slotFiles: slotFiles, fileName: fileName,
-                            firstSlot: firstSlot, headerSent: headerSent, giveBack: giveBack)
+                            firstSlot: firstSlot, headerSent: headerSent, lights: lights)
         while let next = pendingUpload {
             pendingUpload = nil
             await performUpload(patches: next.patches, activeSlot: next.activeSlot,
                                 performance: next.performance,
                                 fileData: next.fileData, slotFiles: next.slotFiles, fileName: next.fileName,
                                 firstSlot: next.firstSlot, headerSent: next.headerSent,
-                                giveBack: next.giveBack)
+                                lights: next.lights)
         }
+        settleDelivery()
+        loadingSlots = []
+        await finishDelivery()
+    }
+
+    // MARK: - Zmiany, na które Nord jeszcze nie słucha
+
+    /// Odkłada zmianę, gdy Nord nie może jej teraz przyjąć. `false` = wysyłaj od razu.
+    /// Bez Norda nic nie odkładamy: po podłączeniu i tak jedzie cała zawartość.
+    /// A slot the G2 is not on yet waits as well (#266): `activeSlot` follows `selectedSlot` a moment later, so an edit
+    /// made by the very click that chose the slot came too early and was lost.
+    /// `anySlot` = a knob (`0x40`): the G2 takes it for a slot that is not selected too, silent or playing
+    /// (measured 2026-12-30, `USBProbe --unfocusedtest-slot`), so a knob of a global page plays at once.
+    private func hold(slot: Int, key: [Int]? = nil, anySlot: Bool = false,
+                      _ send: @escaping @MainActor (DeviceConnection) -> Void) -> Bool
+    {
+        guard hasLiveDevice else { return false }
+        var notListening = deliveries > 0 || (status == .connected && slot != activeSlot && !anySlot)
+        if case .error = status { notListening = true }
+        // Starsza zmiana tego slotu czeka, aż Nord do niego wróci — nowsza jej nie wyprzedza.
+        guard notListening || heldEdits.contains(where: { $0.slot == slot }) else { return false }
+        if let key, let last = heldEdits.last, last.slot == slot, last.key == key { heldEdits.removeLast() }
+        heldEdits.append(HeldEdit(slot: slot, key: key, send: send))
+        return true
+    }
+
+    /// Wysyła odłożone zmiany slotu aktywnego na Nordzie (komendy strukturalne działają tylko
+    /// na nim). Zmiany innych slotów czekają, aż Nord tam przejdzie.
+    private func releaseHeldEdits() {
+        guard status == .connected, deliveries == 0, !heldEdits.isEmpty else { return }
+        let ready = heldEdits.filter { $0.slot == activeSlot }
+        heldEdits.removeAll { $0.slot == activeSlot }
+        for edit in ready {
+            edit.send(self)
+        }
+    }
+
+    private func dropHeldEdits(slots: Range<Int>) {
+        heldEdits.removeAll { slots.contains($0.slot) }
+    }
+
+    /// Koniec `send` albo `upload`. Ostatnia trwająca wysyłka oddaje Nordowi slot, na który
+    /// użytkownik przeszedł w jej trakcie, i wypuszcza odłożone zmiany.
+    private func finishDelivery() async {
+        if deliveries == 1, let slot = slotChosenDuringDelivery {
+            slotChosenDuringDelivery = nil
+            if slot != activeSlot { await returnFocus(to: slot) }
+        }
+        deliveries -= 1
+        releaseHeldEdits()
+    }
+
+    /// Wszystkie sloty potwierdzone — ekran i Nord pokazują to samo. Odmowa Norda zostawia
+    /// połączenie, więc sam `status` o tym nie świadczy.
+    private func settleDelivery() {
+        guard status == .connected, unconfirmedSlots.isEmpty else { return }
+        awaitingDelivery?.markSentToDevice()
+        awaitingDelivery = nil
     }
 
     /// Strumienie sekcji per slot — treść komendy 0x37. Budujemy je z tych samych bajtów,
@@ -1247,19 +1474,24 @@ public final class DeviceConnection {
 
     private func performUpload(patches: [G2Patch], activeSlot: Int, performance: G2PerformanceSettings?,
                                fileData: Data?, slotFiles: [Data?], fileName: String, firstSlot: Int,
-                               headerSent: Bool, giveBack: PatchState.SlotPlayState?) async
+                               headerSent: Bool, lights: SlotLights) async
     {
         guard status == .connected, !patches.isEmpty else { return }
-        // Pojedynczy patch idzie do Norda z „Vol: Off" w grającej wariacji, a „On" wraca, gdy
-        // Nord ma go już na DSP-ach — inaczej zaczynał grać w trakcie ładowania i początek się
-        // przycinał (prośba użytkownika 2026-11-03). Ekran cały czas pokazuje „On".
-        var patches = patches
-        var loadingMute: Int?
-        if patches.count == 1, let silenced = Self.silencedWhileLoading(patches[0]) {
-            patches[0] = silenced
-            loadingMute = silenced.activeVariation
-        }
+        // Read before the patches go out: the G2 switches a written slot on by itself.
+        let lightsBefore = (enabled: playingSlots, keyboard: keyboardSlots)
+        let lightsKnown = lightsBefore.enabled.count == G2UsbProtocol.maxSlots
+        // Każdy patch idzie do Norda z „Vol: Off" w grającej wariacji, a „On" wraca, gdy Nord ma
+        // wszystkie na DSP-ach — inaczej zaczynał grać w trakcie ładowania i początek się przycinał
+        // (prośba użytkownika 2026-11-03). Ekran cały czas pokazuje „On". Do 2026-12-31 dotyczyło to
+        // tylko jednego patcha naraz, więc „Like the original editor" (patch do A, B–D puste) grało za wcześnie.
         let base = min(max(firstSlot, 0), G2UsbProtocol.maxSlots - 1)
+        var patches = patches
+        var muted: [(slot: Int, variation: Int)] = []
+        for index in patches.indices.prefix(G2UsbProtocol.maxSlots - base) {
+            guard let silenced = Self.silencedWhileLoading(patches[index]) else { continue }
+            patches[index] = silenced
+            muted.append((base + index, silenced.activeVariation))
+        }
         let targets = Array(patches.prefix(G2UsbProtocol.maxSlots - base))
         let streams = sectionStreams(fileData: fileData, slotFiles: slotFiles, patches: patches,
                                      performance: performance)
@@ -1293,7 +1525,7 @@ public final class DeviceConnection {
                 try await manager.sendPatch(named, toSlot: UInt8(slot),
                                             sectionStream: stream.isEmpty ? nil : stream)
                 self.activeSlot = slot
-                confirmSlots([slot])
+                slotsDelivered([slot])
             } catch {
                 // Zerwane łącze (#146) to nie odmowa Norda. `.error` zatrzymuje `send` przed
                 // uznaniem patcha za wysłany — po ponownym połączeniu `tick` dośle go sam.
@@ -1306,10 +1538,16 @@ public final class DeviceConnection {
                 // dostawać zmian na żywo, jakby wszystko było w porządku.
                 unconfirmedSlots[slot] = slotFiles.indices.contains(offset) ? slotFiles[offset] : nil
                 uploadFailure = Self.uploadFailureMessage(slot: slot, error: error)
+                awaitingDelivery?.markNotOnDevice()
+                // Dalsze sloty w ogóle nie poszły, więc przyjęcie samego poprawionego nie
+                // wystarczy, by uznać dokument za wysłany.
+                if offset + 1 < targets.count { awaitingDelivery = nil }
                 // Bez `status = .error`, tak jak przy `bankLoadError`: odrzucony patch to nie
                 // zerwane połączenie, a błąd blokował na 2 s (do `tick`) każdą wysyłkę —
                 // także tę z poprawionym patchem. Zerwany kabel i tak wykryje `tick`.
                 print("[G2] upload to slot \(slot) failed: \(error.localizedDescription)")
+                // The slots before it are on the G2 already: they get their sound back.
+                try? await unmuteAfterLoad(muted.filter { $0.slot < slot })
                 return
             }
         }
@@ -1340,14 +1578,15 @@ public final class DeviceConnection {
                     try await manager.setSlotSelection(enabled, keyboard: keyboard)
                 }
                 try await manager.selectSlot(UInt8(target))
+                try await unmuteAfterLoad(muted)
             } catch {
                 status = .error(error.localizedDescription)
             }
             ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0)
             return
         }
-        // Pojedynczy patch: `CSynth::DownloadPatch` w oryginale WŁĄCZA slot docelowy
-        // i daje mu focus — nie gasi pozostałych.
+        // Pojedynczy patch: oryginał WŁĄCZA slot docelowy i daje mu focus — nie gasi
+        // pozostałych i nie rusza klawiatury (`LoadedPatchKeyboard` pozwala to zmienić).
         var enabled: [Bool]
         var keyboard: [Bool]
         if let performance, targets.count > 1 {
@@ -1355,14 +1594,22 @@ public final class DeviceConnection {
             keyboard = performance.slots.map(\.keyboard)
             enabled[target] = true
             if !keyboard.contains(true) { keyboard[target] = true }
+        } else if lights == .keep, lightsKnown, lightsBefore.enabled.contains(true) {
+            (enabled, keyboard) = lightsBefore
         } else {
             let empty = targets.indices
                 .filter { targets[$0].voiceModules.isEmpty && targets[$0].fxModules.isEmpty }
                 .map { base + $0 }
-            (enabled, keyboard) = Self.slotSelectionAfterPatchUpload(playing: playingSlots, keyboard: keyboardSlots,
-                                                                     target: target, emptySlots: empty)
+            let single = targets.count == 1
+            (enabled, keyboard) = Self.slotSelectionAfterPatchUpload(
+                playing: single ? lightsBefore.enabled : playingSlots,
+                keyboard: single ? lightsBefore.keyboard : keyboardSlots,
+                target: target, emptySlots: empty, loadedKeyboard: single ? .stored : .unchanged
+            )
         }
-        // ⌘Z of a load that had switched the slot on: what played before it, and its focus.
+        // ⌘Z of a load: what played before it, and its focus.
+        var giveBack: PatchState.SlotPlayState?
+        if case let .restore(before) = lights { giveBack = before }
         if let giveBack {
             (enabled, keyboard) = (giveBack.playing, giveBack.keyboard)
         }
@@ -1373,10 +1620,10 @@ public final class DeviceConnection {
             applyKeyboardSlots(keyboard)
             self.activeSlot = focus
             try await manager.selectSlot(UInt8(focus))
-            if giveBack != nil { onSlotSelectionEdited?(playingSlots, keyboardSlots) }
-            if let loadingMute {
-                try await unmuteAfterLoad([(target, loadingMute)])
-            }
+            // What a load switched on belongs to the performance, as in the original.
+            let loaded = targets.count == 1 && lights != .keep && lightsKnown && (enabled, keyboard) != lightsBefore
+            if giveBack != nil || loaded { onSlotSelectionEdited?(playingSlots, keyboardSlots) }
+            try await unmuteAfterLoad(muted)
         } catch {
             status = .error(error.localizedDescription)
         }
@@ -1404,12 +1651,16 @@ public final class DeviceConnection {
         return silenced
     }
 
+    /// Tests on a G2 that sends no load report shorten it.
+    @ObservationIgnored var loadReportTimeout: TimeInterval = 1
+
     /// „Vol: On" po załadowaniu. Gotowość mówi raport obciążenia (`0x72`): Nord nadaje go sam
-    /// ~150 ms po `0x37`, gdy patch stoi już na DSP-ach. Slot, który nie gra, raportu nie
-    /// dostaje, więc na niego nie czekamy (najwyżej 0,6 s). Performance włącza sloty razem.
+    /// ~150 ms po `0x37`, gdy patch stoi już na DSP-ach; duży patch przed trzema pustymi slotami dostał go
+    /// po 0,57 s (zmierzone 2026-12-31), więc czekamy najwyżej 1 s. Slot, który nie gra, raportu nie
+    /// dostaje, więc na niego nie czekamy. Sloty włączają się razem.
     private func unmuteAfterLoad(_ slots: [(slot: Int, variation: Int)]) async throws {
         guard !slots.isEmpty else { return }
-        let deadline = Date().addingTimeInterval(0.6)
+        let deadline = Date().addingTimeInterval(loadReportTimeout)
         let playing = playingSlots
         func waiting(_ slot: Int) -> Bool {
             patchLoad[slot] == nil && (!playing.indices.contains(slot) || playing[slot])
@@ -1439,13 +1690,17 @@ public final class DeviceConnection {
               let original = state.performanceFileData
         else { return false }
         declinedLargePerformance = false
+        // Jedna kopia na całą wysyłkę: pytanie o dużą performance może wisieć długo, a lustro
+        // Norda ma dostać dokładnie to, co pojechało.
+        let slots = state.slots
+        dropHeldEdits(slots: slots.indices)
         do {
             // Te same bajty, które trafiłyby do pliku przy `Save` — czyli to, co widać
             // na ekranie, a nie to, co leżało w pliku przed edycją. Każdy slot z „Vol: Off"
             // na czas ładowania, jak pojedynczy patch w `performUpload`.
-            let silenced = state.slots.map { Self.silencedWhileLoading($0.trimmedToModuleDefinitions()) }
+            let silenced = slots.map { Self.silencedWhileLoading($0.trimmedToModuleDefinitions()) }
             let current = try PatchParser.saveAll(originalData: original,
-                                                  patches: zip(silenced, state.slots).map {
+                                                  patches: zip(silenced, slots).map {
                                                       $0 ?? $1.trimmedToModuleDefinitions()
                                                   },
                                                   performance: state.performance)
@@ -1467,14 +1722,14 @@ public final class DeviceConnection {
             defer { sendProgress = nil }
             try await manager.sendCompletePerformanceDump(
                 name: state.performanceName, headerSection: header,
-                slotStreams: streams, knobMapSection: knobs, patches: state.slots
+                slotStreams: streams, knobMapSection: knobs, patches: slots
             )
 
             devicePerformance = state.performance
             devicePerformanceSection = header
             devicePerformanceName = state.performanceName
             applyClock(from: state.performance)
-            confirmSlots(0 ..< G2UsbProtocol.maxSlots)
+            slotsDelivered(0 ..< G2UsbProtocol.maxSlots)
             let target = min(max(state.selectedSlot, 0), G2UsbProtocol.maxSlots - 1)
             activeSlot = target
             try await manager.selectSlot(UInt8(target))
@@ -1492,10 +1747,12 @@ public final class DeviceConnection {
 
     /// Wołane, gdy użytkownik przełączy slot w edytorze — Nord ma wejść w tryb edycji
     /// tego samego slotu (`SUB_COMMAND_SELECT_SLOT`), tak jak robi to oryginalny edytor.
-    public func selectTargetSlot(_ slot: Int) async {
+    /// `wakesSilentSlot: false` = the slot was not clicked, ⌘Z led there (`PatchState.undo`): a muted slot stays muted.
+    public func selectTargetSlot(_ slot: Int, wakesSilentSlot: Bool = true) async {
         let slotChanged = activeSlot != slot
         activeSlot = slot
         if slotChanged { clearVisuals() }
+        if deliveries > 0 { slotChosenDuringDelivery = slot }
         guard status == .connected else { return }
         do {
             // Jak Slot Selection Info (SelectSlot) w oryginale: slot, który JUŻ GRA, zostaje
@@ -1503,7 +1760,7 @@ public final class DeviceConnection {
             // wybiera użytkownik (`SilentSlotClick`): oryginał czyni go jedynym grającym,
             // domyślnie dokładamy go do grających.
             let alreadyPlaying = playingSlots.indices.contains(slot) && playingSlots[slot]
-            if !alreadyPlaying,
+            if wakesSilentSlot, !alreadyPlaying, !loadingSlots.contains(slot),
                let selection = SilentSlotClick.stored.selection(
                    clicking: slot, playing: playingSlots, keyboard: keyboardSlots,
                    slotCount: G2UsbProtocol.maxSlots
@@ -1515,6 +1772,7 @@ public final class DeviceConnection {
                 onSlotSelectionEdited?(playingSlots, keyboardSlots)
             }
             if slotChanged { try await manager.selectSlot(UInt8(slot)) }
+            releaseHeldEdits()
         } catch {
             status = .error(error.localizedDescription)
         }
@@ -1533,12 +1791,14 @@ public final class DeviceConnection {
         return keyboard
     }
 
-    /// Sloty grające po wgraniu patchy bez ustawień performance'u: docelowy gra, a sloty,
+    /// Sloty grające i klawiatura po wgraniu patchy bez ustawień performance'u: docelowy gra, a sloty,
     /// które właśnie dostały PUSTY patch, gasną — inaczej po opcji „jak oryginał” (patch
     /// w A, B–D puste) świeciły sloty grające w poprzednim performansie (2026-10-15).
     /// Pozostałe zostają jak były, tak jak w oryginale (`CSynth::DownloadPatch` nie gasi).
     nonisolated static func slotSelectionAfterPatchUpload(playing: [Bool], keyboard: [Bool], target: Int,
-                                                          emptySlots: [Int]) -> (enabled: [Bool], keyboard: [Bool])
+                                                          emptySlots: [Int],
+                                                          loadedKeyboard: LoadedPatchKeyboard = .unchanged)
+        -> (enabled: [Bool], keyboard: [Bool])
     {
         let count = G2UsbProtocol.maxSlots
         var enabled = playing.count == count ? playing : [Bool](repeating: false, count: count)
@@ -1548,6 +1808,11 @@ public final class DeviceConnection {
             keys[slot] = false
         }
         enabled[target] = true
+        switch loadedKeyboard {
+        case .unchanged: break
+        case .add: keys[target] = true
+        case .move: keys = keys.indices.map { $0 == target }
+        }
         if !keys.contains(true) { keys[target] = true }
         return (enabled, keys)
     }
@@ -1583,6 +1848,15 @@ public final class DeviceConnection {
         }
     }
 
+    /// Selekcja zmieniona NA PANELU Norda idzie też do dokumentu — inaczej pasek slotów
+    /// szedł za Nordem, a zakładka Performance i zapis `.prf2` zostawały przy starej
+    /// (zgłoszenie 2026-11-29). Tylko przy faktycznej zmianie: nagłówek z samą nową
+    /// nazwą czy tempem nie rusza dokumentu.
+    private func reportSlotSelectionFromDevice(since before: ([Bool], [Bool])) {
+        guard playingSlots != before.0 || keyboardSlots != before.1 else { return }
+        onSlotSelectionEdited?(playingSlots, keyboardSlots)
+    }
+
     private func applyKeyboardSlots(_ keyboard: [Bool]) {
         var performance = devicePerformance ?? G2PerformanceSettings()
         for (index, value) in keyboard.enumerated() where performance.slots.indices.contains(index) {
@@ -1591,31 +1865,50 @@ public final class DeviceConnection {
         devicePerformance = performance
     }
 
-    /// Przestawia Norda w tryb Performance / Patch (`0x3E` Performance Mode Change).
+    /// Przestawia Norda w tryb Performance / Patch (`0x3E` Performance Mode Change)
+    /// i pokazuje jego patche z tego trybu: Nord trzyma osobne cztery sloty dla każdego.
+    /// O niezapisaną pracę pyta menu i pasek przed wywołaniem.
+    ///
     /// W trybie Patch gra dokładnie jeden slot, więc selekcja slotów przestaje mieć
     /// znaczenie — dlatego przyciski slotów pytają o ten stan → [[Docs/usb/slots]].
     public func setPerformanceMode(_ performance: Bool) async {
-        guard status == .connected, performanceMode != performance else { return }
-        do {
-            try await manager.setPerformanceMode(performance)
+        guard status == .connected, acceptsPatchChange, performanceMode != performance else { return }
+        reloadAllTask?.cancel()
+        reloadTasks.values.forEach { $0.cancel() }
+        reloadTasks.removeAll()
+        ignoreDeviceReloadsUntil = .distantFuture
+        defer { ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0) }
+        await withLoadProgress(Self.modeProgress(performance)) {
+            do {
+                try await manager.setPerformanceMode(performance)
+            } catch {
+                status = .error(error.localizedDescription)
+                return
+            }
+            bankLoads = [:]
+            patchLoad = [:]
+            await adoptDevicePerformanceHeader()
+            await adoptDevicePatches(requested: true)
+            // Na końcu: krok Undo zapamiętuje tryb sprzed podmiany.
             performanceMode = performance
-        } catch {
-            status = .error(error.localizedDescription)
         }
+    }
+
+    private static func modeProgress(_ performance: Bool) -> String {
+        performance ? "Switching the G2 to Performance mode…" : "Switching the G2 to Patch mode…"
     }
 
     /// Tryb Norda idzie za otwieranym dokumentem (decyzja użytkownika 2026-09-21,
     /// `PatchOpenMode`). Oryginał przełącza pełnym `0x03`, my `0x3E` — i **tylko przy
     /// faktycznej zmianie**: `0x3E` w trybie, który już jest, rozjeżdżał strumień (Nord
     /// zapowiadał dwie odpowiedzi i żadnej nie dostarczał, zmierzone 2026-10-15).
-    /// Ograniczenie: przełączenie przyciskiem na froncie Norda nie przychodzi kablem
-    /// (nasłuch 2026-10-15), a pytać o tryb (`0x02`) w trakcie sesji nie wolno — też
-    /// rozjeżdżało strumień. Zapamiętany tryb to więc ten z podłączenia i z naszych zmian.
+    /// Zapamiętany tryb pochodzi z podłączenia, z naszych zmian i z odczytu po `0x1F`
+    /// (`scheduleReloadAll`).
     /// Brak potwierdzenia nie zatrzymuje wysyłki dokumentu — bez niej ekran i Nord
     /// rozjeżdżały się (pusty slot na ekranie, w Nordzie stary patch).
     private func followDocumentMode(_ performance: Bool) async {
         guard status == .connected, performanceMode != performance else { return }
-        sendProgress = performance ? "Switching the G2 to Performance mode…" : "Switching the G2 to Patch mode…"
+        sendProgress = Self.modeProgress(performance)
         defer { sendProgress = nil }
         do {
             try await manager.setPerformanceMode(performance)
@@ -1682,16 +1975,29 @@ public final class DeviceConnection {
     /// Zwraca, czy urządzenie **ma teraz ten nagłówek** — wysłany przed chwilą albo
     /// identyczny z tym, który już w nim leżał. Od tego zależy, czy sloty i zegar
     /// wymagają jeszcze osobnych komend (patrz `performUpload`).
+    /// `resendsOverOtherLights` — send the same section again when the slots lit on the G2
+    /// are no longer the ones it names (a song's settings arriving a second time).
     @discardableResult
-    public func sendPerformanceHeader(_ performance: G2PerformanceSettings, fileData: Data?) async -> Bool {
+    public func sendPerformanceHeader(_ performance: G2PerformanceSettings, fileData: Data?,
+                                      resendsOverOtherLights: Bool = false) async -> Bool
+    {
         guard status == .connected,
               let section = performanceHeaderSection(performance, fileData: fileData)
         else { return false }
-        if section == devicePerformanceSection { return true } // urządzenie ma już to samo
+        // Urządzenie ma już to samo — o ile zegar nie ruszył się od wysłania tej sekcji, bo zmiany
+        // tempa z paska (`0x3F`) jej nie przepisują (#207).
+        let otherLights = resendsOverOtherLights
+            && (performance.slots.map(\.enabled) != playingSlots || performance.slots.map(\.keyboard) != keyboardSlots)
+        if section == devicePerformanceSection, performance.masterClock == internalClockBPM,
+           performance.masterClockRunning == clockRunning, !otherLights { return true }
         do {
             try await manager.setPerformanceHeader(section: section)
             devicePerformance = performance
             devicePerformanceSection = section
+            applyClock(from: performance) // sekcja przestawia też zegar Norda (#207)
+            // Sekcja niesie też fokus — z pliku, nie slot wybrany od jego otwarcia — a zmiany na żywo
+            // idą tylko do `activeSlot` (#206).
+            if performance.focusedSlot != activeSlot { await returnFocus(to: activeSlot) }
             return true
         } catch {
             status = .error(error.localizedDescription)
@@ -1725,13 +2031,15 @@ public final class DeviceConnection {
     /// i milczy, gdy są równe). Po wysłaniu zapamiętujemy nowy stan jako stan urządzenia
     /// — kolejne otwarcie okna ma pokazać to, co przed chwilą poszło w kabel.
     public func sendSynthSettings(_ settings: G2SynthSettings) async {
-        guard status == .connected, let original = synthSettingsRaw,
-              settings != synthSettings else { return }
+        guard status == .connected, let original = synthSettingsRaw else { return }
+        var settings = settings
+        // Okno trzyma kopię sprzed otwarcia, a trybu w nim nie ma.
+        settings.performanceMode = performanceMode ?? settings.performanceMode
+        guard settings != synthSettings else { return }
         do {
             try await manager.setSynthSettings(settings, original: original)
             synthSettingsRaw = G2UsbProtocol.synthSettingsPayload(applying: settings, to: original)
             synthSettings = settings
-            performanceMode = settings.performanceMode
         } catch {
             status = .error(error.localizedDescription)
         }
@@ -1804,6 +2112,9 @@ public final class DeviceConnection {
             guard !Task.isCancelled else { return }
             self?.finishBankLoad()
         }
+        let lightsBefore = (enabled: playingSlots, keyboard: keyboardSlots)
+        if entry.kind == .patch { loadingSlots.insert(slot) }
+        defer { loadingSlots.remove(slot) }
         do {
             try await manager.loadFromBank(slot: targetSlot, bank: entry.bank, patch: entry.patch)
             // Performance zastępuje wszystkie cztery sloty, patch rozbija performance.
@@ -1811,10 +2122,28 @@ public final class DeviceConnection {
                 bankLoads[4] = nil
                 bankLoads[slot] = entry.id
             }
+            if entry.kind == .patch { await lightLoadedSlot(slot, before: lightsBefore) }
         } catch {
             // Zerwany kabel i tak wykryje pętla `tick` — tu zostaje tylko powód dla panelu.
             bankLoadError = "Could not load “\(entry.name)”: \(error.localizedDescription)"
             finishBankLoad()
+        }
+    }
+
+    /// A bank patch lands in a slot like a patch from a file: the slot plays, the keyboard
+    /// goes where `LoadedPatchKeyboard` says.
+    private func lightLoadedSlot(_ slot: Int, before: (enabled: [Bool], keyboard: [Bool])) async {
+        guard before.enabled.count == G2UsbProtocol.maxSlots, before.enabled.indices.contains(slot) else { return }
+        let lights = Self.slotSelectionAfterPatchUpload(playing: before.enabled, keyboard: before.keyboard,
+                                                        target: slot, emptySlots: [], loadedKeyboard: .stored)
+        guard lights != before else { return }
+        do {
+            try await manager.setSlotSelection(lights.enabled, keyboard: lights.keyboard)
+            applyPlayingSlots(lights.enabled)
+            applyKeyboardSlots(lights.keyboard)
+            onSlotSelectionEdited?(playingSlots, keyboardSlots)
+        } catch {
+            status = .error(error.localizedDescription)
         }
     }
 
@@ -1933,6 +2262,14 @@ public final class DeviceConnection {
             unconfirmedSlots[slot] = nil
         }
         if unconfirmedSlots.isEmpty { uploadFailure = nil }
+    }
+
+    /// A whole patch has just arrived in these slots. Knob turns still waiting belong to the one before (#264).
+    private func slotsDelivered(_ slots: some Sequence<Int>) {
+        let slots = Set(slots)
+        pendingParameters = pendingParameters.filter { !slots.contains($0.key.slot) }
+        confirmSlots(slots)
+        onSlotsDelivered?(slots)
     }
 
     // MARK: - Bank Upload (kopia banków na dysk)
@@ -2241,7 +2578,7 @@ public final class DeviceConnection {
         return header
     }
 
-    /// Nuta z klawiatury w edytorze (Virtual Keyboard, litery z Caps Lockiem, most Claude'a).
+    /// Nuta z klawiatury w edytorze (Virtual Keyboard, litery z Caps Lockiem, polecenie z zewnątrz).
     ///
     /// `0x56` jest jednogłosowe w samym firmware: Nord pamięta JEDEN numer nuty i jeden
     /// znacznik „wciśnięta”, a „puszczona” gasi to, co pod tym numerem leży. Druga nuta
@@ -2281,38 +2618,87 @@ public final class DeviceConnection {
 
     /// Paczka nut z wtyczki DAW dla slotu `slot` (0 = A).
     ///
-    /// Wirtualny G2: MIDI na jego wejście „Virtual G2", na kanale slotu z Synth Settings
-    /// i z dynamiką — gra tylko ten slot (`MidiNoteOutput`). Inaczej, a także gdy slot
-    /// nie słucha MIDI albo wejścia nie ma: `0x56` bez dynamiki, grają sloty z klawiaturą.
+    /// Tylko MIDI (decyzja 2026-11-29): Nord — port wybrany w oknie wtyczki (kabel do MIDI IN),
+    /// wirtualny G2 — jego wejście „Virtual G2". Kanał slotu z Synth Settings, z dynamiką,
+    /// także akordy. Bez portu, bez wejścia albo gdy slot nie słucha MIDI — nuty nie grają
+    /// (dawniej szły `0x56` przez USB: jedna nuta, bez dynamiki i bez czasu).
     ///
-    /// `0x56` idzie **w kolejności** — także między paczkami, dlatego każda czeka na
-    /// poprzednią. Osobne `Task` na nutę mogłyby zamienić wciśnięcie z puszczeniem
-    /// i zostawić wiszącą nutę.
-    ///
-    /// `port` — wejście MIDI wybrane w oknie wtyczki (kabel do Norda): nuty idą na kanał slotu
-    /// z Synth Settings, z dynamiką, także akordy. Bez portu albo gdy go nie ma — jak dotąd.
-    public func playNotes(_ notes: [(key: UInt8, velocity: UInt8, on: Bool)], slot: Int, port: String? = nil) {
+    /// `beat`/`bpm` — miejsce nuty w utworze według wtyczki. Gdy DAW wysyła zegar na
+    /// „G2 Editor Clock”, nuta wychodzi o godzinie, o której DAW gra ten beat (`MidiClockFollower`),
+    /// zamiast od razu — DAW liczy ścieżki z wyprzedzeniem, więc nuta przychodzi za wcześnie.
+    public func playNotes(_ notes: [(key: UInt8, velocity: UInt8, on: Bool)], slot: Int, port: String? = nil,
+                          beat: Double? = nil, bpm: Double? = nil, offset: Double = 0)
+    {
         guard status == .connected, !notes.isEmpty else { return }
+        if let beat, let bpm, midiClock.everSeen, !midiClock.isRunning {
+            // DAW policzył początek, zanim ruszył zegar — nuta czeka chwilę na pierwszy takt.
+            holdForClock((notes, slot, port, beat, bpm, offset))
+            return
+        }
         showDawNotes(notes, slot: slot)
-        if let port, !port.isEmpty, let slots = synthSettings?.slots, slots.indices.contains(slot), slots[slot].active,
-           noteOutput.send(notes.map { MidiNoteOutput.Note(key: $0.key, velocity: $0.velocity, on: $0.on) },
-                           channel: slots[slot].channel, to: port)
-        {
-            return
+        guard let slots = synthSettings?.slots, slots.indices.contains(slot), slots[slot].active else { return }
+        let midi = notes.map { MidiNoteOutput.Note(key: $0.key, velocity: $0.velocity, on: $0.on) }
+        let destinations = [port ?? "", isVirtualDevice ? MidiNoteOutput.virtualG2 : ""].filter { !$0.isEmpty }
+        for destination in destinations {
+            let time = noteTime(beat: beat, bpm: bpm, offset: offset, destination: destination)
+            if noteOutput.send(midi, channel: slots[slot].channel, to: destination, at: time) { return }
         }
-        if isVirtualDevice, let slots = synthSettings?.slots, slots.indices.contains(slot), slots[slot].active,
-           noteOutput.send(notes.map { MidiNoteOutput.Note(key: $0.key, velocity: $0.velocity, on: $0.on) },
-                           channel: slots[slot].channel, to: MidiNoteOutput.virtualG2)
-        {
-            return
-        }
-        noteTask = Task { [previous = noteTask, manager] in
-            await previous?.value
-            for note in notes {
-                try? await manager.playNote(note.key, on: note.on)
+    }
+
+    /// Wirtualne wejście zegara powstaje przy pierwszej wtyczce — edytor bez wtyczki go nie tworzy.
+    public func startMidiClock() {
+        guard midiClock.start() else { return }
+        midiClock.onRun = { [weak self] running in
+            guard running else { return }
+            Task { @MainActor in
+                // Przy przeskoku głowicy Logic potrafi wysłać Stop/Continue dwa razy — nuty czekają na ten,
+                // po którym zegar naprawdę biegnie.
+                guard self?.midiClock.isRunning == true else { return }
+                self?.releaseNotesWaitingForClock()
             }
         }
     }
+
+    /// Godzina wysłania nuty (0 = od razu). Nigdy wcześniej niż nuta już zaplanowana na to samo wejście —
+    /// puszczenie bez beatu (Stop, Panic) nie może wyprzedzić zaplanowanego wciśnięcia.
+    private func noteTime(beat: Double?, bpm: Double?, offset: Double, destination: String) -> UInt64 {
+        var time: UInt64 = 0
+        if let beat, let bpm, let planned = midiClock.hostTime(beat: beat, bpm: bpm, offsetMilliseconds: offset) {
+            time = planned
+        }
+        let now = HostClock.now
+        if let last = lastNoteTime[destination], last > max(time, now) { time = last }
+        guard time > now else { return 0 }
+        lastNoteTime[destination] = time
+        return time
+    }
+
+    private typealias WaitingNotes = (notes: [(key: UInt8, velocity: UInt8, on: Bool)], slot: Int, port: String?,
+                                      beat: Double, bpm: Double, offset: Double)
+
+    private func holdForClock(_ item: WaitingNotes) {
+        notesWaitingForClock.append(item)
+        guard notesWaitingForClock.count == 1 else { return }
+        // Zegar nie ruszył w porę (DAW przestał go wysyłać) — nuty grają od razu, żeby nie przepadły.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            self?.releaseNotesWaitingForClock()
+        }
+    }
+
+    private func releaseNotesWaitingForClock() {
+        let waiting = notesWaitingForClock
+        notesWaitingForClock = []
+        let running = midiClock.isRunning
+        for item in waiting {
+            playNotes(item.notes, slot: item.slot, port: item.port, beat: running ? item.beat : nil, bpm: item.bpm,
+                      offset: item.offset)
+        }
+    }
+
+    @ObservationIgnored private let midiClock = MidiClockFollower()
+    @ObservationIgnored private var lastNoteTime: [String: UInt64] = [:]
+    @ObservationIgnored private var notesWaitingForClock: [WaitingNotes] = []
 
     /// Kółko modulacji i inne kontrolery z klawiatury w oknie wtyczki: tylko MIDI (kabel albo Virtual G2) —
     /// USB nie ma na to komendy. Kanał slotu z Synth Settings.
@@ -2363,7 +2749,7 @@ public final class DeviceConnection {
     }
 
     /// Panic z wtyczki DAW: „puść" dla wszystkich 128 klawiszy slotu — tą samą drogą co nuty
-    /// z DAW-a (Virtual G2: MIDI na kanale slotu, inaczej `0x56` po kolei). Zawieszona nuta,
+    /// z DAW-a (MIDI na kanale slotu). Zawieszona nuta,
     /// której puszczenie zgubił DAW, gaśnie; puszczenie nietrzymanego klawisza nic nie robi.
     public func panic(slot: Int, port: String? = nil) {
         playNotes((0 ... 127).map { (key: UInt8($0), velocity: UInt8(0), on: false) }, slot: slot, port: port)
@@ -2373,17 +2759,17 @@ public final class DeviceConnection {
     /// MIDI i czy kanał globalny nie dubluje kanału slotu (nuta zagrałaby dwa razy).
     public func midiNotesWarnings(port: String, slots: [Int]) -> [String] {
         guard !port.isEmpty else { return [] }
-        guard MidiNoteOutput.destinationNames().contains(port) else {
-            return ["MIDI output “\(port)” not found — notes go over USB (one note, no velocity)."]
+        guard MidiNoteOutput.hasDestination(named: port) else {
+            return ["MIDI output “\(port)” not found — the G2 gets no notes."]
         }
         guard let settings = synthSettings else {
-            return ["The G2's Synth Settings are not read yet — notes go over USB until they are."]
+            return ["The G2's Synth Settings are not read yet — the G2 gets no notes until they are."]
         }
         var warnings: [String] = []
         for slot in slots where settings.slots.indices.contains(slot) {
             let letter = ["A", "B", "C", "D"][slot]
             if !settings.slots[slot].active {
-                warnings.append("Slot \(letter) does not listen to MIDI (Synth Settings) — its notes go over USB.")
+                warnings.append("Slot \(letter) does not listen to MIDI (Synth Settings) — it gets no notes.")
             } else if let global = settings.globalChannel, settings.slots[slot].channel == global {
                 warnings.append("Global channel \(global) is also Slot \(letter)'s channel — notes may sound twice.")
             }
@@ -2412,15 +2798,19 @@ public final class DeviceConnection {
 
     /// Fire-and-forget: gest gałki emituje dziesiątki wywołań/s, `SET_PARAM` i tak nie ma
     /// potwierdzenia (patrz `G2MidiManager.setParameterLive`) — nie ma na co czekać ani czego
-    /// pokazywać przy pojedynczej zgubionej ramce. `slot` musi się zgadzać z aktywnym slotem
-    /// urządzenia — inaczej to zmiana w pliku poza aktualnie widocznym/aktywnym slotem
-    /// (np. undo cofające edycję innego slotu .prf2), której hardware nie powinien dostać.
+    /// pokazywać przy pojedynczej zgubionej ramce. Slot nie musi być wybrany na Nordzie (`hold`, `anySlot`).
     ///
     /// `variation` to wariacja AKTYWNA patcha, nie zero — bez tego komenda dociera do
     /// urządzenia (i zostaje zapisana), ale nie słychać jej, bo Nord gra inną wariację.
     public func sendParameterLive(slot: Int, area: PatchArea, moduleID: Int, paramIndex: Int, value: Int, variation: Int) {
+        if hold(slot: slot, key: [0, Int(area.rawValue), moduleID, paramIndex, variation], anySlot: true, {
+            $0.sendParameterLive(slot: slot, area: area, moduleID: moduleID, paramIndex: paramIndex,
+                                 value: value, variation: variation)
+        }) { return }
         // Niepotwierdzony slot: wartość zostaje w edytorze i pojedzie z całym patchem.
-        guard status == .connected, slot == activeSlot, isSlotConfirmed(slot) else { return }
+        guard status == .connected, isSlotConfirmed(slot) else { return }
+        let change = G2ParameterChange(area: area, moduleID: moduleID, paramIndex: paramIndex, value: value)
+        if waitForStructure([change], slot: slot, variation: variation) { return }
         let targetSlot = UInt8(slot)
         Task {
             do {
@@ -2436,9 +2826,73 @@ public final class DeviceConnection {
         }
     }
 
-    /// Wszystkie parametry jednej gałki Patch Adjustera — jedną ramką, jak w oryginale.
+    /// Keeps values back while modules and cables are on their way. A module that is not there yet would lose them and
+    /// play with its defaults, and the G2 ignores a value that carries the session number from before a structure
+    /// change (#254). `false` = send them now.
+    private func waitForStructure(_ changes: [G2ParameterChange], slot: Int, variation: Int) -> Bool {
+        guard structureSyncsInFlight > 0 else { return false }
+        for change in changes {
+            let key = [slot, Int(change.area.rawValue), change.moduleID, change.paramIndex, variation]
+            waitingParameters.removeAll { $0.key == key }
+            waitingParameters.append((key, slot, change, variation))
+        }
+        return true
+    }
+
+    /// End of one structure change; the last one lets the waiting values go. New values keep waiting until the older
+    /// ones are out, so none overtakes another.
+    private func finishStructureSync() async {
+        while structureSyncsInFlight == 1, !waitingParameters.isEmpty {
+            let next = waitingParameters.removeFirst()
+            guard status == .connected else {
+                // After an error it waits like any other change (`hold`).
+                sendParameterLive(slot: next.slot, area: next.change.area, moduleID: next.change.moduleID,
+                                  paramIndex: next.change.paramIndex, value: next.change.value, variation: next.variation)
+                continue
+            }
+            guard isSlotConfirmed(next.slot) else { continue }
+            do {
+                try await manager.setParameterLive(slot: UInt8(next.slot), area: next.change.area, moduleID: next.change.moduleID,
+                                                   paramIndex: next.change.paramIndex, value: next.change.value,
+                                                   variation: next.variation)
+            } catch {
+                status = .error(error.localizedDescription)
+            }
+        }
+        structureSyncsInFlight -= 1
+    }
+
+    /// Switches a ClkGen off and on again on the device, after the structure changes queued before it, so that its
+    /// Active output rises once more. A slot being uploaded needs no pulse: a freshly loaded patch starts by itself.
+    public func restartClock(slot: Int, area: PatchArea, moduleID: Int, variation: Int) {
+        if slot != activeSlot, hold(slot: slot, {
+            $0.restartClock(slot: slot, area: area, moduleID: moduleID, variation: variation)
+        }) { return }
+        queueAfterStructureSync { device in
+            guard slot == device.activeSlot, device.isSlotConfirmed(slot) else { return }
+            do {
+                for value in [0, 1] {
+                    try await device.manager.setParameterLive(slot: UInt8(slot), area: area, moduleID: moduleID,
+                                                              paramIndex: ClockGenSettings.active, value: value,
+                                                              variation: variation)
+                    if value == 0 { try? await Task.sleep(nanoseconds: Self.clockRestartPause) }
+                }
+            } catch {
+                device.status = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Long enough for the G2 to see the clock stopped, too short to hear as a gap.
+    private static let clockRestartPause: UInt64 = 50_000_000
+
+    /// Wszystkie parametry jednej gałki Patch Adjustera i jednego kroku fadera wariacji.
     public func sendParametersLive(slot: Int, changes: [G2ParameterChange], variation: Int) {
-        guard status == .connected, slot == activeSlot, isSlotConfirmed(slot), !changes.isEmpty else { return }
+        if hold(slot: slot, anySlot: true, {
+            $0.sendParametersLive(slot: slot, changes: changes, variation: variation)
+        }) { return }
+        guard status == .connected, isSlotConfirmed(slot), !changes.isEmpty else { return }
+        if waitForStructure(changes, slot: slot, variation: variation) { return }
         let targetSlot = UInt8(slot)
         Task {
             do {
@@ -2452,6 +2906,7 @@ public final class DeviceConnection {
     /// Gałka strony parametrów przypięta w edytorze (`0x25`) albo zwolniona (`0x26`).
     /// `assignment == nil` = zwolnienie. Komendy są potwierdzane, więc idą po kolei.
     public func sendKnobAssignment(slot: Int, knob: Int, assignment: G2KnobAssignment?) {
+        if hold(slot: slot, { $0.sendKnobAssignment(slot: slot, knob: knob, assignment: assignment) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2473,6 +2928,7 @@ public final class DeviceConnection {
     public func sendMidiControllerAssignment(slot: Int, cc: Int,
                                              assignment: G2MidiControllerAssignment?)
     {
+        if hold(slot: slot, { $0.sendMidiControllerAssignment(slot: slot, cc: cc, assignment: assignment) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2499,6 +2955,7 @@ public final class DeviceConnection {
     /// wysłane 3/3 pola odczytane z powrotem ze slotu). Mierzone przy slocie wybranym
     /// na urządzeniu — stąd ten sam warunek `slot == activeSlot` co u sąsiadów.
     public func sendPatchDescription(slot: Int, description: G2PatchDescription) {
+        if hold(slot: slot, key: [1], { $0.sendPatchDescription(slot: slot, description: description) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2513,7 +2970,11 @@ public final class DeviceConnection {
     /// Ustawienie patcha (obszar 2) zmienione w edytorze — dziś tą drogą idą gałki
     /// i źródła morfów (moduł 1). Fire-and-forget jak przy gałce modułu.
     public func sendPatchSetting(slot: Int, moduleID: Int, paramIndex: Int, value: Int, variation: Int) {
-        guard status == .connected, slot == activeSlot else { return }
+        if hold(slot: slot, key: [2, moduleID, paramIndex, variation], anySlot: true, {
+            $0.sendPatchSetting(slot: slot, moduleID: moduleID, paramIndex: paramIndex, value: value,
+                                variation: variation)
+        }) { return }
+        guard status == .connected else { return }
         Task {
             do {
                 try await manager.setPatchSettingLive(
@@ -2533,6 +2994,10 @@ public final class DeviceConnection {
     public func sendMorphRange(slot: Int, location: UInt8, moduleID: Int, paramIndex: Int,
                                morph: Int, range: Int, variation: Int)
     {
+        if hold(slot: slot, key: [3, Int(location), moduleID, paramIndex, morph, variation], {
+            $0.sendMorphRange(slot: slot, location: location, moduleID: moduleID, paramIndex: paramIndex,
+                              morph: morph, range: range, variation: variation)
+        }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2550,6 +3015,7 @@ public final class DeviceConnection {
     /// jakby ktoś nacisnął przycisk wariacji na jego froncie. Ten sam warunek co przy
     /// gałce: tylko slot aktywny na urządzeniu, bo komenda dotyczy slotu edytowanego.
     public func sendVariation(slot: Int, variation: Int) {
+        if hold(slot: slot, key: [4], { $0.sendVariation(slot: slot, variation: variation) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2571,6 +3037,9 @@ public final class DeviceConnection {
     /// pod faderem Amount liczy się wyłącznie ostatnie położenie, a zrzut niesie cały
     /// bufor, więc pominięty krok pośredni niczego nie gubi.
     public func sendMutatorAudition(slot: Int, patch: G2Patch, variation: Int) {
+        if slot != activeSlot, hold(slot: slot, key: [5], {
+            $0.sendMutatorAudition(slot: slot, patch: patch, variation: variation)
+        }) { return }
         guard status == .connected, slot == activeSlot else { return }
         pendingAudition = (slot, patch, variation)
         guard auditionTask == nil else { return }
@@ -2598,7 +3067,8 @@ public final class DeviceConnection {
     /// Zgłoszenia idą po kolei, jak `syncStructure` — dwa szybkie upuszczenia na tę samą
     /// wariację w dowolnej kolejności mogłyby zostawić w Nordzie starszy dźwięk.
     public func sendVariationDump(slot: Int, patch: G2Patch, variations: [Int]) {
-        guard status == .connected, !isSending, slot == activeSlot else { return }
+        if hold(slot: slot, { $0.sendVariationDump(slot: slot, patch: patch, variations: variations) }) { return }
+        guard status == .connected, slot == activeSlot else { return }
         let previous = variationDumpTask
         variationDumpTask = Task { [weak self] in
             await previous?.value
@@ -2616,6 +3086,7 @@ public final class DeviceConnection {
     /// Przepisanie wariacji na wariację (przycisk Init i „Copy to" w oknie Variations).
     /// Urządzenie kopiuje u siebie, edytor u siebie — patrz `G2MidiManager.copyVariation`.
     public func sendVariationCopy(slot: Int, from: Int, to: Int) {
+        if hold(slot: slot, { $0.sendVariationCopy(slot: slot, from: from, to: to) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         Task {
             do {
@@ -2634,6 +3105,9 @@ public final class DeviceConnection {
     /// Strona globalna dotyczy całego performance'u, więc nie zależy od slotu; strona
     /// slotu — jak gałka — tylko od slotu aktywnego na urządzeniu.
     public func sendParameterPage(slot: Int, page: Int, global: Bool) {
+        if !global, slot != activeSlot, hold(slot: slot, key: [6], {
+            $0.sendParameterPage(slot: slot, page: page, global: global)
+        }) { return }
         guard status == .connected, global || slot == activeSlot else { return }
         Task {
             do {
@@ -2668,8 +3142,8 @@ public final class DeviceConnection {
     /// Wysyłką jest różnica, nie cały slot (patrz `G2MidiManager.syncPatch`) — dzięki temu
     /// reszta patcha gra nieprzerwanie, tak jak w oryginale. Ten sam warunek co przy
     /// gałce: tylko slot aktywny na urządzeniu, bo komendy strukturalne działają właśnie
-    /// na nim. Wysyłka całego slotu (otwarcie pliku) ma pierwszeństwo — niesie tę samą
-    /// zawartość, więc dokładanie do niej różnicy byłoby pracą podwójną.
+    /// na nim. Zmiana w trakcie wysyłki całego slotu czeka na jej koniec (`hold`): wysyłka
+    /// niesie kopię sprzed zmiany, a bez czekania moduł dochodził dopiero z następną (#233).
     ///
     /// Zmiany idą w kolejności zgłoszeń, jedna po drugiej: dwa zadania naraz liczyłyby
     /// różnicę wobec tego samego stanu urządzenia i drugie wysłałoby ją po raz drugi.
@@ -2678,7 +3152,8 @@ public final class DeviceConnection {
     /// **cały patch od nowa** — różnica wobec nieznanej zawartości nie ma sensu, a poprawka
     /// patcha ma sama przywrócić dźwięk (#143).
     public func syncStructure(slot: Int, patch: G2Patch) {
-        guard status == .connected, !isSending, slot == activeSlot else { return }
+        if hold(slot: slot, { $0.syncStructure(slot: slot, patch: patch) }) { return }
+        guard status == .connected, slot == activeSlot else { return }
         if let file = unconfirmedSlots[slot] {
             let previous = structureSyncTask
             structureSyncTask = Task { [weak self] in
@@ -2692,31 +3167,63 @@ public final class DeviceConnection {
         // sam przed chwilą zmienił, i skasował przy tym historię undo.
         ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0)
         let previous = structureSyncTask
+        structureSyncsInFlight += 1
         structureSyncTask = Task { [weak self] in
             await previous?.value
-            guard let self, self.status == .connected else { return }
-            do {
-                // Ta sama przycięta postać, którą dostał Nord przy wysyłce — inaczej różnica
-                // widziałaby nadmiarowy parametr jako zmianę (#157).
-                try await self.manager.syncPatch(patch.trimmedToModuleDefinitions(), toSlot: UInt8(slot))
-                self.ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0)
-            } catch {
-                self.status = .error(error.localizedDescription)
-            }
+            guard let self else { return }
+            await self.sendStructure(patch, slot: slot)
+            await self.finishStructureSync()
+        }
+    }
+
+    private func sendStructure(_ patch: G2Patch, slot: Int) async {
+        guard status == .connected else { return }
+        do {
+            // Ta sama przycięta postać, którą dostał Nord przy wysyłce — inaczej różnica
+            // widziałaby nadmiarowy parametr jako zmianę (#157).
+            try await manager.syncPatch(patch.trimmedToModuleDefinitions(), toSlot: UInt8(slot))
+            ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0)
+        } catch {
+            status = .error(error.localizedDescription)
         }
     }
 
     /// Cały patch do jednego slotu jedną komendą — dla mostów z zewnątrz (wtyczka DAW), które podmieniają
     /// patch w całości. Kolejka ta sama co przy `syncStructure`, więc cztery sloty wysłane jeden za drugim
     /// idą po kolei i żaden nie ginie (`upload` pamięta tylko jeden oczekujący).
-    public func sendWholeSlot(slot: Int, patch: G2Patch, fileData: Data?) {
+    public func sendWholeSlot(slot: Int, patch: G2Patch, fileData: Data?, lights: SlotLights = .load) {
         guard status == .connected else { return }
         ignoreDeviceReloadsUntil = Date().addingTimeInterval(1.0)
+        queueAfterStructureSync { device in
+            await device.upload(patches: [patch], activeSlot: slot, slotFiles: [fileData], firstSlot: slot,
+                                lights: lights)
+        }
+    }
+
+    /// Wysyłka slotu zostawia Norda na zapisanym slocie (także nieudana — zaczyna od `SelectSlot`), a zmiany
+    /// na żywo idą tylko do `activeSlot`. Tu fokus wraca na `slot`, ten wybrany w edytorze. Grających slotów
+    /// nie rusza: ten slot mógł zostać wyciszony, a `selectTargetSlot` zapaliłby go z powrotem (#204, #206).
+    func returnFocus(to slot: Int) async {
+        guard status == .connected else { return }
+        if activeSlot != slot { clearVisuals() }
+        activeSlot = slot
+        do {
+            try await manager.selectSlot(UInt8(slot))
+            releaseHeldEdits()
+        } catch {
+            status = .error(error.localizedDescription)
+        }
+    }
+
+    /// Dokłada pracę z urządzeniem na koniec kolejki `syncStructure`: rusza po wszystkim, co
+    /// zgłoszono wcześniej, i tylko gdy urządzenie jest wtedy nadal podłączone.
+    func queueAfterStructureSync(_ work: @escaping @MainActor (DeviceConnection) async -> Void) {
+        guard status == .connected else { return }
         let previous = structureSyncTask
         structureSyncTask = Task { [weak self] in
             await previous?.value
             guard let self, self.status == .connected else { return }
-            await self.upload(patches: [patch], activeSlot: slot, slotFiles: [fileData], firstSlot: slot)
+            await work(self)
         }
     }
 
@@ -2729,7 +3236,7 @@ public final class DeviceConnection {
             await previous?.value
             guard let self, self.status == .connected else { return }
             await self.sendPerformanceName(name)
-            await self.sendPerformanceHeader(performance, fileData: fileData)
+            await self.sendPerformanceHeader(performance, fileData: fileData, resendsOverOtherLights: true)
         }
     }
 
@@ -2737,6 +3244,7 @@ public final class DeviceConnection {
     /// `syncStructure`: przypisanie do modułu, którego Nord jeszcze nie dostał, nie ma sensu,
     /// więc czeka na wysyłkę modułów. Komendy te same co przy ręcznym przypisaniu.
     public func sendBlockAssignments(slot: Int, insertion: G2BlockInsertion) {
+        if hold(slot: slot, { $0.sendBlockAssignments(slot: slot, insertion: insertion) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         let previous = structureSyncTask
         structureSyncTask = Task { [weak self] in
@@ -2761,14 +3269,7 @@ public final class DeviceConnection {
                                                                 moduleID: assignment.moduleID,
                                                                 paramIndex: assignment.paramIndex)
                 }
-                for morph in insertion.morphs {
-                    let entry = morph.assignment
-                    try await self.manager.setMorphRangeLive(
-                        slot: UInt8(slot), location: entry.location, moduleID: entry.moduleID,
-                        paramIndex: entry.paramIndex, morph: entry.morph, range: entry.range,
-                        variation: morph.variation
-                    )
-                }
+                try await self.manager.setMorphRanges(slot: UInt8(slot), morphs: insertion.morphs)
                 if let page = insertion.refreshPage {
                     try await self.manager.selectParameterPage(slot: UInt8(slot), page: page)
                 }
@@ -2782,6 +3283,7 @@ public final class DeviceConnection {
     /// modułów (`G2AssignmentChanges`). Ta sama kolejka co `syncStructure`: przypisanie do
     /// modułu, który dopiero wraca, czeka na jego wysyłkę. Komendy te same co przy ręcznej zmianie.
     public func sendAssignmentChanges(slot: Int, changes: G2AssignmentChanges) {
+        if hold(slot: slot, { $0.sendAssignmentChanges(slot: slot, changes: changes) }) { return }
         guard status == .connected, slot == activeSlot else { return }
         let previous = structureSyncTask
         structureSyncTask = Task { [weak self] in
@@ -2814,14 +3316,7 @@ public final class DeviceConnection {
                         try await self.manager.deassignMidiController(slot: UInt8(slot), cc: cc)
                     }
                 }
-                for morph in changes.morphs {
-                    let entry = morph.assignment
-                    try await self.manager.setMorphRangeLive(
-                        slot: UInt8(slot), location: entry.location, moduleID: entry.moduleID,
-                        paramIndex: entry.paramIndex, morph: entry.morph, range: entry.range,
-                        variation: morph.variation
-                    )
-                }
+                try await self.manager.setMorphRanges(slot: UInt8(slot), morphs: changes.morphs)
                 // Nord odświeża ekran strony gałek dopiero po jej ponownym wybraniu.
                 if let page = changes.refreshPage {
                     try await self.manager.selectParameterPage(slot: UInt8(slot), page: page)
@@ -2840,8 +3335,8 @@ public final class DeviceConnection {
     /// dopiero to, co działo się PO awarii (2026-09-19). Teraz `start()` przepisuje do
     /// pliku także historię sprzed włączenia → [[Docs/usb/emulator]].
     public func setLogging(_ enabled: Bool, includeNotifications: Bool = false) async {
-        let sink: @Sendable (String) -> Void = { line in
-            USBLogFile.shared.append(line)
+        let sink: @Sendable (String) -> Void = { [usbLogTag] line in
+            USBLogFile.shared.append(usbLogTag + line)
         }
         await manager.setLog(sink)
         await manager.setLogNotifications(includeNotifications)
@@ -2895,13 +3390,28 @@ public final class DeviceConnection {
         guard status == .connected, state.slots.indices.contains(slot) else { return }
         bankLoads[slot] = nil
         bankLoads[4] = nil
+        loadingSlots.insert(slot)
+        awaitingDelivery = state
         await upload(patches: [state.slots[slot]], activeSlot: slot, slotFiles: [state.slotFileData[slot]],
-                     firstSlot: slot, giveBack: giveBack)
-        if status == .connected { state.markSentToDevice() }
+                     firstSlot: slot, lights: giveBack.map(SlotLights.restore) ?? .load)
+        if status != .connected { awaitingDelivery = nil }
     }
 
-    public func send(_ state: PatchState, onlyFocusedSlot: Bool = false, followDocument: Bool = false) async {
+    /// `performanceMode` — the mode to end up in when it is known (⌘Z gives back the one from
+    /// before); otherwise the document decides.
+    public func send(_ state: PatchState, onlyFocusedSlot: Bool = false, followDocument: Bool = false,
+                     performanceMode: Bool? = nil) async
+    {
         guard status == .connected, !state.slots.isEmpty else { return }
+        deliveries += 1
+        await deliver(state, onlyFocusedSlot: onlyFocusedSlot, followDocument: followDocument,
+                      performanceMode: performanceMode)
+        await finishDelivery()
+    }
+
+    private func deliver(_ state: PatchState, onlyFocusedSlot: Bool, followDocument: Bool,
+                         performanceMode: Bool?) async
+    {
         let slot = min(max(state.selectedSlot, 0), state.slots.count - 1)
         // A performance says which slots play. Taken over before anything waits: the app
         // follows the new focus meanwhile (`selectTargetSlot`), and a slot that was silent in
@@ -2910,8 +3420,10 @@ public final class DeviceConnection {
             applyPlayingSlots(state.performance.slots.map(\.enabled))
             applyKeyboardSlots(state.performance.slots.map(\.keyboard))
         }
+        if onlyFocusedSlot { loadingSlots.insert(slot) }
         if followDocument,
-           let mode = PatchOpenMode.targetMode(performanceDocument: !onlyFocusedSlot && state.hasPerformanceSettings)
+           let mode = performanceMode
+           ?? PatchOpenMode.targetMode(performanceDocument: !onlyFocusedSlot && state.hasPerformanceSettings)
         {
             await followDocumentMode(mode)
         }
@@ -2921,6 +3433,7 @@ public final class DeviceConnection {
         } else {
             bankLoads = [:]
         }
+        awaitingDelivery = state
         if onlyFocusedSlot {
             await upload(patches: [state.slots[slot]], activeSlot: slot,
                          slotFiles: [state.slotFileData[slot]], firstSlot: slot)
@@ -2934,7 +3447,11 @@ public final class DeviceConnection {
             // Cały performance JEDNĄ komendą, jak oryginał — gdy dokument da się tak wysłać.
             if await sendCompletePerformance(state) {
                 // Odmowa wysyłki dużego performance'u to nie wysyłka — dokument nie jest w Nordzie.
-                if status == .connected, !declinedLargePerformance { state.markSentToDevice() }
+                if declinedLargePerformance {
+                    awaitingDelivery = nil
+                } else {
+                    settleDelivery()
+                }
                 return
             }
             var headerSent = false
@@ -2953,6 +3470,6 @@ public final class DeviceConnection {
                          fileData: state.performanceFileData, slotFiles: state.slotFileData,
                          fileName: state.fileName, headerSent: headerSent)
         }
-        if status == .connected { state.markSentToDevice() }
+        if status != .connected { awaitingDelivery = nil }
     }
 }

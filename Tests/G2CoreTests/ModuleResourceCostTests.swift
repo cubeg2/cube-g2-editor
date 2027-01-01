@@ -77,7 +77,7 @@ final class ModuleResourceCostTests: XCTestCase {
     }
 
     /// Szacunek z całego patcha liczy uprate tak, jak ustawi go edytor przy wgraniu —
-    /// także gdy plik zapisano bez flag (tak zapisywał MCP).
+    /// także gdy plik zapisano bez flag (zapis spoza edytora).
     func testPatchEstimateRecomputesUprateFromCables() {
         var patch = G2Patch()
         patch.add(module: G2Module(id: 1, typeID: 7, area: .voice))

@@ -78,7 +78,7 @@ enum PluginHost {
         idleTimer?.invalidate()
         idleTimer = nil
         NSApp.setActivationPolicy(.regular)
-        SlotWindows.shared.editorWindow?.makeKeyAndOrderFront(nil)
+        NordSessions.shared.mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -106,6 +106,9 @@ enum PluginHost {
             // nie zapyta o zgodę na mikrofon, tylko po cichu poda ciszę.
             "NSMicrophoneUsageDescription": "Spectrum and X-Y Plot can show the sound coming into "
                 + "your audio interface, for example from a Nord G2.",
+            // Without it macOS closes the editor when Hand Control asks for the camera.
+            "NSCameraUsageDescription": "Hand Control turns morph knobs with your hand in front of "
+                + "the camera. The picture stays on this Mac and is not saved.",
         ]
         if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
             try? data.write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)

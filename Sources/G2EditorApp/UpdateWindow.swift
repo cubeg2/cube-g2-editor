@@ -15,7 +15,16 @@ final class AppUpdates {
     static let lastCheckedKey = "g2_update_last_checked"
     private static let skippedKey = "g2_update_skipped_version"
 
+    private static let newsKey = "g2_news"
+    private static let newsSeenKey = "g2_news_seen"
+
     private(set) var isChecking = false
+
+    /// Ogłoszenie autora (`Announcement`) z ostatniego sprawdzenia; przetrwa restart.
+    private var storedNews = UserDefaults.standard.data(forKey: newsKey)
+        .flatMap { try? JSONDecoder().decode(Announcement.self, from: $0) }
+
+    var news: Announcement? { storedNews.flatMap { $0.isCurrent() ? $0 : nil } }
 
     /// Numer z `Info.plist` — nadaje go skrypt budujący `.app`. Przy `swift run`
     /// go nie ma: wtedy przy starcie nic nie sprawdzamy (każda wersja byłaby „nowsza”).
@@ -35,7 +44,9 @@ final class AppUpdates {
         Task {
             // Chwila oddechu, żeby okienko nie wskakiwało w otwieranie okien edytora.
             try? await Task.sleep(for: .seconds(3))
+            async let newsCheck: Void = refreshNews()
             let result = await UpdateCheck.fetchNewest()
+            await newsCheck
             guard result != .failed else { return } // brak sieci = cisza, spróbujemy przy następnym starcie
             markChecked()
             let skipped = defaults.string(forKey: Self.skippedKey).flatMap(AppVersion.init)
@@ -43,8 +54,29 @@ final class AppUpdates {
                let offer = UpdateCheck.offer(release, current: current, skipped: skipped)
             {
                 UpdateWindow.show(.available(offer, current: Self.versionLabel))
+            } else if let news, news.id != defaults.string(forKey: Self.newsSeenKey) {
+                // Samo wyskakuje tylko raz; potem czeka w Settings ▸ Updates.
+                markSeen(news)
+                UpdateWindow.show(.news(news))
             }
         }
+    }
+
+    private func refreshNews() async {
+        switch await AnnouncementCheck.fetch() {
+        case let .found(news):
+            storedNews = news
+            UserDefaults.standard.set(try? JSONEncoder().encode(news), forKey: Self.newsKey)
+        case .empty:
+            storedNews = nil
+            UserDefaults.standard.removeObject(forKey: Self.newsKey)
+        case .failed:
+            break
+        }
+    }
+
+    func markSeen(_ news: Announcement) {
+        UserDefaults.standard.set(news.id, forKey: Self.newsSeenKey)
     }
 
     /// Ręcznie zawsze pokazuje wynik — także „masz najnowszą” i „nie udało się”.
@@ -53,7 +85,9 @@ final class AppUpdates {
         guard !isChecking else { return }
         isChecking = true
         Task {
+            async let newsCheck: Void = refreshNews()
             let result = await UpdateCheck.fetchNewest()
+            await newsCheck
             isChecking = false
             switch result {
             case let .found(release) where release.version > current:
@@ -61,7 +95,8 @@ final class AppUpdates {
                 UpdateWindow.show(.available(release, current: Self.versionLabel))
             case .found, .noReleases:
                 markChecked()
-                UpdateWindow.show(.upToDate(Self.versionLabel))
+                news.map(markSeen)
+                UpdateWindow.show(.upToDate(Self.versionLabel, news: news))
             case .failed:
                 UpdateWindow.show(.failed)
             }
@@ -83,7 +118,9 @@ enum UpdateWindow {
         case available(AppRelease, current: String)
         /// Po Download: przeglądarka pobiera DMG, tu instrukcja instalacji.
         case installing(AppRelease)
-        case upToDate(String)
+        case upToDate(String, news: Announcement?)
+        /// Samo ogłoszenie, przy starcie.
+        case news(Announcement)
         case failed
     }
 
@@ -91,14 +128,16 @@ enum UpdateWindow {
 
     static func show(_ content: Content) {
         let view = UpdateView(content: content)
+        let title = if case .news = content { "Cube G2 Editor News" } else { "Software Update" }
         if let window, let host = window.contentViewController as? NSHostingController<UpdateView> {
             host.rootView = view
+            window.title = title
             window.makeKeyAndOrderFront(nil)
             return
         }
         let host = NSHostingController(rootView: view)
         let window = NSPanel(contentViewController: host)
-        window.title = "Software Update"
+        window.title = title
         window.styleMask = [.titled, .closable]
         window.level = .floating
         window.hidesOnDeactivate = false
@@ -126,9 +165,13 @@ struct UpdateView: View {
                 available(release, current: current)
             case let .installing(release):
                 installing(release)
-            case let .upToDate(version):
-                message("You're up to date",
-                        "Cube G2 Editor \(version) is the newest version available.")
+            case let .upToDate(version, news):
+                header("You're up to date", "Cube G2 Editor \(version) is the newest version available.")
+                if let news { NewsCard(news: news) }
+                okButton
+            case let .news(news):
+                NewsCard(news: news)
+                okButton
             case .failed:
                 message("Couldn't check for updates",
                         "The update server could not be reached. Check your internet connection and try again later.")
@@ -142,7 +185,7 @@ struct UpdateView: View {
     private var hasNotes: Bool {
         switch content {
         case .available, .installing: true
-        case .upToDate, .failed: false
+        case .upToDate, .news, .failed: false
         }
     }
 
@@ -219,6 +262,10 @@ struct UpdateView: View {
     @ViewBuilder
     private func message(_ title: String, _ text: String) -> some View {
         header(title, text)
+        okButton
+    }
+
+    private var okButton: some View {
         HStack {
             Spacer()
             TopBarButton(content: .text("OK"), isOn: true) { UpdateWindow.close() }
@@ -247,5 +294,38 @@ struct UpdateView: View {
         }.joined(separator: "\n")
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         return (try? AttributedString(markdown: cleaned, options: options)) ?? AttributedString(cleaned)
+    }
+}
+
+/// Ogłoszenie autora w oknie aktualizacji.
+struct NewsCard: View {
+    let news: Announcement
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(news.title).font(.headline)
+            if !news.text.isEmpty {
+                Text(UpdateView.notes(news.text))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let link = news.link {
+                TopBarButton(content: .text(link.title), isOn: true, tint: .green) {
+                    NSWorkspace.shared.open(link.url)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .newsBackground(padding: 12)
+    }
+}
+
+extension View {
+    /// Zielona ramka ogłoszenia, ta sama w oknie i w Settings ▸ Updates.
+    func newsBackground(padding: CGFloat) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(padding)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.green.opacity(0.35)))
     }
 }

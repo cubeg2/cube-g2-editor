@@ -18,7 +18,10 @@ import SwiftUI
 final class PanelWindows {
     static let shared = PanelWindows()
 
-    private var windows: [PanelController.Panel: NSWindow] = [:]
+    private var windows: [PanelController.Panel: FloatingPanel] = [:]
+    /// Panels whose window follows their content; the first height can come before the window.
+    private var fittedHeights: [PanelController.Panel: CGFloat] = [:]
+    private var subject: PanelSubject?
     private var delegates: [PanelController.Panel: WindowDelegate] = [:]
     private var editorWindowObserver: NSObjectProtocol?
     private var activationObservers: [NSObjectProtocol] = []
@@ -27,9 +30,15 @@ final class PanelWindows {
 
     /// Doprowadza okna do zgodności z `panels.windows`. Wołane przy każdej zmianie
     /// tego zbioru — otwiera brakujące, zamyka zbędne.
+    /// Otwarte panele przechodzą przy tym na Norda z `context`.
     func sync(panels: PanelController, context: PanelContext) {
+        if let subject {
+            if subject.context.state !== context.state { subject.context = context }
+        } else {
+            subject = PanelSubject(context: context)
+        }
         for panel in panels.windows where windows[panel] == nil {
-            open(panel, panels: panels, context: context)
+            if let subject { open(panel, panels: panels, subject: subject) }
         }
         for (panel, window) in windows where !panels.windows.contains(panel) {
             delegates[panel] = nil // najpierw delegat, żeby zamknięcie nie wołało w kółko
@@ -41,13 +50,12 @@ final class PanelWindows {
 
     private func open(_ panel: PanelController.Panel,
                       panels: PanelController,
-                      context: PanelContext)
+                      subject: PanelSubject)
     {
         let fixed = panel.fixedWindowSize
         let scales = fixed != nil && panel.scalesProportionally
         let resizable = fixed == nil || scales
-        let body = PanelBody(panels: panels, panel: panel, context: context,
-                             showsHeader: false)
+        let body = PanelWindowBody(panels: panels, panel: panel, subject: subject)
         // Rozmiar bazowy czytany w `body`, więc wysunięcie panelu mutatora przebudowuje
         // widok, a `onBaseChange` dociąga do niego samo okno.
         let root = ScalablePanel(base: { scales ? panels.baseWindowSize(of: panel) : nil },
@@ -57,11 +65,7 @@ final class PanelWindows {
                                      ?? panel.wrappingMinWidth
                                      ?? (panel.squareWindowFooter == nil
                                          ? PanelController.minPanelWidth : Self.squareMinSide),
-                                     // Sequence Editor: zakładka All zmniejsza okno do liczby
-                                     // sekwencerów (`WindowHeightFitter`), więc SwiftUI nie może
-                                     // trzymać minimum 460 — pilnuje go tam samo okno.
-                                     height: fixed?.height ?? (panel == .sequenceEditor
-                                         ? 160 : panel.minWindowSize?.height ?? 200)),
+                                     height: fixed?.height ?? panel.minWindowSize?.height ?? 200),
                                  resizable: resizable,
                                  onBaseChange: { [weak self] base in
                                      if let window = self?.windows[panel] { Self.fit(window, to: base) }
@@ -138,9 +142,32 @@ final class PanelWindows {
         window.delegate = delegate
         delegates[panel] = delegate
         windows[panel] = window
+        if let height = fittedHeights[panel] { Self.fitHeight(window, to: height) }
         window.makeKeyAndOrderFront(nil)
         startWatchingEditorWindow(panels: panels)
         startWatchingActivation()
+    }
+
+    /// The window of a panel takes the height of its content and keeps it when dragged; only the
+    /// width stays free. A content taller than the screen gets the screen, and scrolls.
+    func fitHeight(_ panel: PanelController.Panel, to height: CGFloat) {
+        fittedHeights[panel] = height
+        guard let window = windows[panel] else { return }
+        Self.fitHeight(window, to: height)
+    }
+
+    private static func fitHeight(_ window: FloatingPanel, to height: CGFloat) {
+        let chrome = window.frame.height - window.contentRect(forFrameRect: window.frame).height
+        let screen = (window.screen ?? NSScreen.main)?.visibleFrame
+        let fitted = min(height, (screen?.height ?? .infinity) - chrome)
+        window.fittedContentHeight = fitted
+        var frame = window.frame
+        frame.size.height = fitted + chrome
+        frame.origin.y = window.frame.maxY - frame.height
+        // No room below: the window goes up instead of under the edge of the screen.
+        if let screen, frame.minY < screen.minY, window.frame.minY >= screen.minY { frame.origin.y = screen.minY }
+        guard frame != window.frame else { return }
+        window.setFrame(frame, display: true)
     }
 
     /// Najwęższy kwadrat X-Y — tyle potrzebują podpisy i mierniki w pasie pod wykresem.
@@ -235,8 +262,9 @@ final class PanelWindows {
         // Okno slotu (układ okien) też nie jest oknem głównym — zamknięcie zakładki B
         // nie ma zamykać paneli.
         guard editorWindowObserver == nil,
-              let editor = SlotWindows.shared.editorWindow ?? NSApp.windows.first(where: {
-                  $0.isVisible && !isPanelWindow($0) && !SlotWindows.shared.isSlotWindow($0)
+              let editor = NordSessions.shared.mainWindow ?? NSApp.windows.first(where: { window in
+                  window.isVisible && !isPanelWindow(window)
+                      && !NordSessions.shared.all.contains { $0.slotWindows.isSlotWindow(window) }
               })
         else { return }
         editorWindowObserver = NotificationCenter.default.addObserver(
@@ -264,7 +292,7 @@ final class PanelWindows {
     }
 
     private func isPanelWindow(_ window: NSWindow) -> Bool {
-        windows.values.contains(window)
+        windows.values.contains { $0 === window }
     }
 
     private final class WindowDelegate: NSObject, NSWindowDelegate {
@@ -288,6 +316,9 @@ final class PanelWindows {
         /// = szerokość + pas wychodziła daleko pod dolną krawędź (uwaga 2026-09-27).
         func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
             let chrome = sender.frame.height - sender.contentRect(forFrameRect: sender.frame).height
+            if let fitted = (sender as? FloatingPanel)?.fittedContentHeight {
+                return NSSize(width: frameSize.width, height: fitted + chrome)
+            }
             // Okno z treścią o znanej minimalnej wysokości (Sequence Editor) — SwiftUI nie
             // przenosi jej na okno, więc pilnujemy tu, żeby nic się nie ucięło.
             if let least = (sender as? FloatingPanel)?.minimumContentHeight {
@@ -351,6 +382,28 @@ final class PanelWindows {
     }
 }
 
+/// Którego Norda pokazują pływające panele — jeden komplet okien na cały edytor.
+@MainActor
+@Observable
+private final class PanelSubject {
+    var context: PanelContext
+
+    init(context: PanelContext) {
+        self.context = context
+    }
+}
+
+private struct PanelWindowBody: View {
+    let panels: PanelController
+    let panel: PanelController.Panel
+    let subject: PanelSubject
+
+    var body: some View {
+        PanelBody(panels: panels, panel: panel, context: subject.context, showsHeader: false)
+            .id(ObjectIdentifier(subject.context.state))
+    }
+}
+
 /// Treść panelu w oknie. Panele o stałej siatce (`base`) skalują się proporcjonalnie
 /// wraz z oknem — rysują się zawsze w swoim własnym układzie, a powiększa je dopiero
 /// `scaleEffect`, więc żaden element nie rozjeżdża się względem pozostałych.
@@ -394,6 +447,8 @@ final class FloatingPanel: NSPanel {
     /// Najmniejsza wysokość treści, jaką okno może mieć przy ręcznym zmniejszaniu
     /// (`WindowDelegate.windowWillResize`). `nil` = bez własnego minimum.
     var minimumContentHeight: CGFloat?
+    /// The height of the content, when the window follows it — see `PanelWindows.fitHeight`.
+    var fittedContentHeight: CGFloat?
 
     override var canBecomeKey: Bool {
         true

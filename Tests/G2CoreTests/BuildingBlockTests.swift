@@ -592,6 +592,46 @@ final class BuildingBlockTests: XCTestCase {
                        [G2ModuleLabelSection.Entry(moduleID: 2, content: clip.labelData ?? [])])
     }
 
+    // MARK: - Duplikowanie (⌘D, ⌥ + przeciąganie)
+
+    /// ⌘D: kopia z kablami między kopiami staje pod oryginałami, sąsiad zjeżdża, jeden krok Undo.
+    func testDuplicatePlacesTheCopyBelowTheOriginals() throws {
+        let state = PatchState()
+        var varied = module(1, column: 0, row: 0)
+        varied.parameterVariations[5] = [77]
+        let height = try XCTUnwrap(ModuleDatabase.module(id: varied.typeID)?.height)
+        state.slots[0].voiceModules = [varied, module(2, column: 0, row: height),
+                                       module(3, column: 0, row: 2 * height)]
+        state.slots[0].voiceCables = [cable(1, 2), cable(2, 3)]
+        let before = state.patch.voiceModules.map { [$0.id, $0.column, $0.row] }
+
+        let copies = state.duplicateModules([1, 2], area: .voice)
+
+        XCTAssertEqual(copies, [4, 5])
+        let rows = Dictionary(uniqueKeysWithValues: state.patch.voiceModules.map { ($0.id, $0.row) })
+        XCTAssertEqual(rows, [1: 0, 2: height, 4: 2 * height, 5: 3 * height, 3: 4 * height])
+        XCTAssertEqual(state.patch.voiceModules.first { $0.id == 4 }?.parameterVariations[5], [77])
+        XCTAssertEqual(state.patch.voiceCables.count, 3)
+        XCTAssertTrue(state.patch.voiceCables.contains { $0.fromModule == 4 && $0.toModule == 5 })
+        XCTAssertEqual(state.undoManager.undoActionName, "Duplicate Modules")
+
+        state.undoManager.undo()
+        XCTAssertEqual(state.patch.voiceModules.map { [$0.id, $0.column, $0.row] }, before)
+        XCTAssertEqual(state.patch.voiceCables.count, 2)
+    }
+
+    /// ⌥ + przeciągnięcie: oryginał stoi, kopia ląduje przesunięta.
+    func testDuplicateWithOffsetLeavesTheOriginalInPlace() {
+        let state = PatchState()
+        state.slots[0].voiceModules = [module(1, column: 1, row: 3)]
+
+        XCTAssertEqual(state.duplicateModules([1], area: .voice, offset: (columns: 2, rows: -1)), [2])
+
+        XCTAssertEqual(state.patch.voiceModules.map { [$0.id, $0.column, $0.row] }, [[1, 1, 3], [2, 3, 2]])
+        XCTAssertEqual(state.undoManager.undoActionName, "Duplicate Module")
+        XCTAssertTrue(state.duplicateModules([], area: .voice).isEmpty)
+    }
+
     /// Schowek zapisany przed dodaniem podpisów nadal się czyta.
     func testOldClipboardWithoutLabelsStillDecodes() throws {
         let json = #"{"modules":[{"typeID":1,"column":0,"row":0,"parameters":[],"parameterVariations":[],"#
@@ -749,6 +789,19 @@ final class BuildingBlockTests: XCTestCase {
                                            carrying: Set(G2BlockAssignmentKind.allCases))
             let inserted = result.modules
 
+            // Blok większy niż miejsce w obszarze nie wchodzi wcale; do pustego patcha wchodzi cały.
+            guard PatchArea.allCases.allSatisfy({
+                target.modules(in: $0).count + block.modules(in: $0).count <= G2Patch.maxModulesPerArea
+            }) else {
+                XCTAssertTrue(inserted.isEmpty, name)
+                XCTAssertEqual(patch.voiceModules.map(\.id), target.voiceModules.map(\.id), name)
+                var empty = G2Patch()
+                let alone = empty.insertBlock(block, dropArea: .voice, column: 0, row: 0).modules
+                XCTAssertEqual(alone[.voice]?.count ?? 0, block.voiceModules.count, name)
+                XCTAssertEqual(alone[.fx]?.count ?? 0, block.fxModules.count, name)
+                continue
+            }
+
             for area in PatchArea.allCases {
                 if let raw = block.moduleCustomData[area.rawValue] {
                     let section = try XCTUnwrap(G2ModuleLabelSection(raw: raw), "\(name): 0x5B")
@@ -766,7 +819,7 @@ final class BuildingBlockTests: XCTestCase {
                 XCTAssertEqual(patch.cables(in: area).count,
                                target.cables(in: area).count + block.cables(in: area).count, name)
                 XCTAssertEqual(Set(ids).count, ids.count, "\(name): duplicate module numbers")
-                XCTAssertTrue(ids.allSatisfy { (1 ... 255).contains($0) }, name)
+                XCTAssertTrue(ids.allSatisfy { (1 ... G2Patch.maxModulesPerArea).contains($0) }, name)
                 let idSet = Set(ids)
                 for c in patch.cables(in: area) {
                     XCTAssertTrue(idSet.contains(c.fromModule) && idSet.contains(c.toModule),

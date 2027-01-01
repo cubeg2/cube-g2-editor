@@ -160,6 +160,49 @@ final class PatchStateTests: XCTestCase {
         XCTAssertTrue(state.mayBeReplacedByDevice, "po wysyłce Nord znów ma to samo")
     }
 
+    /// #241: Nord wyłączony i włączony wstaje ze swoim patchem startowym. Performance otwarty
+    /// w edytorze ustępował mu bez pytania, choć ustawienie „When the G2 Connects" mówiło Send.
+    func testRestartedDeviceDoesNotSilentlyReplaceTheEditor() {
+        let state = PatchState()
+        state.startEmpty()
+        state.addModule(typeID: 1, area: .voice, column: 0, row: 0)
+        state.markSentToDevice()
+        let sent = state.slots
+        state.deviceLost()
+
+        XCTAssertEqual(state.meetDevice(holding: Array(repeating: G2Patch(), count: 4)), .editorDecides)
+        XCTAssertFalse(state.mirrorsDevice, "Nord ma co innego, dopóki nie zapadnie decyzja")
+        XCTAssertEqual(state.slots, sent)
+    }
+
+    /// Kabel wyjęty i włożony: Nord grał dalej to samo, więc nie ma czego wysyłać ani o co pytać.
+    /// Kolory, położenie i nazwy nie zmieniają dźwięku.
+    func testDeviceStillHoldingTheSamePatchesKeepsTheDocument() {
+        let state = PatchState()
+        state.startEmpty()
+        state.addModule(typeID: 1, area: .voice, column: 0, row: 0)
+        state.addModule(typeID: 4, area: .voice, column: 1, row: 0)
+        state.markSentToDevice()
+        state.deviceLost()
+
+        var held = state.slots
+        held[0].voiceModules.reverse()
+        held[0].voiceModules[0].column = 5
+        held[0].name = "Other"
+        XCTAssertEqual(state.meetDevice(holding: held), .alreadyThere)
+        XCTAssertTrue(state.mirrorsDevice)
+        XCTAssertTrue(state.undoManager.canUndo, "historia zmian zostaje")
+
+        held[0].voiceModules[0].parameterVariations[0][0] += 1
+        XCTAssertEqual(state.meetDevice(holding: held), .editorDecides, "inna wartość gałki to inny dźwięk")
+    }
+
+    func testUntouchedStartTakesWhateverTheDeviceHolds() {
+        let state = PatchState()
+        state.startEmpty()
+        XCTAssertEqual(state.meetDevice(holding: Array(repeating: G2Patch(), count: 4)), .takeDevice)
+    }
+
     // MARK: - Moduły i kable
 
     func testAddingModuleCanBeUndoneAndRedone() {
@@ -200,6 +243,67 @@ final class PatchStateTests: XCTestCase {
         let renamed = state.patch.voiceModules.first { $0.id == second }
         XCTAssertEqual(renamed?.typeID, oscB)
         XCTAssertEqual(renamed?.label, "Osc")
+    }
+
+    /// Numer modułu w G2 kończy się na 127 w każdym obszarze. Do 2026-12-24 numery liczyły się
+    /// razem dla Voice i FX, bez górnej granicy, więc przy pełnym patchu wychodziło 128 i więcej.
+    func testNewModuleNumbersNeverGoAbove127() throws {
+        var patch = G2Patch()
+        patch.voiceModules = (1 ... 100).map { makeModule(id: $0) }
+        patch.fxModules = (101 ... 127).map { id in
+            var module = makeModule(id: id)
+            module.area = .fx
+            return module
+        }
+        let state = makeState(patch: patch)
+
+        let inFX = try XCTUnwrap(performUndoStep(on: state) { state.addModule(typeID: 7, area: .fx) })
+        XCTAssertEqual(inFX, 1, "lowest number free in the FX area")
+        let copies = performUndoStep(on: state) { state.duplicateModules([1, 2, 3], area: .voice) }
+        XCTAssertEqual(copies, [101, 102, 103])
+    }
+
+    func testFullAreaRefusesModulesAndStaysUntouched() {
+        var patch = G2Patch()
+        patch.voiceModules = (1 ... 126).map { makeModule(id: $0) }
+        let state = makeState(patch: patch)
+
+        XCTAssertNil(state.refusal(ofModules: [1], in: .voice))
+        XCTAssertEqual(state.refusal(ofModules: [1, 1], in: .voice), .areaFull)
+        XCTAssertTrue(state.duplicateModules([1, 2], area: .voice).isEmpty, "both or none")
+        XCTAssertEqual(state.patch.voiceModules.count, 126)
+        XCTAssertFalse(state.undoManager.canUndo)
+
+        var block = G2Patch()
+        block.voiceModules = [makeModule(id: 1), makeModule(id: 2)]
+        XCTAssertTrue(state.insertBlock(block, area: .voice, column: 0, row: 0).isEmpty)
+        XCTAssertEqual(state.patch.voiceModules.count, 126)
+
+        XCTAssertEqual(performUndoStep(on: state) { state.addModule(typeID: 7, area: .voice) }, 127)
+        XCTAssertEqual(state.refusal(ofModules: [7], in: .voice), .areaFull)
+        XCTAssertNil(state.addModule(typeID: 7, area: .voice))
+        XCTAssertNil(state.refusal(ofModules: [7], in: .fx))
+    }
+
+    /// Instrukcja G2, rozdz. 13: moduł Fx-In działa tylko w obszarze FX.
+    func testFxInGoesOnlyToTheFXArea() throws {
+        let fxIn = 127, twoIn = 170
+        let state = makeState()
+
+        XCTAssertEqual(state.refusal(ofModules: [fxIn], in: .voice), .onlyInFX)
+        XCTAssertNil(state.addModule(typeID: fxIn, area: .voice))
+        XCTAssertTrue(state.patch.voiceModules.isEmpty)
+
+        let inFX = try XCTUnwrap(performUndoStep(on: state) { state.addModule(typeID: fxIn, area: .fx) })
+        let osc = try XCTUnwrap(performUndoStep(on: state) { state.addModule(typeID: 7, area: .fx) })
+        let content = try XCTUnwrap(G2ClipboardContent.make(modules: state.patch.fxModules, cables: [],
+                                                            ids: [inFX, osc]))
+        performUndoStep(on: state) { _ = state.pasteModules(content, area: .voice) }
+        XCTAssertEqual(state.patch.voiceModules.map(\.typeID), [7], "Fx-In is left out, the rest is pasted")
+
+        let input = try XCTUnwrap(performUndoStep(on: state) { state.addModule(typeID: twoIn, area: .voice) })
+        state.replaceModule(moduleID: input, targetTypeID: fxIn, area: .voice)
+        XCTAssertEqual(state.patch.voiceModules.first { $0.id == input }?.typeID, twoIn)
     }
 
     func testAddModuleOfUnknownTypeReturnsNilAndAddsNothing() {
@@ -567,7 +671,7 @@ final class PatchStateTests: XCTestCase {
         let performance = try temporaryPerformanceFile(named: "Undo me")
         defer { try? FileManager.default.removeItem(at: performance) }
         var restored = 0
-        state.onDocumentRestore = { restored += 1 }
+        state.onDocumentRestore = { _ in restored += 1 }
 
         state.load(url: performance)
         let loaded = state.slots
@@ -731,6 +835,33 @@ final class PatchStateTests: XCTestCase {
         XCTAssertEqual(state.slotFileURLs[0], fixtureURL("simplesynth001-20240802.pch2"))
     }
 
+    /// Przycisk Perf: cztery patche drugiego trybu wchodzą zawsze, a ⌘Z oddaje poprzednie
+    /// razem z trybem, w którym grały.
+    func testSwitchingTheModeReplacesTheSlotsAndCanBeUndone() {
+        let state = makeState()
+        state.undoManager.groupsByEvent = false // w teście nie ma pętli zdarzeń
+        state.slots = (0 ..< 4).map { namedPatch("Patch \($0)") }
+        XCTAssertFalse(state.mirrorsDevice)
+        var mode = false
+        var restored: Bool?
+        state.devicePerformanceMode = { mode }
+        state.onDocumentRestore = { restored = $0 }
+
+        state.undoManager.beginUndoGrouping()
+        state.replaceSlotsFromDevice(patches: (0 ..< 4).map { namedPatch("Perf \($0)") },
+                                     performanceName: "Live", performance: G2PerformanceSettings(), force: true)
+        state.undoManager.endUndoGrouping()
+        mode = true
+
+        XCTAssertEqual(state.slots.map(\.name), ["Perf 0", "Perf 1", "Perf 2", "Perf 3"])
+        XCTAssertTrue(state.mirrorsDevice, "ekran pokazuje Norda")
+        XCTAssertFalse(state.hasUnsavedChanges)
+
+        state.undoManager.undo()
+        XCTAssertEqual(state.slots.map(\.name), ["Patch 0", "Patch 1", "Patch 2", "Patch 3"])
+        XCTAssertEqual(restored, false, "Nord wraca do trybu Patch")
+    }
+
     /// Synth ▸ Get Active Slot from G2: użytkownik sam prosi o patch z Norda, więc slot
     /// z otwartym plikiem też go dostaje — i przestaje być tym plikiem.
     func testUploadActiveSlotReplacesEvenAFileNotSentToTheNord() {
@@ -791,6 +922,17 @@ final class PatchStateTests: XCTestCase {
 
         state.replaceSlotsFromDevice(patches: [namedPatch("Nord 2")], performanceName: "")
         XCTAssertEqual(state.title, "Nord G2", "bez nazwy z Norda zostaje nazwa zawartości")
+    }
+
+    /// W trybie Patch Nord podaje zamiast nazwy performance'u pięć myślników (zgłoszenie 2026-12-31).
+    func testDeviceInPatchModeShowsThePatchNameInTheTitle() {
+        let state = makeState()
+        state.loadFromDevice(patches: [namedPatch("Anvil Rack"), namedPatch("Bass")], performanceName: "-----")
+        XCTAssertEqual(state.title, "Anvil Rack")
+        state.selectedSlot = 1
+        XCTAssertEqual(state.title, "Bass")
+        state.selectedSlot = 2
+        XCTAssertEqual(state.title, "Nord G2", "pusty slot nie ma nazwy")
     }
 
     // MARK: - New Patch / New Performance
@@ -909,7 +1051,7 @@ final class PatchStateTests: XCTestCase {
         state.load(url: url, intoSlot: 2)
         let before = state.slots
         var restored = 0
-        state.onDocumentRestore = { restored += 1 }
+        state.onDocumentRestore = { _ in restored += 1 }
 
         state.newPerformance()
         XCTAssertEqual(state.undoManager.undoActionName, "New Performance")
@@ -1216,6 +1358,30 @@ final class PatchStateTests: XCTestCase {
         XCTAssertNil(state.errorMessage)
         XCTAssertFalse(state.hasUnsavedChanges)
         XCTAssertEqual(try PatchParser.parse(data: Data(contentsOf: url))[1].voiceModules.count, 1)
+    }
+
+    /// Patch z innego Norda trafia w slot otwartego performance'u: zmienia się ten slot i jego
+    /// nazwa, o zapis pyta pytanie o performance, a ⌘Z oddaje wszystko.
+    func testPatchFromAnotherNordBecomesPartOfTheOpenPerformance() throws {
+        let state = makeState()
+        let url = try temporaryPerformanceFile(named: "Perf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        state.load(url: url)
+        let (slots, settings) = (state.slots, state.performance)
+        var sent = G2Patch()
+        sent.name = "Bass"
+
+        performUndoStep(on: state) { state.receivePatch(sent, fileData: nil, intoSlot: 2) }
+
+        XCTAssertEqual(state.performance.slots[2].name, "Bass")
+        XCTAssertEqual(state.performanceFileURL, url)
+        XCTAssertEqual(state.unsavedSlots(among: [0, 1, 2, 3]), [])
+        XCTAssertTrue(state.performanceHasUnsavedChanges)
+
+        state.undoManager.undo()
+        XCTAssertEqual(state.slots, slots)
+        XCTAssertEqual(state.performance, settings)
+        XCTAssertFalse(state.hasUnsavedChanges)
     }
 
     // MARK: - Most do urządzenia

@@ -21,6 +21,16 @@ public enum ClockGenSettings {
         return 152 + (value - 96) * 2
     }
 
+    /// The Rate value with the tempo nearest to `bpm`.
+    public static func rate(forBPM bpm: Int) -> Int {
+        (0 ... 127).min { abs(Self.bpm(forRate: $0) - bpm) < abs(Self.bpm(forRate: $1) - bpm) } ?? 0
+    }
+
+    /// The Swing value for 50…75 percent.
+    public static func swing(forPercent percent: Int) -> Int {
+        min(127, max(0, Int((Double(percent - 50) * 127 / 25).rounded())))
+    }
+
     /// Swing 0…127 → "50.0%" … "75.0%".
     public static func swingText(_ value: Int) -> String {
         String(format: "%.1f%%", 50 + Double(value) * 25 / 127)

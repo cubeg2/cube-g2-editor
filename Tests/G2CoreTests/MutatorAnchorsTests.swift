@@ -92,6 +92,15 @@ final class MutatorAnchorsTests: XCTestCase {
         let fixedSum = levels.compactMap { fixed[$0.key] }.reduce(0, +)
         XCTAssertEqual(fixedSum - motherSum, 0.25 * max(motherSum, 127), accuracy: 1e-6)
         XCTAssertTrue(levels.allSatisfy { (fixed[$0.key] ?? 0) > 20 }, "kierunek zmiany zostaje")
+
+        // 0 %: poziomy jak w Mother, także gdy dwa zmieniły się w przeciwne strony o tyle samo.
+        let still = G2MutatorAnchoring(patch: patch, genome: genome,
+                                       anchors: G2MutatorAnchors(knobAssigned: false, loudness: 0))
+        XCTAssertEqual(still.apply(child, mother: mother), mother)
+        var swapped = mother
+        swapped[levels[0].key] = 30
+        swapped[levels[1].key] = 10
+        XCTAssertEqual(still.apply(swapped, mother: mother), mother)
     }
 
     func testTempoGridSnapsSyncedRatesToStraightNotes() throws {
@@ -149,6 +158,13 @@ final class MutatorAnchorsTests: XCTestCase {
                        G2MutatorAnchors(knobAssigned: false, rootPitch: 7, loudness: 0.5, tempoGrid: true))
         panels.mutatorPanelSettings.anchors.rootPitch = nil
         XCTAssertNil(PanelController(defaults: defaults).mutatorPanelSettings.anchors.rootPitch)
+        panels.mutatorPanelSettings.anchors.loudness = 0
+        XCTAssertEqual(PanelController(defaults: defaults).mutatorPanelSettings.anchors.loudness, 0)
+        panels.mutatorPanelSettings.anchors.loudness = nil
+        XCTAssertNil(PanelController(defaults: defaults).mutatorPanelSettings.anchors.loudness)
+        // Ustawienia sprzed okna 0 %: zapisane zero znaczyło „Off".
+        defaults.set(0.0, forKey: "g2_mutator_anchor_loudness")
+        XCTAssertNil(PanelController(defaults: defaults).mutatorPanelSettings.anchors.loudness)
     }
 }
 

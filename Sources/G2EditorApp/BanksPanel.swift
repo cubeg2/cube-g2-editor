@@ -61,6 +61,10 @@ enum BuildingBlockInsert {
         do {
             guard var block = try PatchParser.parse(url: url).first else { return [] }
             block.upgradeLegacyModules()
+            for blockArea in PatchArea.allCases {
+                let types = block.modules(in: blockArea).map(\.typeID)
+                if ModuleRefusalAlert.shown(for: types, area: blockArea, state: state) { return [] }
+            }
             let name = url.deletingPathExtension().lastPathComponent
             guard let kinds = chooseAssignments(for: state.patch.blockAssignmentPreview(block), name: name)
             else { return [] }
@@ -299,13 +303,19 @@ enum BlockExportDragData {
     }
 }
 
-struct BanksPanel: View {
+struct BanksPanel: View, Equatable {
     let state: PatchState
     let device: DeviceConnection
     let library: DiskBankLibrary
     /// Otwarcie pliku idzie tą samą drogą co File → Open, żeby nie było dwóch sposobów
     /// wczytania patcha, które mogą się rozjechać.
     let onOpenFile: (URL) -> Void
+
+    /// Without the closure, which does the same every time: another slot shown is no reason to go through a folder of
+    /// 17 000 files again (~100 ms, measured 2026-12-31).
+    static func == (lhs: BanksPanel, rhs: BanksPanel) -> Bool {
+        lhs.state === rhs.state && lhs.device === rhs.device && lhs.library === rhs.library
+    }
 
     private enum Source: String, CaseIterable {
         case nord = "Nord"
@@ -332,10 +342,10 @@ struct BanksPanel: View {
     /// Foldery rozwinięte w miejscu (trójkątem), ścieżki względne jak `diskPath`.
     @State private var expanded: Set<String> = []
 
-    /// Ścieżka pliku otwartego na canvasie — jego wiersz jest podświetlony. Śledzona
-    /// przez `onReceive`, a nie przez obserwację całego `PatchState`: lista plików nie
-    /// musi się przerysowywać przy każdym ruchu gałki.
-    @State private var openPath: String?
+    /// Plik otwarty na canvasie — jego wiersz jest podświetlony. Śledzony przez `onReceive`,
+    /// a nie przez obserwację całego `PatchState`: lista plików nie musi się przerysowywać
+    /// przy każdym ruchu gałki. Czytają go same wiersze, więc zmiana slotu nie rusza listy.
+    @State private var openFile = OpenFileMark()
     /// Wiersz, do którego lista ma się przewinąć po ⌥↑/⌥↓.
     @State private var scrollTarget: String?
 
@@ -387,7 +397,7 @@ struct BanksPanel: View {
             }
         }
         .environment(\.blockLoadPreview, showDragLoad ? BlockLoadPreview(state: state, device: device) : nil)
-        .onReceive(state.fileURLChanges) { openPath = $0?.standardizedFileURL.path }
+        .onReceive(state.fileURLChanges) { openFile.show($0) }
     }
 
     private var searchField: some View {
@@ -398,6 +408,9 @@ struct BanksPanel: View {
             TextField("Search", text: $query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 11))
+                // Niebieski kursor jak przy zmianie nazwy modułu na kanwie — szary był
+                // niewidoczny na tle pola (prośba użytkownika 2026-12-01).
+                .tint(Color(red: 0.18, green: 0.50, blue: 0.95))
                 .frame(minWidth: 40)
             if !query.isEmpty {
                 Button {
@@ -564,7 +577,10 @@ struct BanksPanel: View {
         if entry.kind == .patch {
             label()
                 .onTapGesture { clickNordRow(entry) }
-                .onDrag { NSItemProvider(object: SlotPatchDrag.bankEntry(id: entry.id).payload as NSString) }
+                .onDrag {
+                    let drag = SlotPatchDrag.bankEntry(id: entry.id, owner: NordSessions.shared.bankOwner(of: state))
+                    return NSItemProvider(object: drag.payload as NSString)
+                }
                 .accessibilityAddTraits(.isButton)
         } else {
             Button {
@@ -585,7 +601,7 @@ struct BanksPanel: View {
         clearNordSelection()
         // Opcja „jak oryginał” obejmuje też patch z banku Norda: A, B–D puste (#137).
         if entry.kind == .patch, PatchOpenMode.stored == .likeOriginal {
-            guard UnsavedChangesGuard.shared.confirmDiscard() else { return }
+            guard UnsavedChangesGuard.shared.confirmDiscard(in: state) else { return }
             Task { await device.loadFromBankAsOnlyPatch(entry, state: state) }
             return
         }
@@ -889,6 +905,9 @@ struct BanksPanel: View {
             .task(id: folderLibrary.folder) {
                 await folderLibrary.scan()
             }
+            .task(id: folderLibrary.searchRequest(query)) {
+                await folderLibrary.search(folderLibrary.searchRequest(query))
+            }
         }
     }
 
@@ -907,15 +926,16 @@ struct BanksPanel: View {
                 // Szukanie przeszukuje CAŁĄ bibliotekę, nie tylko otwarty folder —
                 // stąd płaska lista z podpisaną ścieżką.
                 let highlightedPath = folderLibrary.highlightedFile?.standardizedFileURL.path
-                List(folderLibrary.items(matching: query)) { item in
+                List(folderLibrary.found) { item in
                     DiskFileRow(
                         library: folderLibrary, item: item, showsFolder: true,
-                        isOpen: item.isFile(atPath: openPath), isHighlighted: item.isFile(atPath: highlightedPath),
+                        openFile: openFile, isHighlighted: item.isFile(atPath: highlightedPath),
                         onOpen: onOpenFile, onDropToFolder: source == .blocks ? acceptBlockExport : nil
                     )
                     .equatable()
                 }
                 .listStyle(.plain)
+                .id(folderLibrary.foundIdentity)
                 .disabled(!device.acceptsPatchChange)
                 .onDrop(of: source == .blocks ? [.text] : [], isTargeted: nil) { acceptBlockExport($0, path: diskPath) }
             } else {
@@ -927,12 +947,13 @@ struct BanksPanel: View {
                         upRow
                     }
                     DiskFolderRows(
-                        library: folderLibrary, path: diskPath, expanded: $expanded,
-                        diskPath: Bindable(folderLibrary).currentPath, openPath: openPath, onOpenFile: onOpenFile,
+                        library: folderLibrary, tree: folderLibrary.tree, path: diskPath, expanded: $expanded,
+                        diskPath: Bindable(folderLibrary).currentPath, openFile: openFile, onOpenFile: onOpenFile,
                         onDropToFolder: source == .blocks ? acceptBlockExport : nil
                     )
                 }
                 .listStyle(.plain)
+                .id(folderLibrary.tree.settings)
                 .disabled(!device.acceptsPatchChange)
                 // Moduły wyciągnięte z kanwy: upuszczone na pusty kawałek listy zapisują się
                 // jako blok w oglądanym folderze, na plik — obok niego (także w rozwiniętym
@@ -954,7 +975,7 @@ struct BanksPanel: View {
     /// folderu razem z folderami rozwiniętymi w miejscu (ich pliki przed plikami rodzica,
     /// jak w `DiskFolderRows`).
     private var visibleFiles: [DiskBankItem] {
-        if isSearching { return folderLibrary.items(matching: query) }
+        if isSearching { return folderLibrary.found }
         func files(in path: String) -> [DiskBankItem] {
             let nested = folderLibrary.subfolders(of: path).flatMap { name in
                 let child = path.isEmpty ? name : path + "/" + name
@@ -973,7 +994,7 @@ struct BanksPanel: View {
         // Na liście Blocks nic się nie otwiera — także strzałkami.
         guard source != .blocks, !files.isEmpty, device.acceptsPatchChange else { return }
         let target: DiskBankItem
-        if let index = files.firstIndex(where: { $0.isFile(atPath: openPath) }) {
+        if let index = files.firstIndex(where: { $0.isFile(atPath: openFile.path) }) {
             let next = index + (forward ? 1 : -1)
             guard files.indices.contains(next) else { return }
             target = files[next]
@@ -1276,10 +1297,13 @@ private struct DiskScanningPlaceholder: View {
 /// Osobny widok, bo rekurencja: funkcja zwracająca `some View` nie może wołać samej siebie.
 private struct DiskFolderRows: View {
     let library: DiskBankLibrary
+    /// Podane z góry, a nie czytane z `library`: lista, którą zmiana kolejności zastępuje nową, nie może przed
+    /// zniknięciem zobaczyć nowej zawartości, bo zaczęłaby przestawiać swoje wiersze.
+    let tree: DiskBankLibrary.FolderTree
     let path: String
     @Binding var expanded: Set<String>
     @Binding var diskPath: String
-    let openPath: String?
+    let openFile: OpenFileMark
     let onOpenFile: (URL) -> Void
     /// Lista Blocks: moduły z kanwy upuszczone na wiersz folderu zapisują się w nim.
     var onDropToFolder: ((_ providers: [NSItemProvider], _ path: String) -> Bool)?
@@ -1288,12 +1312,12 @@ private struct DiskFolderRows: View {
     var body: some View {
         // Podświetlenie czytane raz tutaj, nie w każdym wierszu (#155).
         let highlightedPath = library.highlightedFile?.standardizedFileURL.path
-        ForEach(library.subfolders(of: path), id: \.self) { name in
+        ForEach(tree.subfolders(of: path), id: \.self) { name in
             let child = path.isEmpty ? name : path + "/" + name
             DisclosureGroup(isExpanded: expansion(of: child)) {
                 DiskFolderRows(
-                    library: library, path: child, expanded: $expanded,
-                    diskPath: $diskPath, openPath: openPath, onOpenFile: onOpenFile,
+                    library: library, tree: tree, path: child, expanded: $expanded,
+                    diskPath: $diskPath, openFile: openFile, onOpenFile: onOpenFile,
                     onDropToFolder: onDropToFolder
                 )
             } label: {
@@ -1304,10 +1328,10 @@ private struct DiskFolderRows: View {
                     }
             }
         }
-        ForEach(library.files(in: path)) { item in
+        ForEach(tree.files(in: path)) { item in
             DiskFileRow(
                 library: library, item: item, showsFolder: false,
-                isOpen: item.isFile(atPath: openPath), isHighlighted: item.isFile(atPath: highlightedPath),
+                openFile: openFile, isHighlighted: item.isFile(atPath: highlightedPath),
                 onOpen: onOpenFile, onDropToFolder: onDropToFolder
             )
             .equatable()
@@ -1359,6 +1383,18 @@ private struct DiskFolderRows: View {
     }
 }
 
+/// The file open on the canvas. Only the rows on screen read it, so a new one redraws them and not the whole list.
+@Observable
+@MainActor
+private final class OpenFileMark {
+    private(set) var path: String?
+
+    func show(_ url: URL?) {
+        let path = url?.standardizedFileURL.path
+        if path != self.path { self.path = path }
+    }
+}
+
 /// Jeden plik: nazwa, kropki tagów Findera, kategoria, znaczek „pch” / „prf” z prawej,
 /// opcjonalnie folder pod spodem (w wynikach szukania, gdzie lista jest płaska). Prawy przycisk: to, co w Finderze —
 /// tagi, zmiana nazwy, pokaż w Finderze, do Kosza.
@@ -1366,8 +1402,7 @@ private struct DiskFileRow: View, Equatable {
     let library: DiskBankLibrary
     let item: DiskBankItem
     let showsFolder: Bool
-    /// Ten plik jest właśnie otwarty na canvasie.
-    let isOpen: Bool
+    let openFile: OpenFileMark
     /// Świeżo zapisany blok (`DiskBankLibrary.highlightedFile`). Podaje go rodzic: wiersz
     /// nie może czytać biblioteki sam — każdy odczyt obserwowanej własności rejestruje
     /// wiersz w SwiftUI, a przy 6 513 wierszach jedno kliknięcie gdziekolwiek w oknie
@@ -1386,8 +1421,13 @@ private struct DiskFileRow: View, Equatable {
     /// (zmierzone 2026-11-25) → [[Docs/ui/canvas-performance]].
     static func == (lhs: DiskFileRow, rhs: DiskFileRow) -> Bool {
         lhs.library === rhs.library && lhs.item == rhs.item && lhs.showsFolder == rhs.showsFolder
-            && lhs.isOpen == rhs.isOpen && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.openFile === rhs.openFile && lhs.isHighlighted == rhs.isHighlighted
             && (lhs.onDropToFolder == nil) == (rhs.onDropToFolder == nil)
+    }
+
+    /// Ten plik jest właśnie otwarty na canvasie.
+    private var isOpen: Bool {
+        item.isFile(atPath: openFile.path)
     }
 
     @State private var summary: DiskFileSummary?

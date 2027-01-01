@@ -50,7 +50,7 @@ public enum SequenceCurve: String, CaseIterable, Identifiable, Sendable {
     public func values(count: Int = SequencerLayout.steps, length: Int, cycles: Int, phase: Int,
                        low: Int, high: Int, using generator: inout some RandomNumberGenerator) -> [Int]
     {
-        let length = max(1, min(SequencerLayout.steps, length))
+        let length = max(1, min(max(1, count), length))
         let cycles = max(1, min(4, cycles))
         let lowEnd = Double(max(0, min(100, min(low, high)))) / 100
         let highEnd = Double(max(0, min(100, max(low, high)))) / 100

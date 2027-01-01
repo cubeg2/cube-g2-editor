@@ -82,6 +82,23 @@ final class LiveSpectrogramTests: XCTestCase {
         XCTAssertEqual(LiveStereoScope.peakDecibels([1e-6]), LiveStereoScope.meterFloorDB)
     }
 
+    /// The automatic zoom of the X-Y plot: a Nord at −37 dB fills the plot, full scale is never shrunk or cut off,
+    /// and the trail of half a second stays inside while the level falls.
+    func testAutomaticZoomFillsThePlot() {
+        XCTAssertEqual(pow(10, -37.0 / 20) * LiveStereoScope.autoGain(peak: -37), 0.8, accuracy: 0.001)
+        XCTAssertEqual(LiveStereoScope.autoGain(peak: 0), 1)
+        var peak = LiveStereoScope.plotPeak(after: LiveStereoScope.meterFloorDB, fresh: -20)
+        XCTAssertEqual(peak, -20)
+        for _ in 0 ..< LiveStereoScope.historyTicks {
+            peak = LiveStereoScope.plotPeak(after: peak, fresh: -60)
+        }
+        XCTAssertLessThan(pow(10, -20.0 / 20) * LiveStereoScope.autoGain(peak: peak), 1)
+        for _ in 0 ..< 600 {
+            peak = LiveStereoScope.plotPeak(after: peak, fresh: -90)
+        }
+        XCTAssertEqual(peak, LiveStereoScope.meterFloorDB)
+    }
+
     /// Bez magicznej liczby plik jest dla nas niewidoczny — tak emulator mówi
     /// „już nie gram", zamiast zostawiać nam stary dźwięk na ekranie.
     func testTapWithoutTheMagicNumberDoesNotOpen() throws {
@@ -96,14 +113,14 @@ final class LiveSpectrogramTests: XCTestCase {
     }
 
     /// 1 kHz ma wyjść w tym punkcie osi poziomej, w którym stoi 1 kHz na skali
-    /// logarytmicznej analizy (20 Hz – 20 kHz), i ma być najjaśniejszy w plasterku.
+    /// logarytmicznej analizy (10 Hz – 22 kHz), i ma być najjaśniejszy w plasterku.
     func testSlicePutsAToneAtItsOwnPlaceOnTheAxis() throws {
         let url = try writeTap(hz: 1000, amplitude: 0.5, filled: Self.frames)
         defer { try? FileManager.default.removeItem(at: url) }
         let tap = try XCTUnwrap(LiveAudioTap(url: url))
         let samples = try XCTUnwrap(tap.latest(frames: 4096))
 
-        let slice = LiveSpectrogram.shared.slice(from: samples, rate: Self.rate)
+        let slice = LiveSpectrogram.levels(LiveSpectrogram.shared.decibels(from: samples, rate: Self.rate))
         XCTAssertEqual(slice.count, LiveSpectrogram.bins)
         let brightest = try XCTUnwrap(slice.indices.max(by: { slice[$0] < slice[$1] }))
         let position = log(1000.0 / LiveSpectrogram.bottomHz)
@@ -152,8 +169,53 @@ final class LiveSpectrogramTests: XCTestCase {
 
     /// Cisza ma być czarna — inaczej tło kanwy świeciłoby zawsze.
     func testSilenceIsBlack() {
-        let slice = LiveSpectrogram.shared.slice(from: [Float](repeating: 0, count: 4096),
-                                                 rate: Self.rate)
+        let silence = [Float](repeating: 0, count: 4096)
+        let slice = LiveSpectrogram.levels(LiveSpectrogram.shared.decibels(from: silence, rate: Self.rate))
         XCTAssertEqual(slice.max(), 0)
+    }
+
+    /// Two bass notes a whole tone apart (E2 and F#2, 10 Hz) must stay two lines, at the sample rates of the virtual
+    /// G2 and of an audio interface. With the 4096 samples used until 2026-12-31 they were one blob.
+    func testNeighbouringBassNotesAreTwoLines() {
+        for rate in [44100.0, 96000] {
+            let size = LiveSpectrogram.windowSize(rate: rate)
+            let samples = (0 ..< size).map { index in
+                let time = Double(index) / rate
+                return Float(0.3 * sin(2 * .pi * 82.4 * time) + 0.3 * sin(2 * .pi * 92.5 * time))
+            }
+            let decibels = LiveSpectrogram.shared.decibels(from: samples, rate: rate)
+            func level(_ hz: Double) -> Double {
+                let place = log(hz / LiveSpectrogram.bottomHz) / log(LiveSpectrogram.topHz / LiveSpectrogram.bottomHz)
+                return decibels[Int((place * Double(LiveSpectrogram.bins - 1)).rounded())]
+            }
+            XCTAssertEqual(level(82.4), -10.5, accuracy: 2, "\(rate) Hz")
+            XCTAssertEqual(level(92.5), -10.5, accuracy: 2, "\(rate) Hz")
+            XCTAssertLessThan(level(87.3), min(level(82.4), level(92.5)) - 6, "\(rate) Hz")
+        }
+    }
+
+    /// The analysed piece lasts about as long at every sample rate and fits what an input can give.
+    func testWindowIsAsLongAtEverySampleRate() {
+        XCTAssertEqual(LiveSpectrogram.windowSize(rate: 44100), 16384)
+        XCTAssertEqual(LiveSpectrogram.windowSize(rate: 48000), 16384)
+        XCTAssertEqual(LiveSpectrogram.windowSize(rate: 96000), 32768)
+        XCTAssertEqual(LiveSpectrogram.windowSize(rate: 192_000), 32768)
+    }
+
+    /// The brightest colour follows the sound slowly, so a beat does not blink, and silence does not light up.
+    func testBrightestColourFollowsTheSoundSlowly() {
+        var level = LiveSpectrogram.reference(after: nil, loudest: -40)
+        XCTAssertEqual(level, -40, "the first slice sets it at once")
+        // Two beats a second for ten seconds: a hit of a tenth of a second, then 30 dB less.
+        var steady: [Double] = []
+        for slice in 0 ..< LiveSpectrogram.slicesPerSecond * 10 {
+            level = LiveSpectrogram.reference(after: level, loudest: slice % 15 < 3 ? -40 : -70)
+            steady.append(level)
+        }
+        XCTAssertLessThan((steady.max() ?? 0) - (steady.min() ?? 0), 0.6)
+        for _ in 0 ..< LiveSpectrogram.slicesPerSecond * 60 {
+            level = LiveSpectrogram.reference(after: level, loudest: -120)
+        }
+        XCTAssertEqual(level, LiveSpectrogram.quietestReference)
     }
 }

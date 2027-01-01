@@ -301,7 +301,7 @@ final class VariationFaderTests: XCTestCase {
         XCTAssertEqual(lit(), [2]) // po puszczeniu gra zwykła wariacja
     }
 
-    /// Menu kratki Mutatora ▸ „Store Fader Sound Here”: magazyn i wariacja, każde cofalne.
+    /// Menu kratki Mutatora ▸ „Save Sound Here”: magazyn i wariacja, każde cofalne.
     func testStoreFaderSoundIntoAMutatorBoxAndUndo() {
         let state = makeState(makePatch())
         let (knob, _) = paramIndices()
@@ -309,21 +309,18 @@ final class VariationFaderTests: XCTestCase {
         let storage = G2MutatorBox(.storage, 5)
         state.onMutatorAudition = { _, _, _ in }
 
-        state.mutatorStoreFaderSound(in: storage) // fader nie gra — nie ma czego zapisać
-        XCTAssertNil(state.mutatorIndividual(at: storage))
-
         state.undoManager.beginUndoGrouping()
         state.moveVariationFader(to: 2.5, slot: 0)
         state.endVariationFaderGesture(slot: 0)
         state.undoManager.endUndoGrouping()
 
         state.undoManager.beginUndoGrouping()
-        state.mutatorStoreFaderSound(in: storage)
+        state.mutatorStoreHeardSound(in: storage)
         state.undoManager.endUndoGrouping()
         XCTAssertEqual(state.mutatorIndividual(at: storage)?[key], 25)
 
         state.undoManager.beginUndoGrouping()
-        state.mutatorStoreFaderSound(in: G2MutatorBox(.variations, 6))
+        state.mutatorStoreHeardSound(in: G2MutatorBox(.variations, 6))
         state.undoManager.endUndoGrouping()
         XCTAssertEqual(value(state, knob, variation: 6), 25)
         XCTAssertEqual(state.slots[0].activeVariation, G2Patch.mutatorVariation) // dalej gra to samo

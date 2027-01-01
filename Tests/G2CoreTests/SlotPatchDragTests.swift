@@ -8,7 +8,7 @@ final class SlotPatchDragTests: XCTestCase {
     func testPayloadRoundTrip() {
         let file = SlotPatchDrag.file(URL(fileURLWithPath: "/Users/someone/Patches: new/Żuk bass.pch2"))
         XCTAssertEqual(SlotPatchDrag(payload: file.payload), file)
-        let bank = SlotPatchDrag.bankEntry(id: "0-3-17")
+        let bank = SlotPatchDrag.bankEntry(id: "0-3-17", owner: "Nord-2")
         XCTAssertEqual(SlotPatchDrag(payload: bank.payload), bank)
     }
 

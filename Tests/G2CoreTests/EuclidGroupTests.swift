@@ -48,7 +48,7 @@ final class EuclidGroupTests: XCTestCase {
         XCTAssertTrue(EuclidGroup.interlock(hits: 3, steps: 8, rotation: 0, lanes: 0).isEmpty)
         let rotated = EuclidGroup.interlock(hits: 4, steps: 16, rotation: 2, lanes: 2)
         XCTAssertEqual(hits(rotated[0]), [2, 6, 10, 14])
-        XCTAssertEqual(EuclidGroup.interlock(hits: 4, steps: 99, rotation: 0, lanes: 2)[0].count, 16)
+        XCTAssertEqual(EuclidGroup.interlock(hits: 4, steps: EuclideanRhythm.maxSteps + 1, rotation: 0, lanes: 2)[0].count, EuclideanRhythm.maxSteps)
     }
 
     // MARK: Random group

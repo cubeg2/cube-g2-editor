@@ -116,12 +116,12 @@ final class ContextMenuCommandTests: XCTestCase {
         undoStep(on: state) {
             state.assignMidiController(cc: 20, location: location, moduleID: 1, paramIndex: 0)
         }
-        XCTAssertEqual(state.midiController(location: location, moduleID: 1, paramIndex: 0), 20)
+        XCTAssertEqual(state.patch.midiController(for: location, moduleID: 1, paramIndex: 0), 20)
 
         undoStep(on: state) {
             state.clearMidiController(location: location, moduleID: 1, paramIndex: 0)
         }
-        XCTAssertNil(state.midiController(location: location, moduleID: 1, paramIndex: 0))
+        XCTAssertNil(state.patch.midiController(for: location, moduleID: 1, paramIndex: 0))
     }
 
     /// Numery zarezerwowane (tu: Modwheel) odpadają — `G2MidiControllers.isValid`.
@@ -131,7 +131,7 @@ final class ContextMenuCommandTests: XCTestCase {
         undoStep(on: state) {
             state.assignMidiController(cc: 1, location: location, moduleID: 1, paramIndex: 0)
         }
-        XCTAssertNil(state.midiController(location: location, moduleID: 1, paramIndex: 0))
+        XCTAssertNil(state.patch.midiController(for: location, moduleID: 1, paramIndex: 0))
     }
 
     /// „Assign MIDI to Selection" obsadza wszystkie parametry wskazanych modułów.
@@ -142,11 +142,11 @@ final class ContextMenuCommandTests: XCTestCase {
             state.assignMidiControllers(toModules: [1], area: .voice)
         }
         for index in 0 ..< 8 {
-            XCTAssertNotNil(state.midiController(location: location, moduleID: 1,
-                                                 paramIndex: index),
+            XCTAssertNotNil(state.patch.midiController(for: location, moduleID: 1,
+                                                       paramIndex: index),
                             "parametr \(index) miał dostać CC")
         }
-        XCTAssertNil(state.midiController(location: location, moduleID: 2, paramIndex: 0),
+        XCTAssertNil(state.patch.midiController(for: location, moduleID: 2, paramIndex: 0),
                      "moduł spoza zaznaczenia zostaje bez CC")
     }
 

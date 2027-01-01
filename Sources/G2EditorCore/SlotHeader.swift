@@ -9,6 +9,7 @@
 // → [[Docs/ui/canvas-performance]].
 
 import G2Core
+import Observation
 
 public struct SlotHeader: Equatable {
     public var name: String
@@ -74,4 +75,16 @@ public struct SlotHeader: Equatable {
     }
 
     public static let empty = SlotHeader(patch: G2Patch())
+}
+
+/// The header of one slot. Until 2026-12-31 the four stood in one array, so a morph turned in slot A woke the bars and
+/// the titles of all four slot windows.
+@Observable
+@MainActor
+final class ObservedSlotHeader {
+    private(set) var header = SlotHeader.empty
+
+    func show(_ header: SlotHeader) {
+        if header != self.header { self.header = header }
+    }
 }

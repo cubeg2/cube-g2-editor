@@ -3,216 +3,91 @@ import G2Core
 import G2EditorCore
 import SwiftUI
 
+/// Okno główne: pokazuje tę sesję, którą wybrano w menu Norda (`NordSessions.main`).
 struct RootView: View {
-    /// Startuje od pustego dokumentu, nie od ekranu powitalnego — patrz `startEmpty`.
-    @State private var state: PatchState = {
-        let state = PatchState()
-        state.startEmpty()
-        return state
-    }()
+    private let sessions = NordSessions.shared
 
-    @State private var viewState = CanvasViewState()
-    @State private var zoomPanController = CanvasZoomPanController()
-    /// Zaznaczenie modułów obu kanw — czyta je menu Edit (patrz `CanvasSelectionHub`).
-    @State private var selections = CanvasSelectionHub()
-    @State private var showFileImporter = false
-    /// Slot, do którego ma trafić otwierany plik („Open To ▸" w menu File). `nil` = zwykłe
-    /// Open, czyli plik zastępuje cały dokument.
-    @State private var openIntoSlot: Int?
-    @State private var device = DeviceConnection()
-    /// Panele boczne — jeden system dla wszystkich (patrz `PanelController`).
-    @State private var panels = PanelController()
-    /// Folder z patchami pokazywany w panelu Banks — niezależny od podłączonego Norda.
-    /// Wspólny z Settings ▸ General, gdzie też da się go wskazać.
-    @State private var library = DiskBankLibrary.patches
-    /// Caps Lock → litery grają nuty na Nordzie, także przy zamkniętym oknie klawiatury.
-    @State private var typing = MusicalTyping()
+    var body: some View {
+        SessionView(session: sessions.main)
+            // Inna sesja = inny patch i inne połączenie, więc widok buduje się od nowa,
+            // zamiast przenosić zaznaczenia i zaczęte gesty na cudzy patch.
+            .id(sessions.main.id)
+            // Systemowy pas zakładek okien zdejmujemy z samego okna — sama flaga klasy
+            // `NSWindow` nie wystarczyła. Ten sam widok rejestruje okno główne.
+            .background(EditorWindowSetup().frame(width: 0, height: 0))
+            .background {
+                ForEach(sessions.all) { SessionLifeline(session: $0) }
+            }
+            .onChange(of: sessions.panels.windows) { _, _ in sessions.syncPanels() }
+            .onAppear { sessions.syncPanels() }
+            .task { sessions.start() }
+    }
+}
+
+/// Cały edytor dla jednego Norda — treść okna głównego i okien kolejnych Nordów.
+struct SessionView: View {
+    @Bindable var session: NordSession
     /// Układ slotów — okna slotów (`SlotWindows`) trzeba otwierać i zamykać stąd,
     /// bo tylko tu jest komplet stanu, który dostają.
     @AppStorage(SlotLayout.storageKey) private var slotLayoutRaw = SlotLayout.single.rawValue
+
+    private let sessions = NordSessions.shared
+
+    private var state: PatchState {
+        session.state
+    }
+
+    private var device: DeviceConnection {
+        session.device
+    }
 
     private var slotLayout: SlotLayout {
         SlotLayout.stored(slotLayoutRaw)
     }
 
+    init(session: NordSession) {
+        self.session = session
+    }
+
     var body: some View {
         ContentView(
             state: state,
-            viewState: viewState,
-            zoomPanController: zoomPanController,
-            selections: selections,
+            viewState: session.viewState,
+            zoomPanController: session.zoomPanController,
+            selections: session.selections,
             device: device,
-            panels: panels,
-            library: library,
-            typing: typing,
-            fileOpenRequest: $showFileImporter
+            panels: sessions.panels,
+            library: sessions.library,
+            typing: sessions.typing,
+            fileOpenRequest: $session.showFileImporter
         )
-        // Systemowy pas zakładek okien zdejmujemy z samego okna — sama flaga klasy
-        // `NSWindow` nie wystarczyła. Ten sam widok rejestruje okno główne dla okien slotów.
-        .background(EditorWindowSetup().frame(width: 0, height: 0))
-        // Most PatchState ↔ USB. Kierunek „w dół" (edycja i undo/redo) idzie dwiema
-        // ścieżkami: `onLiveParameterChange` dla wartości i `onLiveStructureChange` dla
-        // modułów i kabli; kierunek „w górę" to powiadomienia, które Nord nadaje sam
-        // z siebie — ruch gałki na froncie, przełączenie slotu i wariacji.
-        .task {
-            UnsavedChangesGuard.shared.state = state
-            PluginHost.bridge.state = state
-            PluginHost.bridge.device = device
-            state.onLiveParameterChange = { [device] slot, area, moduleID, paramIndex, value, variation in
-                device.sendParameterLive(slot: slot, area: area, moduleID: moduleID,
-                                         paramIndex: paramIndex, value: value, variation: variation)
-            }
-            state.onLiveParameterBatch = { [device] slot, changes, variation in
-                device.sendParametersLive(slot: slot, changes: changes, variation: variation)
-            }
-            state.onLiveStructureChange = { [device] slot, patch in
-                device.syncStructure(slot: slot, patch: patch)
-            }
-            state.onMutatorAudition = { [device] slot, patch, variation in
-                device.sendMutatorAudition(slot: slot, patch: patch, variation: variation)
-            }
-            state.onVariationDump = { [device] slot, patch, variations in
-                device.sendVariationDump(slot: slot, patch: patch, variations: variations)
-            }
-            state.onVariationChange = { [device] slot, variation in
-                device.sendVariation(slot: slot, variation: variation)
-            }
-            state.onVariationCopy = { [device] slot, from, to in
-                device.sendVariationCopy(slot: slot, from: from, to: to)
-            }
-            // ⌘Z po wczytaniu / New / Init / kopii wariacji: slot wraca w całości.
-            state.onSlotRestore = { [device, weak state] slot, giveBack in
-                guard let state else { return }
-                Task { await device.resend(slot: slot, of: state, giveBack: giveBack) }
-            }
-            state.devicePlayingSlots = { [weak device] in
-                guard let device, device.status == .connected, !device.playingSlots.isEmpty else { return nil }
-                return (device.playingSlots, device.keyboardSlots)
-            }
-            // ⌘Z po performance albo patchu „jak oryginał”: wraca cała zawartość.
-            state.onDocumentRestore = { [device, weak state] in
-                guard let state else { return }
-                Task { await device.send(state, followDocument: true) }
-            }
-            device.onBankLoadWillStart = { [weak state] in state?.expectBankLoad() }
-            device.onBankLoadDidEnd = { [weak state] in state?.endBankLoad() }
-            state.onMorphRangeChange = { [device] slot, location, moduleID, paramIndex, morph, range, variation in
-                device.sendMorphRange(slot: slot, location: location, moduleID: moduleID,
-                                      paramIndex: paramIndex, morph: morph,
-                                      range: range, variation: variation)
-            }
-            state.onKnobAssignmentChange = { [device] slot, knob, assignment in
-                device.sendKnobAssignment(slot: slot, knob: knob, assignment: assignment)
-            }
-            state.onMidiControllerAssignmentChange = { [device] slot, cc, assignment in
-                device.sendMidiControllerAssignment(slot: slot, cc: cc, assignment: assignment)
-            }
-            state.onBlockAssignmentsInsert = { [device] slot, insertion in
-                device.sendBlockAssignments(slot: slot, insertion: insertion)
-            }
-            state.onAssignmentChanges = { [device] slot, changes in
-                device.sendAssignmentChanges(slot: slot, changes: changes)
-            }
-            state.onParameterPageChange = { [device] slot, page, global in
-                device.sendParameterPage(slot: slot, page: page, global: global)
-            }
-            state.onGlobalParameterPagesChange = { [device] enabled in
-                device.sendGlobalPages(enabled)
-            }
-            state.onPatchDescriptionChange = { [device] slot, description in
-                device.sendPatchDescription(slot: slot, description: description)
-            }
-            state.onPatchSettingChange = { [device] slot, moduleID, paramIndex, value, variation in
-                device.sendPatchSetting(slot: slot, moduleID: moduleID,
-                                        paramIndex: paramIndex, value: value, variation: variation)
-            }
-            device.onPatchesDownloaded = { [state, device] patches in
-                // Nazwę bierzemy z nagłówka, który `connect` przeczytał chwilę wcześniej —
-                // na ekranie stoi zawartość Norda, więc i nazwa ma być jego.
-                state.loadFromDevice(patches: patches,
-                                     performanceName: device.devicePerformanceName ?? "",
-                                     performance: device.devicePerformance)
-            }
-            device.onDeviceParameterChange = { [state] slot, area, moduleID, paramIndex, value, variation in
-                state.applyDeviceParameter(slot: slot, area: area, moduleID: moduleID,
-                                           paramIndex: paramIndex, value: value, variation: variation)
-            }
-            device.onDeviceParameterBatchWillStart = { [state] in
-                state.beginDeviceParameterBatch()
-            }
-            device.onDeviceParameterBatchDidEnd = { [state] slot, area, moduleID, paramIndex, count in
-                state.endDeviceParameterBatch(slot: slot, area: area, moduleID: moduleID,
-                                              paramIndex: paramIndex, batchCount: count)
-            }
-            device.onDeviceSettingChange = { [state] slot, moduleID, paramIndex, value, variation in
-                state.applyDeviceSetting(slot: slot, moduleID: moduleID, paramIndex: paramIndex,
-                                         value: value, variation: variation)
-            }
-            device.onDeviceSlotChange = { [state] slot in
-                guard state.slots.indices.contains(slot) else { return }
-                state.selectedSlot = slot
-            }
-            device.onSlotSelectionEdited = { [state] enabled, keyboard in
-                state.applySlotSelection(enabled: enabled, keyboard: keyboard)
-            }
-            device.onDeviceVariationChange = { [state] slot, variation in
-                state.applyDeviceVariation(slot: slot, variation: variation)
-            }
-            device.onDeviceParameterPageChange = { [state] slot, page, global in
-                state.applyDeviceParameterPage(page, slot: slot, global: global)
-            }
-            device.onDeviceGlobalPagesChange = { [state] enabled in
-                state.applyDeviceGlobalParameterPages(enabled)
-            }
-            device.onDevicePatchReloaded = { [state] slot, patch in
-                state.replaceSlotFromDevice(slot: slot, patch: patch)
-            }
-            device.onDevicePatchesReloaded = { [state, device] patches in
-                state.replaceSlotsFromDevice(patches: patches,
-                                             performanceName: device.devicePerformanceName ?? "",
-                                             performance: device.devicePerformance)
-            }
-            device.patchForSlot = { [state] slot in
-                state.slots.indices.contains(slot) ? state.slots[slot] : nil
-            }
-            // Plik otwarty przy odłączonym Nordzie ma pierwszeństwo — samo podłączenie
-            // kabla nie może skasować czyjejś pracy. Gdy jednak plik już poleciał do
-            // urządzenia (a otwarcie wgrywa go od razu), ekran i Nord pokazują to samo
-            // i zmiana na jego froncie ma prawo przejąć widok.
-            device.mayReplaceEditorContent = { [state] in !state.isLoaded || state.mayBeReplacedByDevice }
-            device.onEditorContentAtConnect = { [state, device] virtualDevice in
-                await EditorContentAtConnect.resolve(state: state, device: device, virtualDevice: virtualDevice)
-            }
-            device.onDeviceLost = { [state] in state.deviceLost() }
-            device.startAutoConnect()
-            VirtualDeviceLauncher.shared.watch(device)
-            typing.start(device: device)
-            // Na końcu: plik z Findera, który uruchomił edytor, wchodzi do gotowego mostu.
-            FinderOpen.shared.attach(state: state, device: device)
-        }
         // `.pch2`/`.prf2` z Findera upuszczony gdziekolwiek w oknie otwiera się jak z File ▸ Open
         // (kanwa ma własny cel w `DropTargetNSView`, który robi to samo).
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 guard let url, FinderOpen.patchFile(in: [url]) != nil else { return }
-                DispatchQueue.main.async { FinderOpen.shared.open(url) }
+                DispatchQueue.main.async {
+                    // Plik można upuścić na okno, które nie jest na wierzchu.
+                    sessions.show(session)
+                    FinderOpen.shared.open(url)
+                }
             }
             return true
         }
         .fileImporter(
-            isPresented: $showFileImporter,
+            isPresented: $session.showFileImporter,
             allowedContentTypes: [.data],
             allowsMultipleSelection: false
         ) { result in
             // Cel zdejmujemy zawsze — także po anulowaniu okna, żeby kolejne zwykłe Open
             // nie poleciało do slotu wybranego przed chwilą.
-            let targetSlot = openIntoSlot
-            openIntoSlot = nil
+            let targetSlot = session.openIntoSlot
+            session.openIntoSlot = nil
             guard case let .success(urls) = result, let url = urls.first else { return }
             let guardian = UnsavedChangesGuard.shared
-            guard targetSlot.map(guardian.confirmDiscard(slot:)) ?? guardian.confirmDiscard(opening: url)
-            else { return }
+            guard targetSlot.map({ guardian.confirmDiscard(slot: $0, in: state) })
+                ?? guardian.confirmDiscard(opening: url, in: state) else { return }
             if let targetSlot {
                 // „Open To ▸ Slot X": zmienia się jeden slot, więc tylko on jedzie do Norda —
                 // trzy pozostałe grają dalej, tak jak przy New Patch.
@@ -253,20 +128,12 @@ struct RootView: View {
         }
         // Wystaw state + binding do menu commands (MainMenu.swift).
         .focusedSceneValue(\.patchState, state)
-        .focusedSceneValue(\.canvasViewState, viewState)
-        .focusedSceneValue(\.canvasSelections, selections)
-        .focusedSceneValue(\.fileOpenRequest, $showFileImporter)
-        .focusedSceneValue(\.openIntoSlotRequest, $openIntoSlot)
+        .focusedSceneValue(\.canvasViewState, session.viewState)
+        .focusedSceneValue(\.canvasSelections, session.selections)
+        .focusedSceneValue(\.fileOpenRequest, $session.showFileImporter)
+        .focusedSceneValue(\.openIntoSlotRequest, $session.openIntoSlot)
         .focusedSceneValue(\.deviceConnection, device)
-        .focusedSceneValue(\.panelController, panels)
-        // Bez tego zmiany na żywo dalej leciałyby do slotu sprzed przełączenia A/B/C/D.
-        // Siedzi tu, nie w `ContentView`: przy slotach w oknach jest kilka `ContentView`
-        // naraz, a komenda do Norda ma pójść raz. W układzie okien zmiana focusu
-        // (Nord, menu File ▸ New To) wysuwa też zakładkę tego slotu.
-        .onChange(of: state.selectedSlot) { _, newSlot in
-            Task { await device.selectTargetSlot(newSlot) }
-            SlotWindows.shared.reveal(slot: newSlot)
-        }
+        .focusedSceneValue(\.panelController, sessions.panels)
         // Okna slotów żyją poza drzewem SwiftUI, tak jak pływające panele — otwiera
         // i zamyka je jedno miejsce, przy każdej zmianie tego, od czego zależą.
         .onChange(of: slotLayoutRaw) { _, _ in syncSlotWindows() }
@@ -274,40 +141,13 @@ struct RootView: View {
         // widok przy każdym ruchu gałki (patrz `PatchBoundViews.swift`).
         .onChange(of: state.slotCount) { _, _ in syncSlotWindows() }
         .onChange(of: state.isLoaded) { _, _ in syncSlotWindows() }
-        // Pływające okna paneli żyją poza drzewem SwiftUI, więc ktoś musi je doprowadzić
-        // do zgodności ze stanem. Robi to jedno miejsce, przy każdej zmianie zbioru.
-        .onChange(of: panels.windows) { _, _ in
-            PanelWindows.shared.sync(panels: panels, context: panelContext)
-        }
-        .onAppear {
-            PanelWindows.shared.sync(panels: panels, context: panelContext)
-            syncSlotWindows()
-            panels.onSelectModule = { [selections, viewState] area, moduleID in
-                if viewState.isAreaVisible(area) { viewState.selectedArea = area } else { viewState.toggleArea(area) }
-                selections.selection(for: area == .voice ? .fx : .voice).clear()
-                let selection = selections.selection(for: area)
-                selection.cables = []
-                selection.moduleIDs = [moduleID]
-                selection.activeID = moduleID
-            }
-        }
+        .onAppear { syncSlotWindows() }
     }
 
     private func syncSlotWindows() {
-        SlotWindows.shared.sync(layout: state.isLoaded ? slotLayout : .single,
-                                context: panelContext, openIntoSlot: $openIntoSlot)
-    }
-
-    /// To, czego potrzebują treści paneli — patrz `PanelContext`.
-    private var panelContext: PanelContext {
-        PanelContext(state: state, device: device, library: library,
-                     viewState: viewState, fileOpenRequest: $showFileImporter,
-                     panels: panels, typing: typing)
-        { url in
-            guard UnsavedChangesGuard.shared.confirmDiscard(opening: url) else { return }
-            let onlySlot = state.load(url: url)
-            Task { await device.send(state, onlyFocusedSlot: onlySlot, followDocument: true) }
-        }
+        session.slotWindows.sync(layout: state.isLoaded ? slotLayout : .single,
+                                 context: session.panelContext(in: sessions),
+                                 openIntoSlot: $session.openIntoSlot)
     }
 }
 
@@ -315,42 +155,62 @@ struct RootView: View {
 /// `push`/`pop`, żeby nieparzysta liczba zdjęć nie przywróciła kursora innej kontrolce —
 /// SwiftUI potrafi zgłosić wyjście spod myszy bez wejścia (np. gdy widok znika).
 struct CanvasSplitHandle: View {
-    let height: CGFloat
-    /// Przesunięcie w punktach od poprzedniego wywołania (nie od początku gestu).
-    let onDrag: (CGFloat) -> Void
+    /// Height of the visible bar; this much room it takes between the canvases.
+    static let barHeight: CGFloat = 8
+    /// The mouse catches the bar this far above and below it too, over the edges of both canvases.
+    private static let grabMargin: CGFloat = 5
+
+    /// Where the top edge of the bar is now.
+    let position: CGFloat
+    /// The new place of the top edge, not limited to the window.
+    let onMove: (CGFloat) -> Void
 
     @State private var pushedCursor = false
-    @State private var lastTranslation: CGFloat = 0
+    @State private var isHovered = false
+    /// `position` at the start of the drag; `nil` when nobody drags.
+    @State private var dragStart: CGFloat?
 
     var body: some View {
         Rectangle()
             .fill(Color.primary.opacity(0.35))
             .frame(maxWidth: .infinity)
-            .frame(height: height)
+            .frame(height: Self.barHeight)
             .overlay(
                 Capsule()
                     .fill(Color.primary.opacity(0.55))
                     .frame(width: 40, height: 2)
             )
+            .padding(.vertical, Self.grabMargin)
             .contentShape(Rectangle())
             .onHover { inside in
-                if inside, !pushedCursor {
-                    NSCursor.resizeUpDown.push()
-                    pushedCursor = true
-                } else if !inside, pushedCursor {
-                    NSCursor.pop()
-                    pushedCursor = false
-                }
+                isHovered = inside
+                updateCursor()
             }
             .gesture(
-                DragGesture(minimumDistance: 1)
+                // Measured in the window: the bar moves with the drag, so in its own space
+                // every step changed the measure of the next one and the line jumped.
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
-                        onDrag(value.translation.height - lastTranslation)
-                        lastTranslation = value.translation.height
+                        let start = dragStart ?? position
+                        dragStart = start
+                        updateCursor()
+                        onMove(start + value.translation.height)
                     }
-                    .onEnded { _ in lastTranslation = 0 }
+                    .onEnded { _ in
+                        dragStart = nil
+                        updateCursor()
+                    }
             )
             .help("Drag to change how much room the Voice and FX areas get")
+            .padding(.vertical, -Self.grabMargin)
+    }
+
+    /// The cursor stays "up-down" for the whole drag, also when the mouse runs ahead of the bar.
+    private func updateCursor() {
+        let wanted = isHovered || dragStart != nil
+        guard wanted != pushedCursor else { return }
+        if wanted { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+        pushedCursor = wanted
     }
 }
 
@@ -379,7 +239,7 @@ struct ContentView: View {
     /// Ghost drag preview — pozycja kursora w ContentView coords, typeID przeciąganego modułu.
     @State private var dragGhost: (typeID: Int, pos: CGPoint)?
     @AppStorage("standardZoom") private var standardZoom: Double = 2.0
-    @AppStorage("g2_recently_used") private var recentlyUsedRaw: String = ""
+    @AppStorage(RecentModules.storageKey) private var recentlyUsedRaw: String = ""
     /// Tryb sidebaru — potrzebny do obliczenia poprawnej granicy X dla ghosta.
     @AppStorage("g2_sidebar_view_mode") private var sidebarViewModeRaw: String = "visual"
     /// Pasek z obciążeniem pod modułem chwyconym z palety — przełącznik w menu View.
@@ -405,6 +265,9 @@ struct ContentView: View {
     @AppStorage(KnobPointerColor.storageKey) private var knobPointerColorRaw = KnobPointerColor.white.rawValue
     @AppStorage(KnobMorphRange.storageKey) private var knobMorphRangeRaw = KnobMorphRange.full.rawValue
     @AppStorage(PanelShading.storageKey) private var panelShading = true
+    @StoredCanvasTheme private var canvasTheme
+    @StoredCableTone private var cableTone
+    @AppStorage(CableTone.transparentKey) private var cablesTransparent = false
     @State private var showOptions = false
     /// Czy to okno jest kluczowe albo główne. Przy slotach w oknach jest kilka
     /// `ContentView` naraz, a arkusz (Patch Settings, Notes…) ma wyjechać z JEDNEGO —
@@ -463,6 +326,7 @@ struct ContentView: View {
                 if panels.isOpen(.modules) {
                     ModuleSidebarView(
                         onAdd: { typeID in
+                            if ModuleRefusalAlert.shown(for: [typeID], area: selectedArea, state: state) { return }
                             state.addModule(typeID: typeID, area: selectedArea)
                             trackRecentlyUsed(typeID)
                         },
@@ -489,6 +353,9 @@ struct ContentView: View {
                 canvasArea
                     .overlay { TransferProgressStrip(device: device) }
                     .overlay(alignment: .top) { UploadFailureBar(device: device) }
+                    .overlay(alignment: .topTrailing) {
+                        PatchFindBar(state: state, viewState: viewState, selections: selections, slot: slot)
+                    }
             }
         }
         // Skróty jednoklawiszowe z instrukcji (1–8, A–D, V, F, R, F5–F8) — patrz
@@ -508,6 +375,9 @@ struct ContentView: View {
             guard ready, panels.drawerHeld else { return }
             withAnimation(.easeInOut(duration: 0.25)) { panels.releaseDrawer() }
         }
+        // A selection is a set of module numbers: carried over to another slot it marked modules nobody clicked,
+        // and Delete removed them (#265).
+        .onChange(of: slot) { selections.clear() }
         .overlay(alignment: .topLeading) { dragGhostOverlay }
         .focusedSceneValue(\.optionsRequest, $showOptions)
         // Okno slotu jest oknem AppKit poza sceną — tam menu Options… dostaje żądanie
@@ -529,6 +399,11 @@ struct ContentView: View {
             PatchNotesSheet(state: state)
         }
         .onChange(of: state.showPatchNotes) { _, on in claimSheet(.patchNotes, on) }
+        // Kreator gałek ma własne okno nad panelami — patrz `KnobAutoAssignWizardWindow`.
+        .onChange(of: state.showKnobAutoAssignWizard) { _, on in
+            guard pinnedSlot == nil else { return }
+            if on { KnobAutoAssignWizardWindow.show(state: state) } else { KnobAutoAssignWizardWindow.close() }
+        }
         .sheet(isPresented: sheetBinding(.bankUpload, $state.showBankUpload)) {
             BankUploadSheet(isPresented: $state.showBankUpload, device: device)
         }
@@ -587,7 +462,15 @@ struct ContentView: View {
     /// arkusz na siebie; zdjęta flaga zamyka go wszędzie.
     private func claimSheet(_ sheet: SharedSheet, _ on: Bool) {
         if on {
-            if controlActiveState != .inactive { presentedSheets.insert(sheet) }
+            // Gdy arkusz zamawia pływający panel (przycisk w panelu, nie w oknie edytora),
+            // żadne okno edytora nie jest aktywne — wtedy bierze go okno główne. Bez tego
+            // przycisk w panelu nic nie robił (zgłoszenie użytkownika 2026-12-01).
+            // Tak samo, gdy na wierzchu jest inny program: zamykanie edytora z Docka
+            // i „Save in G2…” w pytaniu o zapis.
+            let noEditorWindow = NSApp.keyWindow is FloatingPanel || !NSApp.isActive
+            if controlActiveState != .inactive || (pinnedSlot == nil && noEditorWindow) {
+                presentedSheets.insert(sheet)
+            }
         } else {
             presentedSheets.remove(sheet)
         }
@@ -618,16 +501,18 @@ struct ContentView: View {
         let areas = viewState.orderedVisibleAreas
         if areas.count > 1 {
             GeometryReader { geo in
-                // Uchwyt zabiera swoje 6 pt, reszta idzie do obu kanw wg `splitFraction`.
-                let usable = max(geo.size.height - Self.splitHandleHeight, 0)
+                // Uchwyt zabiera wysokość swojej belki, reszta idzie do obu kanw wg `splitFraction`.
+                let usable = max(geo.size.height - CanvasSplitHandle.barHeight, 0)
                 let top = (usable * viewState.splitFraction).rounded()
                 VStack(spacing: 0) {
                     canvasPane(.voice, controller: zoomPanController)
                         .frame(height: top)
-                    CanvasSplitHandle(height: Self.splitHandleHeight) { delta in
+                    CanvasSplitHandle(position: top) { newTop in
                         guard usable > 0 else { return }
-                        viewState.setSplitFraction(viewState.splitFraction + delta / usable)
+                        viewState.setSplitFraction(newTop / usable)
                     }
+                    // Above both canvases, because its grab area reaches over their edges.
+                    .zIndex(1)
                     canvasPane(.fx, controller: fxZoomPanController)
                         .frame(height: max(usable - top, 0))
                 }
@@ -637,8 +522,6 @@ struct ContentView: View {
         }
     }
 
-    private static let splitHandleHeight: CGFloat = 6
-
     /// Tło kanwy: zwykle jednolita szarość, a przy włączonym spektrogramie — warstwa
     /// z obrazem. **Leży POD `ScrollView`**, więc odświeża się sama, nie budząc kanwy
     /// z modułami (patrz nagłówek `SpectrogramPanel.swift`).
@@ -647,7 +530,7 @@ struct ContentView: View {
         if showsSpectrumBackdrop {
             SpectrogramBackdrop()
         } else {
-            UIColor.canvasBackground
+            canvasTheme.canvasBackground
         }
     }
 
@@ -698,6 +581,7 @@ struct ContentView: View {
             minSize: minSize,
             controller: controller,
             cableStyle: CableStyle(rawValue: cableStyleRaw) ?? .curved3D,
+            cableTone: cableTone,
             knobControl: KnobControl(rawValue: knobControlRaw) ?? .vertical,
             knobStyle: KnobLook(style: KnobStyle(rawValue: knobStyleRaw) ?? .light,
                                 rangeSegments: KnobRangeSegments(rawValue: knobRangeSegmentsRaw) ?? .line,
@@ -706,6 +590,7 @@ struct ContentView: View {
                                 pointerColor: KnobPointerColor(rawValue: knobPointerColorRaw) ?? .white,
                                 morphRange: KnobMorphRange(rawValue: knobMorphRangeRaw) ?? .full),
             panelShading: panelShading,
+            theme: canvasTheme,
             showsBackdrop: showsSpectrumBackdrop,
             onModuleAdded: trackRecentlyUsed
         )
@@ -717,7 +602,7 @@ struct ContentView: View {
                      viewState: viewState, fileOpenRequest: fileOpenRequest,
                      panels: panels, typing: typing)
         { url in
-            guard UnsavedChangesGuard.shared.confirmDiscard(opening: url) else { return }
+            guard UnsavedChangesGuard.shared.confirmDiscard(opening: url, in: state) else { return }
             let onlySlot = state.load(url: url)
             Task { await device.send(state, onlyFocusedSlot: onlySlot, followDocument: true) }
         }
@@ -770,22 +655,19 @@ struct ContentView: View {
             // (VA / FX / Cycles / Memory). Do 2026-09-10 stał tu `Spacer()`, który
             // odrzucał jedno i drugie na prawą krawędź — teraz idą dalej w lewo,
             // razem z resztą opcji.
-            HStack(spacing: 3) {
-                windowButton(.parameterPages)
-                windowButton(.parameterOverview)
-                windowButton(.patchAdjuster)
-                windowButton(.mutator)
-                windowButton(.dsp)
-                windowButton(.keyboard)
-                windowButton(.sequenceEditor)
-                windowButton(.colors)
-                // Oba słuchają wirtualnego G2 albo wejść interfejsu audio (wybór w oknie),
-                // więc działają też bez emulatora — z Nordem podpiętym do interfejsu.
-                windowButton(.spectrogram)
-                windowButton(.xyPlot)
-            }
+            // Which ones stand here is the user's choice (`TopBarButtonsMenuItems`); with all of them
+            // hidden the group goes away together with its line.
+            // Spectrum i X-Y słuchają wirtualnego G2 albo wejść interfejsu audio (wybór w oknie),
+            // więc działają też bez emulatora — z Nordem podpiętym do interfejsu.
+            if !panels.visibleTopBarButtons.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(panels.visibleTopBarButtons) { windowButton($0) }
+                }
+                .contentShape(Rectangle())
+                .contextMenu { TopBarButtonsMenuItems(panels: panels) }
 
-            topBarFlowDivider()
+                topBarFlowDivider()
+            }
 
             // Oba odczyty czytają patch, więc są osobnymi widokami — tick gałki
             // odświeża je, ale nie resztę belki (patrz `PatchBoundViews.swift`).
@@ -834,7 +716,8 @@ struct ContentView: View {
             TopBarButton(content: .icon("arrow.down.right.and.arrow.up.left")) {
                 viewState.requestZoom(CGFloat(standardZoom))
             }
-            .help("Standard zoom — \(Int(standardZoom * 50))% (right-click to choose)")
+            .help(helpTip("Standard zoom — \(Int(standardZoom * 50))%",
+                          "Right-click: choose the standard zoom"))
             // Prawy klawisz na przycisku wybiera, do jakiej skali on wraca.
             .contextMenu {
                 ForEach(Self.standardZoomChoices, id: \.self) { percent in
@@ -853,17 +736,22 @@ struct ContentView: View {
             }
             .help("Fit all modules in the window" + ShortcutStore.shared.hint(.zoomToFit))
 
-            Text("\(Int(currentZoom * 50))%")
-                .font(.system(size: TopBarMetrics.labelSize))
-                .monospacedDigit()
-                .frame(width: 42, alignment: .trailing)
+            Group {
+                Text("\(Int(currentZoom * 50))%")
+                    .font(.system(size: TopBarMetrics.labelSize))
+                    .monospacedDigit()
+                    .frame(width: 42, alignment: .trailing)
 
-            TopBarStepper(
-                canIncrement: currentZoom < CanvasViewState.maxZoom,
-                canDecrement: currentZoom > CanvasViewState.minZoom,
-                onIncrement: { viewState.zoomIn() },
-                onDecrement: { viewState.zoomOut() }
-            )
+                TopBarStepper(
+                    canIncrement: currentZoom < CanvasViewState.maxZoom,
+                    canDecrement: currentZoom > CanvasViewState.minZoom,
+                    onIncrement: { viewState.zoomIn() },
+                    onDecrement: { viewState.zoomOut() }
+                )
+            }
+            .help(helpTip("Zoom of the patch",
+                          "Pinch, or ⌘ and scroll, over the patch: zoom at the pointer",
+                          "Hold Space and drag: move the patch"))
         }
     }
 
@@ -883,15 +771,31 @@ struct ContentView: View {
                          isOn: viewState.allCablesHidden,
                          fixedWidth: 46)
             {
-                viewState.allCablesHidden.toggle()
+                if NSEvent.modifierFlags.contains(.command) {
+                    // Przy schowanych kablach nie byłoby widać, co się przełączyło.
+                    viewState.allCablesHidden = false
+                    cablesTransparent.toggle()
+                } else {
+                    viewState.allCablesHidden.toggle()
+                }
             }
-            .help(viewState.allCablesHidden ? "Show all cables" : "Hide all cables")
+            .help(helpTip(viewState.allCablesHidden ? "Show all cables" : "Hide all cables",
+                          cablesTransparent ? "⌘-click: full cables" : "⌘-click: transparent cables",
+                          "How transparent: Settings ▸ Display"))
 
             // Skrót „S" siedzi w `EditorKeyboardShortcuts`, a nie tutaj: gołe litery
             // jako skróty SwiftUI wyprzedzają pole tekstowe i nie dałoby się wpisać
             // „s" w nazwie patcha.
-            TopBarButton(content: .icon("waveform.path.ecg")) { viewState.shakeCables() }
-                .help("Shake cables" + ShortcutStore.shared.hint(.shakeCables))
+            TopBarButton(content: .icon("waveform.path.ecg"), isOn: viewState.signalFlowStart != nil) {
+                if NSEvent.modifierFlags.contains(.command) {
+                    viewState.toggleSignalFlow()
+                } else {
+                    viewState.shakeCables()
+                }
+            }
+            .help(helpTip("Shake cables" + ShortcutStore.shared.hint(.shakeCables),
+                          viewState.signalFlowStart == nil ? "⌘-click: show how the signal flows" : "⌘-click: stop the signal animation",
+                          "How strong: Settings ▸ Display"))
 
             HStack(spacing: 4) {
                 ForEach(CableColor.allCases, id: \.self) { color in
@@ -919,7 +823,8 @@ struct ContentView: View {
             if panel == .sequenceEditor, !open { prepareSequenceEditor() }
             panels.toggle(panel)
         }
-        .help("\(panel.title) — \(open ? "close the window" : "open in a window")\(shortcutHint(panel))")
+        .help(helpTip("\(panel.title) — \(open ? "close the window" : "open in a window")\(shortcutHint(panel))",
+                      "Right-click: choose which buttons to show"))
     }
 
     /// The top-bar button opens the Sequence Editor on its All tab. The window needs a sequencer
@@ -951,11 +856,7 @@ struct ContentView: View {
 
     /// Dodaje typeID na początek listy ostatnio używanych (max 10, bez duplikatów).
     private func trackRecentlyUsed(_ typeID: Int) {
-        var recent = recentlyUsedRaw.split(separator: ",").compactMap { Int($0) }
-        recent.removeAll { $0 == typeID }
-        recent.insert(typeID, at: 0)
-        if recent.count > 10 { recent = Array(recent.prefix(10)) }
-        recentlyUsedRaw = recent.map(String.init).joined(separator: ",")
+        recentlyUsedRaw = RecentModules.adding(typeID, to: recentlyUsedRaw)
     }
 
     /// Sam wskaźnik, bez przycisku: edytor łączy się z Nordem samoczynnie, tak jak
@@ -968,6 +869,7 @@ struct ContentView: View {
         // `$device.usbLogEnabled` dla przełącznika.
         @Bindable var device = device
         return Menu {
+            NordMenuItems(device: device)
             // Zbieranie chodzi cały czas w pamięci, więc przełącznik ZAPISUJE, a nie
             // „włącza" — i zapisze też to, co wydarzyło się przed kliknięciem (2026-09-19).
             Toggle("Write USB Log to File", isOn: $device.usbLogEnabled)
@@ -994,7 +896,7 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 14, height: 14)
-                Text(deviceStatusTitle)
+                Text(NordSessions.shared.sendNote ?? deviceStatusTitle)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -1023,12 +925,19 @@ struct ContentView: View {
         // „G2 Live", choć edytor akurat jest zajęty transferem.
         if let progress = device.sendProgress ?? device.loadProgress { return progress }
         if let upload = device.bankUpload { return "Downloading Banks \(upload.done)/\(upload.total)" }
-        return switch device.status {
+        let status = switch device.status {
         case .searching: "No G2"
         case .connecting: "Connecting…"
         case .connected: device.isVirtualDevice ? "Virtual G2" : "G2 Live"
         case .error: "G2 Error"
         }
+        // Przy kilku Nordach najważniejsze jest, KTÓREGO się edytuje; kolor kropki dalej
+        // mówi, czy odpowiada.
+        guard NordSessions.shared.hasSeveral, let session = NordSessions.shared.session(of: state) else {
+            return status
+        }
+        let name = NordSessions.shared.label(of: session)
+        return device.status == .connected ? name : "\(name): \(status)"
     }
 
     private var deviceStatusHelp: String {
@@ -1065,7 +974,7 @@ struct ContentView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help(color.displayName + (isHidden ? " (hidden)" : ""))
+        .help("\(isHidden ? "Show" : "Hide") \(color.displayName.lowercased()) cables")
     }
 
     private func zoomToFit() {
@@ -1097,26 +1006,10 @@ struct ContentView: View {
     @ViewBuilder
     private var dragGhostOverlay: some View {
         if let g = dragGhost, g.pos.x > sidebarEdge, let mdef = ModuleDatabase.module(id: g.typeID) {
-            let w = PatchLayout.moduleWidth * currentZoom
-            let h = CGFloat(mdef.height) * PatchLayout.ySpan * currentZoom
-            let stripeColor = ghostCategoryColor(for: mdef.page)
-            let fontSize = max(min(h * 0.28, 13.0), 9.0)
-            ZStack(alignment: .topLeading) {
-                Color.black.opacity(0.80)
-                Rectangle()
-                    .fill(stripeColor)
-                    .frame(width: 4)
-                    .frame(maxHeight: .infinity, alignment: .leading)
-                Text(mdef.shortName)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.leading, PatchLayout.dragGhostLabelLeadingPadding)
-                    .padding(.top, 3)
-            }
-            .frame(width: w, height: h)
-            .overlay(Rectangle().stroke(Color.white.opacity(0.6), lineWidth: 1))
-            .position(x: g.pos.x + w / 2, y: g.pos.y + h / 2)
-            .allowsHitTesting(false)
+            let size = DragGhostView.size(of: mdef, zoom: currentZoom)
+            DragGhostView(module: mdef, zoom: currentZoom)
+                .position(x: g.pos.x + size.width / 2, y: g.pos.y + size.height / 2)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1130,27 +1023,37 @@ struct ContentView: View {
             selectedArea == .fx ? fx?.adding(typeID: typeID) : fx
         )
     }
+}
 
-    private func ghostCategoryColor(for page: String) -> Color {
-        switch page {
-        case "In/Out": Color(red: 0.392, green: 0.392, blue: 0.392)
-        case "Note": Color(red: 0.549, green: 0.008, blue: 0.992)
-        case "Osc": Color(red: 0.792, green: 0.000, blue: 0.000)
-        case "LFO": Color(red: 0.000, green: 0.000, blue: 0.792)
-        case "Rnd": Color(red: 0.000, green: 0.588, blue: 0.902)
-        case "Env": Color(red: 0.000, green: 0.733, blue: 0.733)
-        case "Filter": Color(red: 0.000, green: 0.510, blue: 0.518)
-        case "FX": Color(red: 0.918, green: 0.392, blue: 0.690)
-        case "Delay": Color(red: 0.514, green: 0.349, blue: 1.000)
-        case "Shaper": Color(red: 0.808, green: 0.443, blue: 0.451)
-        case "Level": Color(red: 0.251, green: 0.627, blue: 0.000)
-        case "Mixer": Color(red: 1.000, green: 0.502, blue: 0.251)
-        case "Switch": Color(red: 0.400, green: 0.851, blue: 1.000)
-        case "Logic": Color(red: 0.961, green: 0.918, blue: 0.004)
-        case "Seq": Color(red: 0.996, green: 0.812, blue: 0.255)
-        case "MIDI": Color(red: 0.753, green: 0.502, blue: 0.000)
-        case "PM": Color(red: 0.200, green: 0.600, blue: 0.400)
-        default: Color(red: 0.392, green: 0.392, blue: 0.392)
+/// Kilka Nordów w menu na początku górnego paska i w menu Synth: który jest w oknie, i czy każdy ma mieć
+/// własne. Przy jednym Nordzie nie ma tu nic — menu wygląda jak dawniej.
+struct NordMenuItems: View {
+    let device: DeviceConnection
+
+    var body: some View {
+        let sessions = NordSessions.shared
+        if sessions.hasSeveral, let current = sessions.all.first(where: { $0.device === device }) {
+            ForEach(sessions.all) { session in
+                Toggle(isOn: Binding(get: { session === current }, set: { _ in sessions.show(session) })) {
+                    Text(sessions.label(of: session) + session.connectionNote)
+                }
+            }
+            Divider()
+            if sessions.hasSeparateWindows {
+                Button("Show All G2s in One Window") { sessions.closeSeparateWindows() }
+            } else {
+                Button("Open a Window for Each G2") { sessions.openSeparateWindows() }
+            }
+            Button(sessions.hasRepeatedNames ? "Rename This G2 to Tell Them Apart…" : "Rename This G2…") {
+                SettingsWindow.show(.synth, state: current.state, device: current.device)
+            }
+            .disabled(!current.isConnected)
+            if current !== sessions.first, !current.isConnected {
+                Button("Remove \u{201C}\(sessions.label(of: current))\u{201D} from This List") {
+                    sessions.remove(current)
+                }
+            }
+            Divider()
         }
     }
 }
@@ -1165,7 +1068,7 @@ private struct RedoShortcut: View {
         _ = state.undoRevision
         return Button("") {
             guard device.acceptsPatchChange else { return }
-            state.undoManager.redo()
+            state.redo()
         }
         .keyboardShortcut("y", modifiers: .command)
         .disabled(!state.undoManager.canRedo || !device.acceptsPatchChange)
@@ -1178,23 +1081,28 @@ private struct RedoShortcut: View {
 /// użytkownika 2026-10-15: domyślnie Send, bez pytania). Wcześniej ekran pokazywał patch
 /// z edytora, a Nord grał swoje.
 @MainActor
-private enum EditorContentAtConnect {
-    static func resolve(state: PatchState, device: DeviceConnection, virtualDevice: Bool) async {
+enum EditorContentAtConnect {
+    static func resolve(_ session: NordSession, virtualDevice: Bool) async {
+        let (state, device) = (session.state, session.device)
         var choice = virtualDevice ? .sendToDevice : ConnectContentMode.stored
-        if choice == .ask { choice = ask() }
+        // Przy kilku Nordach kabel mógł trafić do innego egzemplarza niż ten, do którego
+        // należy patch z ekranu — cudzego Norda nie nadpisujemy bez pytania.
+        if NordSessions.shared.hasSeveral, session.isDifferentDevice { choice = .loadFromDevice }
+        if choice == .ask { choice = ask(session) }
         switch choice {
         case .loadFromDevice:
             // Cancel w pytaniu o zapis = edytor zostaje przy swoim, Nord przy swoim.
-            guard UnsavedChangesGuard.shared.confirmDiscard() else { return }
+            guard UnsavedChangesGuard.shared.confirmDiscard(in: state) else { return }
             await device.loadDeviceContentIntoEditor()
         case .sendToDevice, .ask:
             await device.sendAtConnect(state)
         }
     }
 
-    private static func ask() -> ConnectContentMode {
+    private static func ask(_ session: NordSession) -> ConnectContentMode {
         let alert = NSAlert()
-        alert.messageText = "The G2 is connected. Which patch should play?"
+        let name = NordSessions.shared.hasSeveral ? session.device.synthSettings?.name : nil
+        alert.messageText = "\(name ?? "The G2") is connected. Which patch should play?"
         alert.informativeText = "The editor has its own patch open. Send it to the G2, or load the G2's patch "
             + "into the editor. Sending replaces only the G2's current slots, not its memory banks."
         alert.addButton(withTitle: "Send to G2")
@@ -1221,7 +1129,7 @@ private struct TransferProgressStrip: View {
                 if let fraction = device.transferFraction {
                     ProgressView(value: fraction)
                 } else {
-                    ForwardProgressBar()
+                    ProgressDashes().frame(height: ProgressDashes.height)
                 }
             }
             .frame(width: 260)
@@ -1272,41 +1180,5 @@ private struct UploadFailureBar: View {
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.orange.opacity(0.5)))
             .padding(.top, 8)
         }
-    }
-}
-
-/// Pasek bez procentów: rząd kresek, po których w prawo przebiega fala zielonego
-/// światła — jak diody (wybór użytkownika z makiet 2026-10-15; systemowy
-/// `ProgressView` jeździł tam i z powrotem). Zielony ten sam co „On” w belce.
-private struct ForwardProgressBar: View {
-    private let dashCount = 13
-    private let cycle: TimeInterval = 1.3
-    /// Opóźnienie fali między sąsiednimi kreskami.
-    private let step: TimeInterval = 0.1
-    /// Zgaszona kreska — przygaszona zieleń, jak niezapalona dioda.
-    private let unlitOpacity = 0.25
-
-    var body: some View {
-        TimelineView(.animation) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 4) {
-                ForEach(0 ..< dashCount, id: \.self) { index in
-                    let lit = brightness(at: time - Double(index) * step)
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color.green)
-                        .opacity(unlitOpacity + (1 - unlitOpacity) * lit)
-                }
-            }
-            .frame(height: 6)
-        }
-    }
-
-    /// Kreska zapala się przez pierwsze 20 % cyklu i gaśnie przez kolejne 20 %.
-    private func brightness(at time: TimeInterval) -> Double {
-        var phase = time.truncatingRemainder(dividingBy: cycle) / cycle
-        if phase < 0 { phase += 1 }
-        if phase < 0.2 { return phase / 0.2 }
-        if phase < 0.4 { return (0.4 - phase) / 0.2 }
-        return 0
     }
 }

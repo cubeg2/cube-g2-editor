@@ -25,7 +25,8 @@ public extension G2Patch {
         }
     }
 
-    private mutating func recomputeUprates(in area: PatchArea) {
+    /// Obszary nie wpływają na siebie, więc koszt jednego nie wymaga przeliczania drugiego.
+    internal mutating func recomputeUprates(in area: PatchArea) {
         let before = modules(in: area)
         var modules = before
         let position = Dictionary(modules.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -84,7 +85,7 @@ public extension G2Patch {
     /// Wejście połączone łańcuchem wejście→wejście dostaje wyjście tego łańcucha;
     /// łańcuch bez wyjścia nie niesie sygnału i nic nie daje.
     private func audioRateSources(in area: PatchArea) -> [Int: [G2Connector]] {
-        let cables = cables(in: area)
+        let links = CableLinks(cables(in: area))
         var sources: [Int: [G2Connector]] = [:]
         for module in modules(in: area) {
             guard let def = ModuleDatabase.module(id: module.typeID) else { continue }
@@ -92,11 +93,8 @@ public extension G2Patch {
                 where input.color == .pitchOrControl || input.color == .logicOrControl
             {
                 let connector = G2Connector(moduleID: module.id, index: index, isOutput: false)
-                guard let cable = cables.first(where: {
-                    $0.destinationConnector == connector || $0.sourceConnector == connector
-                }) else { continue }
-                let chain = cableChain(containing: cable, in: area)
-                if let output = chain.first(where: \.sourceIsOutput)?.sourceConnector {
+                guard let cable = links.firstCable(at: connector) else { continue }
+                if let output = links.chain(containing: cable).first(where: \.sourceIsOutput)?.sourceConnector {
                     sources[module.id, default: []].append(output)
                 }
             }

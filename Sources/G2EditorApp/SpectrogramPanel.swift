@@ -6,19 +6,20 @@
 // własne okno albo tło kanwy.
 //
 // **Układ jak w analizatorze MOTU CueMix**, bo taki użytkownik wskazał: częstotliwość
-// biegnie w prawo (logarytmicznie, domyślnie 20 Hz – 16 kHz), czas płynie w górę
+// biegnie w prawo (logarytmicznie, domyślnie 10 Hz – 16 kHz), czas płynie w górę
 // (najnowsze na dole), a na wierzchu leży biała krzywa bieżącego widma ze skalą w dB
 // po lewej. Opcje też jak w CueMiksie: sam obraz lub sama krzywa, zakres częstotliwości
 // i decybeli, paleta i nasycenie barw.
 //
 // **Tło kanwy jest OSOBNĄ warstwą, nie częścią rysunku kanwy.** Gdyby spektrogram
-// rysować w `Canvas` razem z modułami, każda z dwudziestu klatek na sekundę
+// rysować w `Canvas` razem z modułami, każda z trzydziestu klatek na sekundę
 // unieważniałaby całą kanwę — a to jest dokładnie ten koszt, przez który gałki
 // przestawały się kręcić płynnie (9–10 ms na przerysowanie przy 125 modułach,
 // patrz nagłówek `PatchBoundViews.swift`). Jako tło pod `ScrollView` odświeża się
 // sam, a moduły i kable leżą nad nim nietknięte.
 
 import G2EditorCore
+import IOSurface
 import SwiftUI
 
 /// Ustawienia podglądu — jedno miejsce na klucze, żeby okno i tło kanwy czytały to samo.
@@ -27,19 +28,22 @@ enum SpectrogramSettings {
     static let imageKey = "spectrogramImage"
     static let curveKey = "spectrogramCurve"
     static let peaksKey = "spectrogramPeaks"
-    static let contrastKey = "spectrogramContrastDB"
+    /// New name since 2026-12-31: the number is now counted from the loudest sound, not from full scale.
+    static let contrastKey = "spectrogramRangeDB"
     static let gridKey = "spectrogramGrid"
     static let noteAxisKey = "spectrogramNoteAxis"
     static let backdropOpacityKey = "spectrogramBackdropOpacity"
-    static let paletteKey = "spectrogramPalette"
-    static let minHzKey = "spectrogramMinHz"
+    /// The palette and the lower end have new names since 2026-12-31 too, so that everyone starts from the new look.
+    static let paletteKey = "spectrogramColors"
+    static let defaultPalette = SpectrogramPalette.blueCyan
+    static let minHzKey = "spectrogramFromHz"
     static let maxHzKey = "spectrogramMaxHz"
     static let topDBKey = "spectrogramTopDB"
     static let bottomDBKey = "spectrogramBottomDB"
 
-    /// Dół skali obrazu w dB. Mniejsza liczba = większy kontrast: ciszej znaczy już czarno.
-    static let contrastRange = 36.0 ... LiveSpectrogram.floorDB
-    static let defaultContrast = 72.0
+    /// How far below the loudest sound the image turns black, in dB. A smaller number = more contrast.
+    static let contrastRange = 24.0 ... 72.0
+    static let defaultContrast = 48.0
     static let defaultBackdropOpacity = 0.45
     /// Widoczność siatki 0…1; 0 chowa ją całkiem. Domyślnie tyle, ile miała przed suwakiem.
     static let defaultGrid = 0.3
@@ -48,8 +52,8 @@ enum SpectrogramSettings {
 
     /// Zakresy do wyboru. W patchach syntezatorowych prawie wszystko dzieje się poniżej
     /// 5–8 kHz, więc zawężenie pasma powiększa to, co ważne.
-    static let minHzChoices: [Double] = [20, 50, 100, 200, 500]
-    static let maxHzChoices: [Double] = [2000, 5000, 8000, 10000, 16000, 20000]
+    static let minHzChoices: [Double] = [10, 20, 50, 100, 200, 500]
+    static let maxHzChoices: [Double] = [2000, 5000, 8000, 10000, 16000, 20000, 22000]
     static let topDBChoices: [Double] = [0, -6, -12, -24]
     static let bottomDBChoices: [Double] = [-36, -48, -60, -72, -84]
 
@@ -64,9 +68,9 @@ enum SpectrogramSettings {
 }
 
 /// Skale wykresu: jaki wycinek pasma i decybeli pokazać. Analiza jest zawsze pełna
-/// (20 Hz – 20 kHz, 0 … −84 dB), więc skala to tylko sposób patrzenia.
+/// (10 Hz – 22 kHz, 0 … −120 dB), więc skala to tylko sposób patrzenia.
 struct SpectrumScale: Equatable {
-    var minHz = 20.0
+    var minHz = 10.0
     var maxHz = 16000.0
     /// Góra i dół krzywej w dB (0 = pełna skala).
     var topDB = 0.0
@@ -86,13 +90,13 @@ struct SpectrumScale: Equatable {
         (topDB - decibels) / (topDB - bottomDB)
     }
 
-    /// Podpisy pod wykresem. Przy pełnym paśmie te same trzy, co na spektrogramach z renderu;
+    /// Podpisy pod wykresem. Przy pełnym paśmie same dziesiątki, jak w CueMiksie;
     /// przy zawężonym — szereg 1-2-5, żeby było się czego trzymać.
     var frequencyMarks: [(hz: Double, label: String)] {
-        let wide: [Double] = [100, 1000, 10000]
-        let fine: [Double] = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
+        let wide: [Double] = [10, 100, 1000, 10000]
+        let fine: [Double] = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
         let marks = maxHz / minHz >= 400 ? wide : fine
-        return marks.filter { (0.04 ... 0.96).contains(position(ofHz: $0)) }.map { hz in
+        return marks.filter { (0 ... 0.96).contains(position(ofHz: $0)) }.map { hz in
             (hz, hz >= 1000 ? String(format: "%gk", hz / 1000) : "\(Int(hz))")
         }
     }
@@ -145,9 +149,10 @@ struct SpectrumScale: Equatable {
     }
 }
 
-/// Palety obrazu. Pierwsza jest ta sama co w spektrogramach z renderu, żeby to, co widać
-/// w edytorze, dało się porównać z obrazkiem z pomiaru.
+/// Palety obrazu. Pierwsza (domyślna) wygląda jak analizator MOTU CueMix; `violetOrange` jest ta sama
+/// co w spektrogramach z renderu, żeby dało się je porównać.
 enum SpectrogramPalette: String, CaseIterable {
+    case blueCyan
     case violetOrange
     case rainbow
     case phosphor
@@ -157,6 +162,7 @@ enum SpectrogramPalette: String, CaseIterable {
     var title: String {
         switch self {
         case .violetOrange: "Violet–Orange"
+        case .blueCyan: "Black–Blue–Cyan"
         case .rainbow: "Rainbow"
         case .phosphor: "Green Phosphor"
         case .ice: "Ice Blue"
@@ -169,8 +175,11 @@ enum SpectrogramPalette: String, CaseIterable {
         switch self {
         case .violetOrange:
             [.init(8, 8, 20), .init(38, 20, 89), .init(140, 31, 115), .init(235, 107, 46), .init(255, 242, 191)]
-        case .rainbow: // jak MOTU: niebieski → zielony → żółty → czerwony
-            [.init(4, 6, 40), .init(0, 70, 255), .init(0, 200, 90), .init(255, 230, 0), .init(255, 30, 0)]
+        case .blueCyan: // the colours read from a photo of MOTU CueMix playing the Nord (2026-12-31)
+            [.init(0, 0, 0), .init(0, 0, 255), .init(0, 255, 255)]
+        case .rainbow: // jak MOTU przy pełnej głośności: czarny → niebieski → błękitny → zielony → żółty → czerwony
+            [.init(0, 0, 0), .init(0, 0, 90), .init(0, 0, 210), .init(0, 60, 255), .init(0, 170, 255),
+             .init(0, 255, 220), .init(150, 255, 60), .init(255, 210, 0), .init(255, 40, 0)]
         case .phosphor:
             [.init(0, 8, 0), .init(0, 60, 12), .init(20, 160, 40), .init(120, 255, 120), .init(220, 255, 220)]
         case .ice:
@@ -181,8 +190,26 @@ enum SpectrogramPalette: String, CaseIterable {
     }
 }
 
-/// Zamiana plasterków na obrazek.
-enum SpectrogramImage {
+/// Zamiana plasterków na obrazek. Keeps the picture of the last slice, so a new one costs one row instead of 360.
+@MainActor
+final class SpectrogramImage {
+    /// Everything that recolours the rows already drawn.
+    private struct Colouring: Equatable {
+        let contrastDB: Double
+        let palette: SpectrogramPalette
+        let scale: SpectrumScale
+    }
+
+    private var pixels: [UInt32] = []
+    private var colouring: Colouring?
+    private var drawnSlices = 0
+    private var drawnTaken = 0
+    private var ramp: [UInt32] = []
+    private var columns: [(low: Int, weight: Int)] = []
+    /// Pictures the graphics card reads without a copy. Only one that is not on the screen may be written.
+    private var surfaces: [IOSurface] = []
+    private var shown = 0
+
     fileprivate struct Pixel {
         var red: UInt8
         var green: UInt8
@@ -195,18 +222,30 @@ enum SpectrogramImage {
         }
     }
 
-    /// 256 kolorów palety — liniowo między punktami.
-    private static func ramp(_ palette: SpectrogramPalette) -> [Pixel] {
+    /// 256 kolorów palety — liniowo między punktami. Bajty w pamięci: B, G, R, 255 (układ karty graficznej).
+    private static func ramp(_ palette: SpectrogramPalette) -> [UInt32] {
         let stops = palette.stops
         return (0 ..< 256).map { level in
             let position = Double(level) / 255 * Double(stops.count - 1)
             let index = Swift.min(stops.count - 2, Int(position))
             let t = position - Double(index)
             let from = stops[index], to = stops[index + 1]
-            func mix(_ a: UInt8, _ b: UInt8) -> UInt8 {
-                UInt8(Swift.max(0, Swift.min(255, Double(a) + (Double(b) - Double(a)) * t)))
+            func mix(_ a: UInt8, _ b: UInt8) -> UInt32 {
+                UInt32(Swift.max(0, Swift.min(255, Double(a) + (Double(b) - Double(a)) * t)))
             }
-            return Pixel(mix(from.red, to.red), mix(from.green, to.green), mix(from.blue, to.blue))
+            return 0xFF00_0000 | mix(from.red, to.red) << 16 | mix(from.green, to.green) << 8 | mix(from.blue, to.blue)
+        }
+    }
+
+    /// The brightness 0…255 of every level of a slice: `reference` is the brightest colour, `contrastDB` below it is black.
+    nonisolated static func brightness(reference: Double, contrastDB: Double) -> [UInt8] {
+        let floor = LiveSpectrogram.floorDB
+        let span = Swift.max(6, contrastDB)
+        return (0 ..< 256).map { level in
+            let decibels = Double(level) / 255 * floor - floor
+            // The lowest level stands for silence, however quiet the sound is.
+            guard level > 0 else { return 0 }
+            return UInt8(Swift.max(0, Swift.min(1, (decibels - reference + span) / span)) * 255)
         }
     }
 
@@ -215,55 +254,112 @@ enum SpectrogramImage {
     /// do góry. Dopóki historia się nie zapełni, brakujące wiersze są czarne, więc obraz nie
     /// rozciąga się przez pierwsze sekundy.
     ///
-    /// `contrastDB` przesuwa czerń: przy 36 dB widać tylko to, co głośne, przy 84 — wszystko,
-    /// łącznie z szumem tła. Przeliczamy TU, a nie przy analizie, więc suwaki i zakres
-    /// zmieniają także to, co już jest na ekranie.
-    static func make(slices: [[UInt8]], contrastDB: Double, palette: SpectrogramPalette,
-                     scale: SpectrumScale) -> CGImage?
-    {
+    /// Kolory liczymy TU, a nie przy analizie, więc suwaki i zakres zmieniają także to, co
+    /// już jest na ekranie.
+    func make(from spectrogram: LiveSpectrogram, look: SpectrogramLook) -> IOSurface? {
+        let slices = spectrogram.slices
+        guard !slices.isEmpty else { return nil }
+        let references = spectrogram.references
+        guard references.count == slices.count else { return nil }
+        let wanted = Colouring(contrastDB: look.contrastDB, palette: look.palette, scale: look.scale)
+        let added = spectrogram.slicesTaken - drawnTaken
+        if wanted == colouring, added == 0, slices.count == drawnSlices, let surface = surfaces.dropFirst(shown).first {
+            return surface
+        }
         let width = LiveSpectrogram.bins
         let height = LiveSpectrogram.historyRows
-        guard width > 0, height > 0, !slices.isEmpty else { return nil }
-        let floor = LiveSpectrogram.floorDB
-        let span = Swift.max(6, contrastDB)
-        // Poziom 0…255 mierzony od −84 dB przeliczony na 0…255 mierzone od −`span` dB.
-        let table: [UInt8] = (0 ..< 256).map { level in
-            let decibels = Double(level) / 255 * floor - floor
-            let scaled = (decibels + span) / span
-            return UInt8(Swift.max(0, Swift.min(1, scaled)) * 255)
-        }
-        let colors = ramp(palette)
-        // Kolumna obrazu → punkt analizy (ta ma zawsze pełne pasmo 20 Hz – 20 kHz).
-        let fullSpan = log(LiveSpectrogram.topHz / LiveSpectrogram.bottomHz)
-        let columns: [Int] = (0 ..< width).map { column in
-            let hz = scale.hz(atPosition: Double(column) / Double(width - 1))
-            let place = log(hz / LiveSpectrogram.bottomHz) / fullSpan * Double(width - 1)
-            return Swift.max(0, Swift.min(width - 1, Int(place.rounded())))
-        }
-
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        for index in stride(from: 3, to: pixels.count, by: 4) {
-            pixels[index] = 255
+        let continues = wanted == colouring && added > 0 && slices.count == min(height, drawnSlices + added)
+        if continues {
+            let moved = min(added, height) * width
+            pixels.withUnsafeMutableBufferPointer { pixels in
+                guard let base = pixels.baseAddress else { return }
+                base.update(from: base + moved, count: pixels.count - moved)
+            }
+        } else {
+            prepare(wanted)
         }
         // Ostatni plasterek ląduje w ostatnim wierszu obrazu (na dole).
-        let first = height - slices.count
-        for (order, slice) in slices.enumerated() {
-            let y = first + order
-            guard y >= 0, slice.count == width else { continue }
-            for x in 0 ..< width {
-                let color = colors[Int(table[Int(slice[columns[x]])])]
-                let offset = (y * width + x) * 4
-                pixels[offset] = color.red
-                pixels[offset + 1] = color.green
-                pixels[offset + 2] = color.blue
+        for age in 0 ..< min(continues ? added : slices.count, height) {
+            let order = slices.count - 1 - age
+            draw(slices[order], reference: references[order], contrastDB: wanted.contrastDB, row: height - 1 - age)
+        }
+        drawnSlices = slices.count
+        drawnTaken = spectrogram.slicesTaken
+        return copyToSurface(width: width, height: height)
+    }
+
+    private func prepare(_ wanted: Colouring) {
+        colouring = wanted
+        ramp = Self.ramp(wanted.palette)
+        // Kolumna obrazu → miejsce między dwoma punktami analizy (ta ma zawsze pełne pasmo).
+        let width = LiveSpectrogram.bins
+        let fullSpan = log(LiveSpectrogram.topHz / LiveSpectrogram.bottomHz)
+        columns = (0 ..< width).map { column in
+            let hz = wanted.scale.hz(atPosition: Double(column) / Double(width - 1))
+            let place = log(hz / LiveSpectrogram.bottomHz) / fullSpan * Double(width - 1)
+            let low = Swift.max(0, Swift.min(width - 2, Int(place)))
+            return (low, Swift.max(0, Swift.min(256, Int((place - Double(low)) * 256))))
+        }
+        pixels = [UInt32](repeating: ramp[0], count: width * LiveSpectrogram.historyRows)
+    }
+
+    private func draw(_ slice: [UInt8], reference: Double, contrastDB: Double, row: Int) {
+        guard slice.count == columns.count else { return }
+        let colors = Self.brightness(reference: reference, contrastDB: contrastDB).map { ramp[Int($0)] }
+        let start = row * columns.count
+        for (x, column) in columns.enumerated() {
+            let level = Int(slice[column.low]) * (256 - column.weight) + Int(slice[column.low + 1]) * column.weight
+            pixels[start + x] = colors[level >> 8]
+        }
+    }
+
+    private func copyToSurface(width: Int, height: Int) -> IOSurface? {
+        if surfaces.isEmpty {
+            surfaces = (0 ..< 3).compactMap { _ in
+                IOSurface(properties: [.width: width, .height: height, .bytesPerElement: 4,
+                                       .pixelFormat: kCVPixelFormatType_32BGRA])
             }
         }
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                       bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false,
-                       intent: .defaultIntent)
+        guard surfaces.count == 3 else { return nil }
+        let others = [(shown + 1) % 3, (shown + 2) % 3]
+        shown = others.first { !surfaces[$0].isInUse } ?? others[0]
+        let surface = surfaces[shown]
+        surface.lock(options: [], seed: nil)
+        defer { surface.unlock(options: [], seed: nil) }
+        pixels.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            for row in 0 ..< height {
+                surface.baseAddress.advanced(by: row * surface.bytesPerRow)
+                    .copyMemory(from: base + row * width * 4, byteCount: width * 4)
+            }
+        }
+        return surface
+    }
+}
+
+/// The image stretched by the graphics card, smooth between its points. A SwiftUI `Image` stretched it on the processor.
+private struct SpectrogramImageLayer: NSViewRepresentable {
+    let image: IOSurface
+
+    final class ImageView: NSView {
+        override func hitTest(_: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context _: Context) -> ImageView {
+        let view = ImageView()
+        view.wantsLayer = true
+        view.layer?.isOpaque = true
+        view.layer?.contentsGravity = .resize
+        view.layer?.magnificationFilter = .linear
+        view.layer?.minificationFilter = .linear
+        return view
+    }
+
+    func updateNSView(_ view: ImageView, context _: Context) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.layer?.contents = image
+        CATransaction.commit()
     }
 }
 
@@ -276,7 +372,7 @@ struct SpectrogramLook: Equatable {
     var grid = SpectrogramSettings.defaultGrid
     /// Oś w nutach zamiast w hercach: kreski i podpisy przy każdym C.
     var noteAxis = false
-    var palette = SpectrogramPalette.violetOrange
+    var palette = SpectrogramSettings.defaultPalette
     var scale = SpectrumScale()
 }
 
@@ -286,19 +382,15 @@ struct SpectrogramPlot: View {
     var look: SpectrogramLook
     var showsGrid: Bool
     var spectrogram = LiveSpectrogram.shared
+    @State private var picture = SpectrogramImage()
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                if look.showsImage,
-                   let image = SpectrogramImage.make(slices: spectrogram.slices, contrastDB: look.contrastDB,
-                                                     palette: look.palette,
-                                                     scale: look.scale)
-                {
-                    Image(image, scale: 1, label: Text("Spectrum"))
-                        .resizable()
-                        .interpolation(.none)
+                if look.showsImage, let image = picture.make(from: spectrogram, look: look) {
+                    SpectrogramImageLayer(image: image)
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .accessibilityLabel("Spectrum")
                 }
                 if showsGrid, look.grid > 0 {
                     grid(in: geo.size)
@@ -384,8 +476,8 @@ private struct SpectrogramLookStorage: DynamicProperty {
     @AppStorage(SpectrogramSettings.contrastKey) var contrastDB = SpectrogramSettings.defaultContrast
     @AppStorage(SpectrogramSettings.gridKey) var grid = SpectrogramSettings.defaultGrid
     @AppStorage(SpectrogramSettings.noteAxisKey) var noteAxis = false
-    @AppStorage(SpectrogramSettings.paletteKey) var palette = SpectrogramPalette.violetOrange.rawValue
-    @AppStorage(SpectrogramSettings.minHzKey) var minHz = 20.0
+    @AppStorage(SpectrogramSettings.paletteKey) var palette = SpectrogramSettings.defaultPalette.rawValue
+    @AppStorage(SpectrogramSettings.minHzKey) var minHz = 10.0
     @AppStorage(SpectrogramSettings.maxHzKey) var maxHz = 16000.0
     @AppStorage(SpectrogramSettings.topDBKey) var topDB = 0.0
     @AppStorage(SpectrogramSettings.bottomDBKey) var bottomDB = -84.0
@@ -393,7 +485,7 @@ private struct SpectrogramLookStorage: DynamicProperty {
     var look: SpectrogramLook {
         SpectrogramLook(showsImage: showsImage, showsCurve: showsCurve, showsPeaks: showsPeaks,
                         contrastDB: contrastDB, grid: grid, noteAxis: noteAxis,
-                        palette: SpectrogramPalette(rawValue: palette) ?? .violetOrange,
+                        palette: SpectrogramPalette(rawValue: palette) ?? SpectrogramSettings.defaultPalette,
                         scale: .stored(minHz: minHz, maxHz: maxHz, topDB: topDB, bottomDB: bottomDB))
     }
 }
@@ -421,7 +513,6 @@ struct SpectrogramPanel: View {
         .defaultBackdropOpacity
     private var storage = SpectrogramLookStorage()
     private var spectrogram = LiveSpectrogram.shared
-    private var devices = AudioInputDevices.shared
 
     /// Kursor nad wykresem — pod nim odczyt nuty, herców i poziomu.
     @State private var hoverPoint: CGPoint?
@@ -574,21 +665,7 @@ struct SpectrogramPanel: View {
         }
         .controlSize(.small)
 
-        // Stan i liczniki w jednym wierszu, a gdy się nie mieszczą — jeden pod drugim.
-        let status = Text(statusText(storage.look.scale))
-            .font(.system(size: 10))
-            .foregroundStyle(.secondary)
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 18) {
-                status
-                healthText
-            }
-            .fixedSize()
-            VStack(alignment: .leading, spacing: 4) {
-                status.fixedSize(horizontal: false, vertical: true)
-                healthText
-            }
-        }
+        SpectrumStatus(scale: storage.look.scale)
     }
 
     /// Podpis i kontrolka obok siebie — jedna grupa, która zawija się w całości.
@@ -638,10 +715,39 @@ struct SpectrogramPanel: View {
                 .frame(width: 42, alignment: .trailing)
         }
     }
+}
+
+/// The line under the options. A view of its own: its numbers change while the sound plays, and the options stay put.
+private struct SpectrumStatus: View {
+    let scale: SpectrumScale
+    private var spectrogram = LiveSpectrogram.shared
+    private var devices = AudioInputDevices.shared
+
+    init(scale: SpectrumScale) {
+        self.scale = scale
+    }
+
+    var body: some View {
+        // Stan i liczniki w jednym wierszu, a gdy się nie mieszczą — jeden pod drugim.
+        let status = Text(statusText(scale))
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) {
+                status
+                healthText
+            }
+            .fixedSize()
+            VStack(alignment: .leading, spacing: 4) {
+                status.fixedSize(horizontal: false, vertical: true)
+                healthText
+            }
+        }
+    }
 
     private func statusText(_ scale: SpectrumScale) -> String {
         let source = LiveAudioSource.stored
-        if LiveAudioSourceText.needsChoice(source) { return LiveAudioSourceText.chooseInputs }
+        if LiveAudioSourceText.needsChoice(source), !spectrogram.isPlaying { return LiveAudioSourceText.chooseInputs }
         let name = LiveAudioSourceText.long(source, devices: devices.devices)
         if source.isInterface, let hint = LiveAudioSourceText.permissionHint {
             return hint
@@ -680,7 +786,7 @@ struct SpectrogramPanel: View {
 }
 
 /// Odczyt pod kursorem: cienka pionowa kreska i dymek z nutą, hercami i poziomem krzywej
-/// w tym miejscu. Osobny widok, bo czyta świeże widmo 20 razy na sekundę — okno z opcjami
+/// w tym miejscu. Osobny widok, bo czyta świeże widmo 30 razy na sekundę — okno z opcjami
 /// nie przerysowuje się przez to.
 private struct SpectrumHoverReadout: View {
     var point: CGPoint

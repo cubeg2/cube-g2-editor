@@ -53,16 +53,31 @@ final class G2SignalGraphTests: XCTestCase {
         XCTAssertEqual(graph.silenceReasons, [5: .noRouteToOutput])
     }
 
-    func testSwitchedOffFilterSilencesEverythingBehindIt() throws {
+    private func switchOff(_ id: Int, _ type: Int, in patch: inout G2Patch) throws {
+        let active = try XCTUnwrap(ModuleDatabase.module(id: type)?.paramNames.firstIndex(of: "Active"))
+        patch.setParameter(moduleID: id, paramIndex: active, value: 0, in: .voice)
+    }
+
+    func testSwitchedOffOscillatorSilencesEverythingBehindIt() throws {
         var patch = basicPatch()
-        let active = try XCTUnwrap(ModuleDatabase.module(id: Kind.fltClassic)?.paramNames.firstIndex(of: "Active"))
-        patch.setParameter(moduleID: 3, paramIndex: active, value: 0, in: .voice)
+        try switchOff(2, Kind.oscB, in: &patch)
         let graph = G2SignalGraph(patch: patch, area: .voice)
 
-        XCTAssertEqual(graph.silenceReasons[3], .inactive)
-        XCTAssertEqual(graph.silenceReasons[2], .behindInactiveModule)
+        XCTAssertEqual(graph.silenceReasons[2], .inactive)
         XCTAssertEqual(graph.silenceReasons[1], .behindInactiveModule)
         XCTAssertTrue(graph.isAudible(4))
+    }
+
+    /// Emulator 2026-12-30: wyłączony filtr przepuszcza dźwięk bez zmian, ale jego modulacja nic nie robi.
+    func testSwitchedOffFilterLetsTheSoundThrough() throws {
+        var patch = basicPatch()
+        patch.add(cable: cable(5, 0, 3, 1)) // LFO.Out -> Flt.PitchVar
+        XCTAssertTrue(G2SignalGraph(patch: patch, area: .voice).isAudible(5))
+        try switchOff(3, Kind.fltClassic, in: &patch)
+        let graph = G2SignalGraph(patch: patch, area: .voice)
+
+        XCTAssertEqual(graph.silenceReasons, [5: .behindInactiveModule])
+        XCTAssertTrue(graph.isAudible(3))
     }
 
     /// Kabel wejście-wejście nie jest źródłem, tylko rozgałęzieniem — i ma kierunek: w pliku

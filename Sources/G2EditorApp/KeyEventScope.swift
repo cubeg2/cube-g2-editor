@@ -9,6 +9,9 @@
 import AppKit
 
 enum KeyEventScope {
+    /// The Add Module window is open (or opening): every key belongs to it → `QuickAddModel`.
+    static var quickAddOpen = false
+
     /// Czy klawisz należy do czegoś, co ma pierwszeństwo przed skrótami patcha.
     ///
     /// Dwa przypadki i oba są konkretne:
@@ -17,6 +20,7 @@ enum KeyEventScope {
     /// • **lista** — panel Patches wybiera pozycje strzałkami; strzałka ma tam
     ///   przewijać listę, a nie dostrajać parametr na kanwie.
     static func belongsToAnotherControl(in window: NSWindow) -> Bool {
+        if quickAddOpen { return true }
         guard let responder = window.firstResponder else { return false }
         if responder is NSText { return true }
         guard let view = responder as? NSView else { return false }
@@ -32,7 +36,7 @@ enum KeyEventScope {
     /// i je, po wyborze patcha w panelu Patches/Banks wariacje i sloty przestawały reagować
     /// aż do kliknięcia w pole tekstowe (zgłoszenie użytkownika 2026-10-21).
     static func isTyping(in window: NSWindow) -> Bool {
-        window.firstResponder is NSText || window.firstResponder is NSTextField
+        quickAddOpen || window.firstResponder is NSText || window.firstResponder is NSTextField
     }
 
     /// ⌘X, ⌘C, ⌘V i ⌘A przy pisaniu w polu idą wprost do pola: monitor widzi klawisz, zanim

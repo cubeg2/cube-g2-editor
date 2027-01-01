@@ -46,7 +46,7 @@ extension PatchCanvasView {
         let ro = rowOffset
         let mods = modules
         let clip = ctx.clipBoundingRect
-        let fog = UIColor.canvasBackground.opacity(0.6)
+        let fog = theme.background(area).opacity(0.6)
         for module in mods {
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
@@ -430,7 +430,8 @@ extension PatchCanvasView {
 final class OptionKeyMonitor {
     static let shared = OptionKeyMonitor()
 
-    private(set) var isDown = false
+    /// Monitor powstaje przy pierwszym odczycie — klawisz może już być wciśnięty.
+    private(set) var isDown = NSEvent.modifierFlags.contains(.option)
     @ObservationIgnored private var monitor: Any?
 
     private init() {

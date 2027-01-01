@@ -16,7 +16,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum ParameterOverviewMetrics {
-    static let contentSize = CGSize(width: 530, height: 765)
+    /// 765 pt to pięć grup i rząd przycisków Clavii; +22 pt to nasz rząd Auto Assign.
+    static let contentSize = CGSize(width: 530, height: 787)
     static let groupSpacing: CGFloat = 4
     static let groupPadding: CGFloat = 3
     static let rowSpacing: CGFloat = 2
@@ -42,15 +43,32 @@ struct ParameterOverviewPanel: View {
     @State private var showsMidi = false
     /// Ekrany pokazują wartości zamiast nazw (nasze rozszerzenie; domyślnie klasyczne nazwy).
     @AppStorage("parameterOverviewShowsValues") private var showsValues = false
+    /// Gałki zaznaczone do skasowania (⌘-klik, Shift + przeciąganie) — nasze rozszerzenie.
+    @State private var selection: Set<Int> = []
+    /// Ramki ekranów w układzie okna — warstwa zaznaczania zamienia na nie punkt myszy.
+    @State private var cellFrames: [Int: CGRect] = [:]
+    /// ⌘ albo Shift wciśnięte — ekrany przestają być przeciągalne, żeby przeciąganie zaznaczało,
+    /// a nie przenosiło przypisania (samo zjadanie zdarzeń myszy nie zatrzymywało `onDrag`).
+    @State private var selectionKeysDown = false
 
     var body: some View {
         VStack(spacing: ParameterOverviewMetrics.groupSpacing) {
             controls
+            autoAssignControls
             ForEach(0 ..< G2KnobPages.groupNames.count, id: \.self) { group in
                 groupSection(group)
             }
         }
         .padding(8)
+        .coordinateSpace(name: ParameterOverviewSelection.space)
+        .onPreferenceChange(ParameterOverviewCellFrames.self) { cellFrames = $0 }
+        .overlay {
+            ParameterOverviewSelection(isEnabled: state.canAutoAssignKnobs, frames: cellFrames,
+                                       selection: $selection, keysDown: $selectionKeysDown,
+                                       isAssigned: isAssigned, delete: clearSelection)
+        }
+        .onChange(of: state.selectedSlot) { _, _ in selection = [] }
+        .onChange(of: state.showsGlobalParameterPages) { _, _ in selection = [] }
         .frame(width: ParameterOverviewMetrics.contentSize.width,
                height: ParameterOverviewMetrics.contentSize.height,
                alignment: .top)
@@ -115,6 +133,66 @@ struct ParameterOverviewPanel: View {
             .help("Show performance-wide parameter pages")
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    // MARK: - Auto Assign (nasze rozszerzenie)
+
+    /// Rząd przycisków automatycznego przypisania — oryginał go nie ma, dlatego osobny rząd
+    /// pod przyciskami Clavii. Te same polecenia są w menu Patch ▸ Auto Assign Knobs.
+    private var autoAssignControls: some View {
+        HStack(spacing: 4) {
+            Button {
+                clearSelection()
+            } label: {
+                Text(selection.isEmpty ? "Clear Selected" : "Clear Selected (\(selection.count))")
+            }
+            .buttonStyle(PanelButtonStyle(width: 118, height: ParameterOverviewMetrics.buttonHeight, active: false))
+            .disabled(selection.isEmpty)
+            .opacity(selection.isEmpty ? 0.45 : 1)
+            .help("Clear the selected knobs (⌘-click a screen to select it, Shift-drag to select many; Delete)")
+
+            Spacer(minLength: 0)
+
+            Button {
+                state.autoAssignKnobs(.autoAssign)
+            } label: {
+                Text("Auto Assign")
+            }
+            .buttonStyle(PanelButtonStyle(width: 88, height: ParameterOverviewMetrics.buttonHeight, active: false))
+            .help("Replace the knob map with the most important parameters of this patch, one module per page")
+
+            Button {
+                state.autoAssignKnobs(.fillFree)
+            } label: {
+                Text("Fill Free Pages")
+            }
+            .buttonStyle(PanelButtonStyle(width: 104, height: ParameterOverviewMetrics.buttonHeight, active: false))
+            .help("Keep the current knobs and add important parameters on the free ones")
+
+            Button {
+                state.showKnobAutoAssignWizard = true
+            } label: {
+                Text("Assign Wizard…")
+            }
+            .buttonStyle(PanelButtonStyle(width: 104, height: ParameterOverviewMetrics.buttonHeight, active: false))
+            .help("Choose what the knob map is for and which parts of the patch matter")
+        }
+        .disabled(!state.canAutoAssignKnobs)
+        .opacity(state.canAutoAssignKnobs ? 1 : 0)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    // MARK: - Zaznaczanie
+
+    private func isAssigned(_ index: Int) -> Bool {
+        state.slots.indices.contains(state.selectedSlot)
+            && state.slots[state.selectedSlot].knobAssignments.indices.contains(index)
+            && state.slots[state.selectedSlot].knobAssignments[index] != nil
+    }
+
+    private func clearSelection() {
+        state.clearKnobs(selection)
+        selection = []
     }
 
     // MARK: - Fifteen pages
@@ -188,12 +266,23 @@ struct ParameterOverviewPanel: View {
                 .frame(width: ParameterOverviewMetrics.displayWidth, alignment: .leading)
 
             ParameterOverviewDisplay(name: name)
+                .overlay {
+                    if selection.contains(index) {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(Color.accentColor.opacity(0.25))
+                            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.accentColor, lineWidth: 2))
+                    }
+                }
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(key: ParameterOverviewCellFrames.self,
+                                           value: [index: proxy.frame(in: .named(ParameterOverviewSelection.space))])
+                })
         }
         .frame(width: ParameterOverviewMetrics.cellWidth,
                height: ParameterOverviewMetrics.cellHeight)
         .contentShape(Rectangle())
         .onTapGesture { state.focusedParameterPage = page }
-        .help("\(G2KnobPages.pageLabel(page)) — open in Parameter Pages")
+        .help("\(G2KnobPages.pageLabel(page)) — open in Parameter Pages. ⌘-click to select, Shift-drag to select many.")
 
         return parameterPageDragInteraction(cell, index: index)
     }
@@ -231,7 +320,7 @@ struct ParameterOverviewPanel: View {
     /// nowe przypisanie (upuszczenie na parametr modułu w patchu).
     @ViewBuilder
     private func parameterPageDragInteraction(_ content: some View, index: Int) -> some View {
-        if showsButtons || showsMidi {
+        if showsButtons || showsMidi || selectionKeysDown {
             content
         } else {
             content.modifier(ParameterPageDragSource(index: index, state: state))
@@ -267,5 +356,137 @@ private struct ParameterOverviewDisplay: View {
             .frame(width: ParameterOverviewMetrics.displayWidth,
                    height: ParameterOverviewMetrics.displayHeight)
             .panelScreen()
+    }
+}
+
+// MARK: - Zaznaczanie gałek (⌘-klik, Shift + przeciąganie)
+
+private struct ParameterOverviewCellFrames: PreferenceKey {
+    static let defaultValue: [Int: CGRect] = [:]
+
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+/// Przezroczysta warstwa nad całym oknem. Łapie mysz tylko przy wciśniętym ⌘ albo Shift —
+/// bez nich klik i przeciąganie idą do ekranów jak dotąd (strona w Parameter Pages,
+/// przenoszenie przypisań). Zaznacza tylko ekrany z przypisaniem; Delete kasuje, Esc odznacza.
+private struct ParameterOverviewSelection: NSViewRepresentable {
+    static let space = "parameterOverview"
+
+    let isEnabled: Bool
+    let frames: [Int: CGRect]
+    @Binding var selection: Set<Int>
+    @Binding var keysDown: Bool
+    let isAssigned: (Int) -> Bool
+    let delete: () -> Void
+
+    func makeNSView(context _: Context) -> CatcherView {
+        CatcherView()
+    }
+
+    func updateNSView(_ view: CatcherView, context _: Context) {
+        view.isEnabled = isEnabled
+        view.cells = { rect in
+            Set(frames.filter { $0.value.intersects(rect) && isAssigned($0.key) }.keys)
+        }
+        view.getSelection = { selection }
+        view.setSelection = { selection = $0 }
+        view.setKeysDown = { if keysDown != $0 { keysDown = $0 } }
+        view.onDelete = delete
+    }
+
+    /// Mysz z ⌘/Shift i klawisze Delete/Esc łapie lokalny monitor zdarzeń okna, ZANIM dotrą do
+    /// SwiftUI: zwykły podwidok nie wystarcza, bo przeciąganie ekranów (`onDrag`) siedzi
+    /// w widoku nadrzędnym i i tak przenosiło przypisanie. Sam widok jest przezroczysty dla myszy.
+    final class CatcherView: NSView {
+        var isEnabled = false
+        /// Przypisane ekrany, które przecina prostokąt (przy kliknięciu — punkt).
+        var cells: (CGRect) -> Set<Int> = { _ in [] }
+        var getSelection: () -> Set<Int> = { [] }
+        var setSelection: (Set<Int>) -> Void = { _ in }
+        var onDelete: () -> Void = {}
+        var setKeysDown: (Bool) -> Void = { _ in }
+        /// Początek przeciągania z Shiftem i zaznaczenie sprzed niego — trzymane tutaj,
+        /// bo SwiftUI podmienia domknięcia przy każdym odświeżeniu widoku.
+        private var dragStart: CGPoint?
+        private var dragBase: Set<Int> = []
+        private var tracking = false
+        private var monitor: Any?
+
+        override var isFlipped: Bool {
+            true
+        }
+
+        override func hitTest(_: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown, .flagsChanged]
+            ) { [weak self] event in
+                self?.handle(event) ?? event
+            }
+        }
+
+        /// `nil` = zdarzenie zjedzone (zaznaczanie), samo zdarzenie = idzie dalej jak zwykle.
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            if event.type == .flagsChanged {
+                // Każde okno aplikacji: klawisz wciśnięty przed najechaniem na Overview też się liczy.
+                setKeysDown(isEnabled && !event.modifierFlags.isDisjoint(with: [.command, .shift]))
+                return event
+            }
+            guard isEnabled, let window, event.window === window else { return event }
+            if event.type == .leftMouseDown {
+                setKeysDown(!event.modifierFlags.isDisjoint(with: [.command, .shift]))
+            }
+            switch event.type {
+            case .leftMouseDown:
+                let point = convert(event.locationInWindow, from: nil)
+                guard bounds.contains(point), !event.modifierFlags.isDisjoint(with: [.command, .shift])
+                else { return event }
+                tracking = true
+                let hit = cells(CGRect(origin: point, size: CGSize(width: 1, height: 1)))
+                if event.modifierFlags.contains(.shift) {
+                    dragStart = point
+                    dragBase = getSelection()
+                    setSelection(dragBase.union(hit))
+                } else {
+                    dragStart = nil
+                    setSelection(getSelection().symmetricDifference(hit))
+                }
+                return nil
+            case .leftMouseDragged:
+                guard tracking else { return event }
+                if let start = dragStart {
+                    let point = convert(event.locationInWindow, from: nil)
+                    let rect = CGRect(x: min(start.x, point.x), y: min(start.y, point.y),
+                                      width: max(abs(point.x - start.x), 1), height: max(abs(point.y - start.y), 1))
+                    setSelection(dragBase.union(cells(rect)))
+                }
+                return nil
+            case .leftMouseUp:
+                guard tracking else { return event }
+                tracking = false
+                dragStart = nil
+                return nil
+            case .keyDown:
+                guard !getSelection().isEmpty else { return event }
+                switch event.keyCode {
+                case 51, 117: onDelete() // Delete, Forward Delete
+                case 53: setSelection([]) // Esc
+                default: return event
+                }
+                return nil
+            default:
+                return event
+            }
+        }
     }
 }

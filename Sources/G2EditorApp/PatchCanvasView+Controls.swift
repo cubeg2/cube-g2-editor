@@ -68,88 +68,98 @@ extension PatchCanvasView {
             ?? (btn.options.isEmpty ? 2 : btn.options.count)
     }
 
-    // MARK: - Prawy klawisz na przycisku wielostanowym
+    // MARK: - Wartości przełącznika w menu prawego klawisza
 
-    /// Rozwija listę wartości pod przyciskiem ButtonFlat. Zwraca `true`, gdy lista
-    /// się otworzyła — wtedy zdarzenie jest skonsumowane i nie leci dalej.
+    struct SwitchValueChoices {
+        let moduleID: Int
+        let codeRef: Int
+        /// `false` = tryb modułu (`module.modes`), nie parametr.
+        let usesParameter: Bool
+        let current: Int
+        let labels: [String]
+    }
+
+    /// Wartości przełącznika wielostanowego pod punktem `point` — do górnej sekcji
+    /// menu kontekstowego parametru. Lewy klik przełącza dalej, prawy zawsze otwiera
+    /// menu, jak u Clavii. Do 2026-12-09 prawy klik rozwijał samą listę wartości
+    /// (życzenie z forum #5205) i połykał menu — przełączniki traciły Morph Assign,
+    /// Assign i MIDI Controller. Lista przeniosła się do menu, żeby wygoda została.
     ///
-    /// Przyciski dwustanowe listy nie dostają: kolumna z dwoma wierszami to więcej
-    /// ruchu niż samo przełączenie (życzenie z forum #5205 dotyczy przewijania
-    /// w kółko przez wiele wartości).
-    func handleButtonRightClick(at point: CGPoint) -> Bool {
+    /// Przyciski dwustanowe listy nie dostają — wystarczy im lewy klik.
+    func switchValueChoices(at point: CGPoint) -> SwitchValueChoices? {
         let ro = rowOffset
         let mods = modules
 
-        for module in mods {
+        for module in mods where PatchLayout.isNear(module, def: moduleDefinition(module.typeID), point: point, margin: 6, rowOffset: ro) {
             guard let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID) else { continue }
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
             for btn in ui.buttonsFlat where !btn.options.isEmpty {
-                let btnRect = flatButtonRect(btn, module: module, ui: ui, in: rect)
-                guard btnRect.contains(point) else { continue }
+                guard flatButtonRect(btn, module: module, ui: ui, in: rect).contains(point) else { continue }
                 let states = flatButtonStates(btn, module: module)
-                guard states > 2 else { return false }
+                guard states > 2 else { return nil }
                 // Zakres sprzętowy bywa węższy niż lista napisów (LfoA: pięć etykiet,
                 // cztery zakresy) — pokaż tylko te wartości, które sprzęt przyjmie.
                 let labels = btn.options.prefix(states)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                let cur = btn.codeRef < module.parameters.count ? module.parameters[btn.codeRef] : 0
-                selectorPicker = SelectorPickerState(
-                    moduleID: module.id,
-                    moduleTypeID: module.typeID,
-                    codeRef: btn.codeRef,
-                    usesParameter: true,
-                    infoFunc: btn.infoFunc,
-                    optionCount: labels.count,
-                    modeName: "",
-                    showsWaveOptions: false,
-                    showsLcdText: false,
-                    canvasRect: btnRect,
-                    selectedValue: max(0, min(cur, labels.count - 1)),
-                    panelOptions: labels
-                )
-                return true
+                    .map { expandedButtonFlatLabel($0.trimmingCharacters(in: .whitespaces)) }
+                return SwitchValueChoices(moduleID: module.id, codeRef: btn.codeRef,
+                                          usesParameter: true,
+                                          current: parameter(module, btn.codeRef), labels: labels)
             }
 
-            // ── LevelShift i selektor typu wyjścia ────────────────────────────
-            // Kwadraciki rozmiaru Power („P+", „B") cyklują przez sześć albo trzy
-            // stany w jedną stronę — ten sam problem co ButtonFlat, ta sama lista.
+            // Kwadraciki rozmiaru Power („P+", „B") cyklują przez sześć albo trzy stany.
             for ls in ui.levelShifts {
                 let outer = powerSizedOuterRect(levelShiftRect(ls, moduleTypeID: module.typeID, in: rect))
                 guard outer.contains(point) else { continue }
                 let states = (ParameterRangeDatabase
                     .range(moduleTypeID: module.typeID, codeRef: ls.codeRef)?.upperBound ?? 5) + 1
-                guard states > 2 else { return false }
-                let cur = ls.codeRef < module.parameters.count ? module.parameters[ls.codeRef] : 0
-                openPanelPicker(module: module, codeRef: ls.codeRef, rect: outer,
-                                labels: (0 ..< states).map { Self.levelShiftLabel($0) },
-                                current: cur,
-                                tooltips: Array(Self.levelShiftNames.prefix(states)))
-                return true
+                guard states > 2 else { return nil }
+                let labels = (0 ..< states).map {
+                    Self.levelShiftNames.indices.contains($0) ? Self.levelShiftNames[$0] : Self.levelShiftLabel($0)
+                }
+                return SwitchValueChoices(moduleID: module.id, codeRef: ls.codeRef,
+                                          usesParameter: true,
+                                          current: parameter(module, ls.codeRef), labels: labels)
             }
 
-            for sel in ui.partSelectors where sel.imageCount > 2 {
-                guard let first = Self.shortLabelButtonTitle(infoFunc: sel.infoFunc, value: 0)
-                else { continue }
-                let outer = powerSizedOuterRect(
-                    partSelectorRect(sel, moduleTypeID: module.typeID, in: rect)
-                )
+            // Ekrany (fale, nachylenia, tryby) i przyciski typu wyjścia. Ekran rozwija
+            // listę lewym klikiem, ale prawy też ma ją pokazać — dla trybów to jedyna
+            // zawartość menu, bo G2 trybów nie morfuje i nie przypina do gałek ani CC.
+            for sel in ui.partSelectors where sel.imageCount > 1 {
+                let shortTitle = Self.shortLabelButtonTitle(infoFunc: sel.infoFunc, value: 0)
+                let inner = partSelectorRect(sel, moduleTypeID: module.typeID, in: rect)
+                let outer = shortTitle != nil ? powerSizedOuterRect(inner) : inner.insetBy(dx: -2, dy: -2)
                 guard outer.contains(point) else { continue }
-                let labels = (0 ..< sel.imageCount).map {
-                    Self.shortLabelButtonTitle(infoFunc: sel.infoFunc, value: $0) ?? first
+                // Dwustanowy przycisk (Normal/Reset) wystarczy przełączyć lewym klikiem.
+                if shortTitle != nil, sel.imageCount <= 2 { return nil }
+                let labels: [String]
+                if let first = shortTitle {
+                    let names = sel.infoFunc == Self.outputTypeInfoFunc ? Self.outputTypeNames : []
+                    labels = (0 ..< sel.imageCount).map {
+                        names.indices.contains($0) ? names[$0]
+                            : (Self.shortLabelButtonTitle(infoFunc: sel.infoFunc, value: $0) ?? first)
+                    }
+                } else {
+                    // Tryb z nazwą (GateMode: AND, NAND…) ma własne napisy — lista ikon
+                    // podpisałaby je ogólnym „Wave 1…".
+                    let picker = partSelectorPicker(module: module, selector: sel, hitRect: inner)
+                    labels = (0 ..< sel.imageCount).map {
+                        g2ModeLabel(modeName: picker.modeName, value: $0) ?? selectorPickerLabel(picker, value: $0)
+                    }
                 }
-                let cur = sel.usesParameter
-                    ? (sel.codeRef < module.parameters.count ? module.parameters[sel.codeRef] : 0)
+                let current = sel.usesParameter
+                    ? parameter(module, sel.codeRef)
                     : (sel.codeRef < module.modes.count ? module.modes[sel.codeRef] : 0)
-                let names = sel.infoFunc == Self.outputTypeInfoFunc ? Self.outputTypeNames : []
-                openPanelPicker(module: module, codeRef: sel.codeRef, rect: outer,
-                                labels: labels, current: cur,
-                                usesParameter: sel.usesParameter, infoFunc: sel.infoFunc,
-                                tooltips: Array(names.prefix(labels.count)))
-                return true
+                return SwitchValueChoices(moduleID: module.id, codeRef: sel.codeRef,
+                                          usesParameter: sel.usesParameter,
+                                          current: current, labels: labels)
             }
         }
-        return false
+        return nil
+    }
+
+    private func parameter(_ module: G2Module, _ index: Int) -> Int {
+        index < module.parameters.count ? module.parameters[index] : 0
     }
 
     /// Pełne nazwy typu wyjścia. Kolejność z BVerhue: `prtPosNegInvBipInv`
@@ -160,38 +170,29 @@ extension PatchCanvasView {
     static let outputTypeNames = ["Bip", "Pos", "Neg"]
 
     /// Przycisk rozmiaru Power jest rysowany o `socketOuterMargin` szerzej niż prostokąt
-    /// zwracany przez `levelShiftRect`/`partSelectorRect` — lista ma stanąć pod tym,
-    /// co widać, więc liczy się z krawędzi zewnętrznej.
+    /// zwracany przez `levelShiftRect`/`partSelectorRect` — trafienie liczy się
+    /// z krawędzi zewnętrznej, czyli z tego, co widać.
     private func powerSizedOuterRect(_ innerRect: CGRect) -> CGRect {
         innerRect.insetBy(dx: -UIMetrics.socketOuterMargin, dy: -UIMetrics.socketOuterMargin)
     }
 
-    private func openPanelPicker(module: G2Module, codeRef: Int, rect: CGRect,
-                                 labels: [String], current: Int,
-                                 usesParameter: Bool = true, infoFunc: Int = 0,
-                                 tooltips: [String] = [])
+    /// Prostokąt przycisku ButtonText — wspólny dla kliknięcia, Push i przeciągania po krokach.
+    func buttonTextRect(_ btn: BVButtonText, module: G2Module, ui: ModuleUIDef,
+                        in rect: CGRect) -> CGRect
     {
-        selectorPicker = SelectorPickerState(
-            moduleID: module.id,
-            moduleTypeID: module.typeID,
-            codeRef: codeRef,
-            usesParameter: usesParameter,
-            infoFunc: infoFunc,
-            optionCount: labels.count,
-            modeName: "",
-            showsWaveOptions: false,
-            showsLcdText: false,
-            canvasRect: rect,
-            selectedValue: max(0, min(current, labels.count - 1)),
-            panelOptions: labels,
-            panelPowerSized: true,
-            panelTooltips: tooltips
-        )
+        CGRect(x: rect.minX + btn.xPt,
+               y: rect.minY + rndClkADiceYPt(module: module, btn: btn, ui: ui),
+               width: max(btn.widthPt, 6),
+               height: buttonTextHeight(module: module, button: btn))
     }
 
     // MARK: - Button tap handler
 
-    func handleButtonTap(at point: CGPoint, screenPos: CGPoint = .zero) {
+    /// Klik w przycisk modułu. Z `apply: false` tylko sprawdza, czy pod punktem jest
+    /// przycisk — to samo trafienie decyduje, że przeciąganie z przycisku nie przesuwa
+    /// modułu (decyzja użytkownika 2026-12-21).
+    @discardableResult
+    func handleButtonTap(at point: CGPoint, screenPos: CGPoint = .zero, apply: Bool = true) -> Bool {
         let ro = rowOffset
         let mods = modules
 
@@ -210,6 +211,7 @@ extension PatchCanvasView {
                                             infoFunc: knob.infoFunc,
                                             textField: linkedTextField(for: knob, in: ui))
                 if upRect.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
                     let newVal = min(127, cur + 1)
                     onParameterChange?(module.id, knob.codeRef, newVal)
                     showSeqSliderTooltip(readout, screenPos: screenPos)
@@ -219,9 +221,10 @@ extension PatchCanvasView {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                         faderButtonFlash = nil
                     }
-                    return
+                    return true
                 }
                 if dnRect.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
                     let newVal = max(0, cur - 1)
                     onParameterChange?(module.id, knob.codeRef, newVal)
                     showSeqSliderTooltip(readout, screenPos: screenPos)
@@ -231,7 +234,7 @@ extension PatchCanvasView {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                         faderButtonFlash = nil
                     }
-                    return
+                    return true
                 }
             }
 
@@ -248,6 +251,7 @@ extension PatchCanvasView {
                                           width: graph.widthPt + 4,
                                           height: track.maxY - zoneTop + 2)
                 if combinedRect.contains(point) {
+                    guard apply else { return true }
                     let cur = seqNoteZoomLevel[module.id] ?? 1
                     let newZoom = (cur + 1) % 3
                     // Zachowaj centrum widoku przy zmianie skali (jeśli jest aktywny scroll offset)
@@ -258,7 +262,7 @@ extension PatchCanvasView {
                         seqNoteScrollOffset[module.id] = max(0, min(127 - newOctaves * 12, center - newOctaves * 6))
                     }
                     seqNoteZoomLevel[module.id] = newZoom
-                    return
+                    return true
                 }
             }
 
@@ -289,6 +293,7 @@ extension PatchCanvasView {
                 let snapLo = max(12, (curLo / 12) * 12)
 
                 if upRect.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
                     let newLo = max(12, min(127 - octaves * 12, snapLo + 12))
                     seqNoteScrollOffset[module.id] = newLo
                     octaveButtonFlash = (moduleID: module.id, isUp: true)
@@ -297,9 +302,10 @@ extension PatchCanvasView {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                         octaveButtonFlash = nil
                     }
-                    return
+                    return true
                 }
                 if dnRect.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
                     let newLo = max(12, min(127 - octaves * 12, snapLo - 12))
                     seqNoteScrollOffset[module.id] = newLo
                     octaveButtonFlash = (moduleID: module.id, isUp: false)
@@ -308,7 +314,7 @@ extension PatchCanvasView {
                         try? await Task.sleep(nanoseconds: 150_000_000)
                         octaveButtonFlash = nil
                     }
-                    return
+                    return true
                 }
             }
 
@@ -318,12 +324,13 @@ extension PatchCanvasView {
                 guard let button = vocoderPresetButtonRects(in: presetRect)
                     .firstIndex(where: { $0.insetBy(dx: -0.25, dy: -0.25).contains(point) })
                 else { continue }
+                guard apply else { return true }
 
                 for band in 0 ..< min(16, module.parameters.count) {
                     onParameterChange?(module.id, band, vocoderPresetValue(button, band: band))
                 }
                 vocoderSelectedPreset[module.id] = button
-                return
+                return true
             }
 
             // ── DrumSynth: wybór kompletnego presetu (Graph:46) ─────────────
@@ -334,20 +341,22 @@ extension PatchCanvasView {
                 let current = drumSynthPresetIndex(for: module.parameters)
 
                 if buttons.up.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
                     // W oryginale pierwsze ▲ po ręcznej zmianie parametrów wraca do Kick 1.
                     let next = min(DrumSynthPreset.data.count - 1, (current ?? -1) + 1)
                     for (index, value) in DrumSynthPreset.data[next].values.enumerated() {
                         onParameterChange?(module.id, index, value)
                     }
-                    return
+                    return true
                 }
-                if buttons.down.insetBy(dx: -1, dy: -1).contains(point),
-                   let current, current > 0
-                {
-                    for (index, value) in DrumSynthPreset.data[current - 1].values.enumerated() {
-                        onParameterChange?(module.id, index, value)
+                if buttons.down.insetBy(dx: -1, dy: -1).contains(point) {
+                    guard apply else { return true }
+                    if let current, current > 0 {
+                        for (index, value) in DrumSynthPreset.data[current - 1].values.enumerated() {
+                            onParameterChange?(module.id, index, value)
+                        }
                     }
-                    return
+                    return true
                 }
             }
 
@@ -355,30 +364,28 @@ extension PatchCanvasView {
             for btn in ui.buttonsFlat {
                 guard flatButtonRect(btn, module: module, ui: ui, in: rect).contains(point)
                 else { continue }
+                guard apply else { return true }
                 let cur = btn.codeRef < module.parameters.count ? module.parameters[btn.codeRef] : 0
                 let next = (cur + 1) % flatButtonStates(btn, module: module)
                 onParameterChange?(module.id, btn.codeRef, next)
-                return
+                return true
             }
 
             // ── ButtonText ─────────────────────────────────────────────────────
             for btn in ui.buttonsText {
-                let x = rect.minX + btn.xPt
-                let y = rect.minY + rndClkADiceYPt(module: module, btn: btn, ui: ui)
-                let w = max(btn.widthPt, 6)
-                let h = buttonTextHeight(module: module, button: btn)
-                guard CGRect(x: x, y: y, width: w, height: h).contains(point) else { continue }
+                guard buttonTextRect(btn, module: module, ui: ui, in: rect).contains(point) else { continue }
+                guard apply else { return true }
                 if btn.text == "Clr" || btn.text == "Rnd" {
                     startMomentaryFlash(moduleID: module.id, codeRef: btn.codeRef)
                     sequencerClearOrRandom(module: module, random: btn.text == "Rnd")
-                    return
+                    return true
                 }
                 // Push obsługuje pushPressGesture (1 na czas trzymania myszy) —
                 // tap nie może go przełączać jak zwykłego przycisku.
-                if btn.type == "Push" { return }
+                if btn.type == "Push" { return true }
                 let cur = btn.codeRef < module.parameters.count ? module.parameters[btn.codeRef] : 0
                 onParameterChange?(module.id, btn.codeRef, cur == 0 ? 1 : 0)
-                return
+                return true
             }
 
             // ── ButtonRadio ────────────────────────────────────────────────────
@@ -392,13 +399,14 @@ extension PatchCanvasView {
                 guard CGRect(x: x0, y: y0,
                              width: bw * CGFloat(btn.columns),
                              height: bh * CGFloat(btn.rows)).contains(point) else { continue }
+                guard apply else { return true }
                 let col = max(0, min(btn.columns - 1, Int((point.x - x0) / bw)))
                 let row = max(0, min(btn.rows - 1, Int((point.y - y0) / bh)))
                 let clamped = row * btn.columns + col
                 // Vertical: wizualna pozycja 0 (góra) = labels[0]=BR = value (count-1)
                 let finalValue = isVert ? (btn.buttonCount - 1 - clamped) : clamped
                 onParameterChange?(module.id, btn.codeRef, finalValue)
-                return
+                return true
             }
 
             // ButtonIncDec (+/-): obsłużone przez incDecPressGesture (klik = jeden krok,
@@ -411,11 +419,12 @@ extension PatchCanvasView {
             for ls in ui.levelShifts {
                 let lsRect = levelShiftRect(ls, moduleTypeID: module.typeID, in: rect)
                 guard lsRect.insetBy(dx: -1, dy: -1).contains(point) else { continue }
+                guard apply else { return true }
                 let cur = ls.codeRef < module.parameters.count ? module.parameters[ls.codeRef] : 0
                 let states = (ParameterRangeDatabase.range(moduleTypeID: module.typeID, codeRef: ls.codeRef)?.upperBound ?? 5) + 1
                 let next = (cur + 1) % states
                 onParameterChange?(module.id, ls.codeRef, next)
-                return
+                return true
             }
 
             // ── PartSelector — kliknięcie rozwija listę wartości ────────────
@@ -430,44 +439,20 @@ extension PatchCanvasView {
                     ? hitRect.insetBy(dx: -selectorDisclosureTabWidth(for: hitRect), dy: -3)
                     : hitRect.insetBy(dx: -1, dy: -1)
                 guard expandedHitRect.contains(point) else { continue }
+                guard apply else { return true }
                 // OutputType i Normal/Reset to zwykłe przyciski, nie ekrany — klik
                 // przechodzi do następnego stanu, bez rozwijania listy.
                 if Self.shortLabelButtonTitle(infoFunc: sel.infoFunc, value: 0) != nil {
                     let cur = sel.codeRef < module.parameters.count ? module.parameters[sel.codeRef] : 0
                     onParameterChange?(module.id, sel.codeRef, (cur + 1) % sel.imageCount)
-                    return
+                    return true
                 }
-                let cur: Int = sel.usesParameter
-                    ? (sel.codeRef < module.parameters.count ? module.parameters[sel.codeRef] : 0)
-                    : (sel.codeRef < module.modes.count ? module.modes[sel.codeRef] : 0)
-                let modeNames = moduleDefinition(module.typeID)?.modeNames ?? []
-                let modeName = sel.codeRef < modeNames.count ? modeNames[sel.codeRef] : ""
-                selectorPicker = SelectorPickerState(
-                    moduleID: module.id,
-                    moduleTypeID: module.typeID,
-                    codeRef: sel.codeRef,
-                    usesParameter: sel.usesParameter,
-                    infoFunc: sel.infoFunc,
-                    optionCount: sel.imageCount,
-                    modeName: modeName,
-                    // Kształt obwiedni (InfoFunc 136) rozwija się w listę ikon tak samo
-                    // jak fale w LfoC — cztery krzywe, a nie cztery nazwy („LogExp"…),
-                    // bo na zamkniętym ekranie też stoi rysunek, nie napis.
-                    showsWaveOptions: isWavePartSelector(moduleTypeID: module.typeID, selector: sel)
-                        || isPMDriverPartSelector(moduleTypeID: module.typeID, selector: sel)
-                        || sel.infoFunc == 136
-                        || isSmallFilterSlope
-                        || [38, 42, 64, 69, 91].contains(module.typeID),
-                    // Ten sam warunek co w drawBVPartSelectors: gdy tryb ma nazwę tekstową,
-                    // zamknięty ekran renderuje ją fontem LCD — lista musi wyglądać tak samo.
-                    showsLcdText: !isSmallFilterSlope
-                        && g2ModeLabel(modeName: modeName, value: 0) != nil,
-                    canvasRect: hitRect,
-                    selectedValue: max(0, min(cur, sel.imageCount - 1))
-                )
-                return
+                selectorPickerHoveredValue = nil
+                selectorPicker = partSelectorPicker(module: module, selector: sel, hitRect: hitRect)
+                return true
             }
         }
+        return false
     }
 
     @ViewBuilder
@@ -479,8 +464,7 @@ extension PatchCanvasView {
                                 height: picker.canvasRect.height * zoom)
         // Rozwinięte ekrany (ikony fal/schematów Logic, teksty LCD) stykają się bez
         // odstępu — tworzą jedną ciągłą listę pod ekranem, tak jak w oryginale Clavii.
-        let showsPanelButtons = !picker.panelOptions.isEmpty
-        let stacksUnderScreen = picker.showsWaveOptions || picker.showsLcdText || showsPanelButtons
+        let stacksUnderScreen = picker.showsWaveOptions || picker.showsLcdText
         // Jedna ramka dookoła CAŁEJ listy (nie per-wiersz) — inaczej styk dwóch
         // sąsiednich pozycji rysuje ich ramki jedna na drugiej, więc wychodzi grubsza
         // niż reszta obwodu. Promień dopasowany do stylu wiersza (LCD vs wave/Gate).
@@ -498,7 +482,7 @@ extension PatchCanvasView {
             : screenRect.width
         let menuWidth = if picker.showsWaveOptions {
             waveMenuWidth
-        } else if picker.showsLcdText || showsPanelButtons {
+        } else if picker.showsLcdText {
             screenRect.width
         } else {
             max(104, screenRect.width + 30)
@@ -534,41 +518,7 @@ extension PatchCanvasView {
                         }
                         selectorPicker = nil
                     } label: {
-                        if showsPanelButtons {
-                            // Wiersz to DOKŁADNIE ten sam przycisk co na panelu: ten sam
-                            // rozmiar, promień, obrys i wypukłość (`PanelFace.raised`),
-                            // ten sam font. Pozycje nieaktywne mają jeden odcień szarości
-                            // — wyróżniona jest tylko wartość ustawiona teraz.
-                            let isCurrent = value == picker.selectedValue
-                            let label = picker.panelOptions[value]
-                            let fill = isCurrent ? UIColor.buttonActive : UIColor.buttonInactive
-                            let textColor = isCurrent ? Color.white : Color(white: 0.20)
-                            Canvas { context, size in
-                                let optionRect = CGRect(origin: .zero, size: size)
-                                if picker.panelPowerSized {
-                                    let margin = UIMetrics.socketOuterMargin * zoom
-                                    drawPowerSizedLabelButton(
-                                        context,
-                                        in: optionRect.insetBy(dx: margin, dy: margin),
-                                        label: label, fill: fill, textColor: textColor, scale: zoom
-                                    )
-                                    return
-                                }
-                                PanelFace.raised(
-                                    context, optionRect.insetBy(dx: 0.2 * zoom, dy: 0.2 * zoom),
-                                    cornerRadius: UIMetrics.buttonFlatCornerRadius * zoom,
-                                    fill: fill, lineWidth: 0.4 * zoom, shaded: panelShading
-                                )
-                                context.draw(
-                                    Text(label)
-                                        .font(.system(size: UIFont.buttonLabel * zoom, weight: .bold))
-                                        .foregroundColor(textColor),
-                                    at: CGPoint(x: size.width / 2, y: size.height / 2),
-                                    anchor: .center
-                                )
-                            }
-                            .frame(width: menuWidth, height: rowHeight)
-                        } else if picker.showsWaveOptions {
+                        if picker.showsWaveOptions {
                             // Najazd zmienia WYŁĄCZNIE kolor rysunku (jaśniejsza zieleń),
                             // nigdy grubość linii — pogrubianie zmieniało proporcje symbolu
                             // i wiersz pod kursorem wyglądał jak inny widżet.
@@ -578,7 +528,7 @@ extension PatchCanvasView {
                             let isCurrent = selectorPickerHoveredValue.map { $0 == value }
                                 ?? (value == picker.selectedValue)
                             let isPMDriver = moduleDefinition(picker.moduleTypeID)?.shortName == "Driver"
-                            let lineColor = isCurrent ? UIColor.lcdText : UIColor.lcdTextDim
+                            let lineColor = isCurrent ? theme.lcdText : theme.lcdTextDim
                             let accentColor = UIColor.pmDriverAccent.opacity(isCurrent ? 1.0 : 0.48)
                             Canvas { context, size in
                                 let optionRect = CGRect(origin: .zero, size: size)
@@ -588,7 +538,7 @@ extension PatchCanvasView {
                                 context.fill(Path(roundedRect: optionRect, cornerRadius: zoom),
                                              with: .color(isLogicDiagram
                                                  ? logicSelectorBackgroundColor(moduleTypeID: picker.moduleTypeID)
-                                                 : UIColor.lcdBackground))
+                                                 : theme.lcdBackground))
                                 // Separator między pozycjami — rysowany TYLKO od góry każdej
                                 // pozycji poza pierwszą (nie od dołu), żeby granica między
                                 // dwoma wierszami nie była rysowana dwa razy (co dawałoby
@@ -635,9 +585,6 @@ extension PatchCanvasView {
                                 }
                             }
                             .frame(width: menuWidth, height: rowHeight)
-                            .onHover { hovering in
-                                selectorPickerHoveredValue = hovering ? value : nil
-                            }
                         } else if picker.showsLcdText {
                             // Kopia zamkniętego ekranu: to samo tło, ramka i font DSEG.
                             // Domyślnie świeci wybrana pozycja; najechanie kursorem na
@@ -657,7 +604,7 @@ extension PatchCanvasView {
                                 // Zaokrąglenie na wszystkich rogach każdej pozycji (subtelna
                                 // przerwa w tle na styku dwóch pozycji).
                                 context.fill(Path(roundedRect: optionRect, cornerRadius: corner),
-                                             with: .color(UIColor.lcdBackground))
+                                             with: .color(theme.lcdBackground))
                                 // Separator między pozycjami — tylko od góry (poza pierwszą),
                                 // żeby granica między dwoma wierszami nie rysowała się dwa
                                 // razy (grubiej niż reszta ramki z overlayu selectorPickerView).
@@ -669,12 +616,9 @@ extension PatchCanvasView {
                                 }
                                 drawLcdText(context, text: label, box: optionRect,
                                             fontSize: fontSize,
-                                            color: isCurrent ? UIColor.lcdText : UIColor.lcdTextDim)
+                                            color: isCurrent ? theme.lcdText : theme.lcdTextDim)
                             }
                             .frame(width: menuWidth, height: rowHeight)
-                            .onHover { hovering in
-                                selectorPickerHoveredValue = hovering ? value : nil
-                            }
                         } else {
                             HStack(spacing: 6) {
                                 Text(selectorPickerLabel(picker, value: value))
@@ -693,9 +637,13 @@ extension PatchCanvasView {
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(picker.panelTooltips.indices.contains(value)
-                        ? picker.panelTooltips[value]
-                        : selectorPickerLabel(picker, value: value))
+                    .onHover { hovering in
+                        if hovering {
+                            selectorPickerHoveredValue = value
+                        } else if selectorPickerHoveredValue == value {
+                            selectorPickerHoveredValue = nil
+                        }
+                    }
                 }
             }
             .padding(stacksUnderScreen ? 0 : 4)
@@ -703,11 +651,7 @@ extension PatchCanvasView {
         .frame(width: menuWidth, height: menuHeight)
         .background(stacksUnderScreen ? Color.clear : Color(white: 0.16).opacity(0.96))
         .overlay {
-            if showsPanelButtons {
-                // Każdy wiersz niesie własny obrys przycisku — wspólna ramka dookoła
-                // listy dokładałaby drugą linię wzdłuż jej krawędzi.
-                EmptyView()
-            } else if stacksUnderScreen {
+            if stacksUnderScreen {
                 RoundedRectangle(cornerRadius: outerBorderRadius)
                     .stroke(Color.white.opacity(0.85), lineWidth: outerBorderWidth)
             } else {
@@ -721,16 +665,69 @@ extension PatchCanvasView {
             selectorPicker = nil
             return .handled
         }
+
+        // Dymek pozycji pod kursorem — ten sam wygląd i to samo miejsce (prawy dolny
+        // róg elementu) co dymek kontrolki na kanwie. Dymek kanwy jest w tym czasie
+        // wyłączony, bo pokazywałby moduł leżący POD listą.
+        if let value = selectorPickerHoveredValue, value < picker.optionCount {
+            let rowBottom = y + (stacksUnderScreen ? 0 : 4)
+                + CGFloat(value + 1) * rowHeight + CGFloat(value) * rowSpacing
+            Text(selectorPickerLabel(picker, value: value))
+                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 3).fill(Color.black.opacity(0.80)))
+                .fixedSize()
+                .offset(x: x + menuWidth + 2, y: rowBottom)
+                .allowsHitTesting(false)
+        }
+    }
+
+    /// Lista rozwijana pod ekranem — ta sama dla lewego kliku i dla nazw wartości
+    /// w menu prawego klawisza.
+    private func partSelectorPicker(module: G2Module, selector sel: BVPartSelector,
+                                    hitRect: CGRect) -> SelectorPickerState
+    {
+        let isSmallFilterSlope = isSmallFilterSlopeSelector(moduleTypeID: module.typeID, selector: sel)
+        let cur: Int = sel.usesParameter
+            ? (sel.codeRef < module.parameters.count ? module.parameters[sel.codeRef] : 0)
+            : (sel.codeRef < module.modes.count ? module.modes[sel.codeRef] : 0)
+        let modeNames = moduleDefinition(module.typeID)?.modeNames ?? []
+        let modeName = sel.codeRef < modeNames.count ? modeNames[sel.codeRef] : ""
+        return SelectorPickerState(
+            moduleID: module.id,
+            moduleTypeID: module.typeID,
+            codeRef: sel.codeRef,
+            usesParameter: sel.usesParameter,
+            infoFunc: sel.infoFunc,
+            optionCount: sel.imageCount,
+            modeName: modeName,
+            // Kształt obwiedni (InfoFunc 136) rozwija się w listę ikon tak samo
+            // jak fale w LfoC — cztery krzywe, a nie cztery nazwy („LogExp"…),
+            // bo na zamkniętym ekranie też stoi rysunek, nie napis.
+            showsWaveOptions: isWavePartSelector(moduleTypeID: module.typeID, selector: sel)
+                || isPMDriverPartSelector(moduleTypeID: module.typeID, selector: sel)
+                || sel.infoFunc == 136
+                || isSmallFilterSlope
+                || [38, 42, 64, 69, 91].contains(module.typeID),
+            // Ten sam warunek co w drawBVPartSelectors: gdy tryb ma nazwę tekstową,
+            // zamknięty ekran renderuje ją fontem LCD — lista musi wyglądać tak samo.
+            showsLcdText: !isSmallFilterSlope
+                && g2ModeLabel(modeName: modeName, value: 0) != nil,
+            canvasRect: hitRect,
+            selectedValue: max(0, min(cur, sel.imageCount - 1))
+        )
     }
 
     private func selectorPickerLabel(_ picker: SelectorPickerState, value: Int) -> String {
-        if !picker.panelOptions.isEmpty {
-            return picker.panelOptions[min(value, picker.panelOptions.count - 1)]
-        }
-        if picker.showsWaveOptions {
-            return waveSelectorLabel(moduleTypeID: picker.moduleTypeID,
-                                     value: value,
-                                     optionCount: picker.optionCount)
+        // Nazwy własne przed ogólną listą fal: ekrany rysowane ikonami (kształt
+        // obwiedni, tryby bramek, Delay, FlipFlop) trafiały wcześniej do
+        // `waveSelectorLabel` i wychodziło „Wave 1…" w dymkach i w menu.
+        if picker.infoFunc == 136 {
+            // G2 binary: 0=LogExp, 1=LinExp, 2=ExpExp, 3=LinLin (jak dymek)
+            let labels = ["LogExp", "LinExp", "ExpExp", "LinLin"]
+            return labels[min(max(value, 0), labels.count - 1)]
         }
         if let label = g2ModeLabel(modeName: picker.modeName, value: value) {
             return label
@@ -741,6 +738,11 @@ extension PatchCanvasView {
         }
         if picker.moduleTypeID == 91 {
             return value == 0 ? "D" : "SR"
+        }
+        if picker.showsWaveOptions {
+            return waveSelectorLabel(moduleTypeID: picker.moduleTypeID,
+                                     value: value,
+                                     optionCount: picker.optionCount)
         }
         if picker.optionCount == 8, picker.infoFunc == 0 {
             let labels = ["Sine", "Triangle", "Saw Up", "Saw Down", "Square", "Pulse", "S&H", "S&G"]
@@ -916,7 +918,9 @@ extension PatchCanvasView {
         // Dymek po strzałkach ma pierwszeństwo przed tym spod kursora — mysz może stać
         // nad zupełnie inną gałką niż ta z focusem. Przy otwartym polu wpisywania
         // dymka nie ma: pole samo pokazuje wartość, a dymek by na nie nachodził.
-        if valueEntry == nil, let hit = keyHint ?? hoverHit {
+        // Przy rozwiniętej liście wartości dymek kanwy milknie: kursor stoi nad listą,
+        // a trafienie liczy się z modułu pod nią. Lista ma własny dymek.
+        if valueEntry == nil, selectorPicker == nil, let hit = keyHint ?? hoverHit {
             let module = modules.first(where: { $0.id == hit.moduleID })
             let curVal: Int = if hit.usesModes {
                 (module?.modes.indices.contains(hit.paramIndex) == true) ? module!.modes[hit.paramIndex] : 0

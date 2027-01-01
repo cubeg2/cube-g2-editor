@@ -226,6 +226,59 @@ final class VariationTests: XCTestCase {
         XCTAssertEqual(state.patch.voiceModules[0].parameterVariations[1], [10])
     }
 
+    // MARK: - Copy to Variation (a knob or a module)
+
+    func testCopyToOneVariationLeavesTheOthersAloneAndUndoes() {
+        var patch = makePatch()
+        patch.setActiveVariation(2)
+        let state = makeState(patch)
+        var sent: [(variation: Int, value: Int)] = []
+        state.onLiveParameterChange = { _, _, _, _, value, variation in sent.append((variation, value)) }
+
+        undoStep(on: state) { state.copyParameters([(1, 0)], area: .voice, toVariations: [5]) }
+
+        XCTAssertEqual(state.patch.voiceModules[0].parameterVariations.map { $0[0] },
+                       [0, 10, 20, 30, 40, 20, 60, 70, 80])
+        XCTAssertEqual(state.patch.voiceModules[0].parameters, [20], "what is heard does not change")
+        XCTAssertEqual(state.patch.fxModules[0].parameterVariations[5], [50], "other modules stay")
+        XCTAssertEqual(sent.map(\.variation), [5])
+        XCTAssertEqual(sent.map(\.value), [20])
+        XCTAssertFalse(state.isParameterVariationLocked(slot: 0, moduleID: 1, paramIndex: 0, area: .voice))
+        XCTAssertEqual(state.undoManager.undoActionName, "Copy to Variation")
+
+        state.undoManager.undo()
+        XCTAssertEqual(state.patch.voiceModules[0].parameterVariations[5], [50])
+        XCTAssertEqual(sent.last?.value, 50, "the G2 gets the old value back")
+        state.undoManager.redo()
+        XCTAssertEqual(state.patch.voiceModules[0].parameterVariations[5], [20])
+    }
+
+    /// A module = all its parameters; „All Variations" leaves Init alone, one ⌘Z for everything.
+    func testCopyingSeveralParametersToAllVariationsIsOneUndoStep() {
+        var patch = makePatch()
+        patch.voiceModules[0].parameterVariations = (0 ... 8).map { [$0 * 10, $0] }
+        patch.setActiveVariation(3)
+        let before = patch.voiceModules[0].parameterVariations
+        let state = makeState(patch)
+
+        undoStep(on: state) {
+            state.copyParameters([(1, 0), (1, 1)], area: .voice, toVariations: Set(0 ... 7))
+        }
+        XCTAssertEqual(state.patch.voiceModules[0].parameterVariations,
+                       Array(repeating: [30, 3], count: 8) + [[80, 8]])
+        state.undoManager.undo()
+        XCTAssertEqual(state.patch.voiceModules[0].parameterVariations, before)
+        XCTAssertFalse(state.undoManager.canUndo)
+    }
+
+    /// Nothing to change (its own variation, a locked knob) = no undo step and nothing sent.
+    func testCopyThatChangesNothingLeavesNoTrace() {
+        let state = makeState(makePatch())
+        state.onLiveParameterChange = { _, _, _, _, _, _ in XCTFail("nothing to send") }
+        state.copyParameters([(1, 0), (99, 0), (1, 7)], area: .voice, toVariations: [0])
+        XCTAssertFalse(state.undoManager.canUndo)
+    }
+
     // MARK: - Lock Across Variations (forum, wątek 8995)
 
     /// Założenie blokady przepisuje wartość z grającej wariacji do pozostałych siedmiu

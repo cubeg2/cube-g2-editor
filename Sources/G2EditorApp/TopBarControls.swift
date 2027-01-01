@@ -98,9 +98,14 @@ struct TopBarButton: View {
     var isOn: Bool = false
     var tint: Color = .accentColor
     var isEnabled: Bool = true
+    /// Drawn as one that cannot be used now, but it takes clicks (`ExplainedButton`).
+    var isDimmed = false
     /// Wymuszona szerokość — dla przycisków, które zmieniają napis („Hide" ⇄ „Show").
     /// Bez niej pasek przeskakiwał w bok przy każdym kliknięciu.
     var fixedWidth: CGFloat?
+    /// Rozciąga się do szerokości, którą dostanie — dwa złożone w pionie (`TopBarFoldingGroup`)
+    /// mają być równe. W rzędzie szerokość zostaje własna.
+    var fillsWidth = false
     /// Stały kolorowy obrys przycisku nieświecącego (np. czerwony „Clear"); `nil` = zwykła ramka.
     var outline: Color?
     /// Colour of the symbol alone while the button is off (orange for the random tools, red for Clear).
@@ -135,24 +140,35 @@ struct TopBarButton: View {
     // w pasku zostawał ślad, o którym nie było wiadomo, że jest przyciskiem.
     // Teraz ramka trzyma pełną siłę, gaśnie tylko napis i wypełnienie.
 
+    /// The switches of the Sequence Editor: white on solid blue. Blue on pale blue was hard to read there, and green is
+    /// for what plays (user's choice, 2027-01-01).
+    private var isSolid: Bool {
+        isOn && tint == SeqColor.blue
+    }
+
+    private var isLit: Bool {
+        isEnabled && !isDimmed
+    }
+
     private var labelColor: Color {
-        guard isEnabled else { return .secondary }
-        return isOn ? tint : .primary
+        // A disabled button is dimmed once more by SwiftUI; a dimmed one has to look the same.
+        guard isLit else { return isDimmed ? .secondary.opacity(0.5) : .secondary }
+        return isSolid ? .white : isOn ? tint : .primary
     }
 
     private var symbolColor: Color {
-        guard isEnabled, !isOn, let iconTint else { return labelColor }
+        guard isLit, !isOn, let iconTint else { return labelColor }
         return iconTint
     }
 
     private var fillColor: Color {
-        guard isEnabled else { return Color.primary.opacity(0.03) }
-        return isOn ? tint.opacity(0.18) : Color.primary.opacity(0.06)
+        guard isLit else { return Color.primary.opacity(0.03) }
+        return isSolid ? SeqColor.solid : isOn ? tint.opacity(0.18) : Color.primary.opacity(0.06)
     }
 
     private var borderColor: Color {
-        guard isEnabled else { return Color.primary.opacity(0.22) }
-        return isOn ? tint : (outline ?? Color.primary.opacity(0.25))
+        guard isLit else { return Color.primary.opacity(0.22) }
+        return isSolid ? SeqColor.solidBorder : isOn ? tint : (outline ?? Color.primary.opacity(0.25))
     }
 
     @ViewBuilder
@@ -183,7 +199,8 @@ struct TopBarButton: View {
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, TopBarMetrics.labelPadding)
-                .frame(minWidth: TopBarMetrics.controlSide, minHeight: TopBarMetrics.controlSide)
+                .frame(minWidth: TopBarMetrics.controlSide, maxWidth: fillsWidth ? .infinity : nil,
+                       minHeight: TopBarMetrics.controlSide)
                 .frame(width: fixedWidth)
         }
     }
@@ -385,6 +402,77 @@ private struct TopBarSeparatorKey: LayoutValueKey {
     static let defaultValue: Bool = false
 }
 
+/// Znacznik „tę grupę można zwęzić" — czyta go `TopBarFlowLayout`.
+private struct TopBarFoldsKey: LayoutValueKey {
+    static let defaultValue: Bool = false
+}
+
+extension View {
+    /// Grupa z `TopBarFoldingGroup` w środku. Znacznik wisi na widoku, który pas widzi jako
+    /// swój bezpośredni element — tak samo jak przy kresce sekcji.
+    func topBarFolds() -> some View {
+        layoutValue(key: TopBarFoldsKey.self, value: true)
+    }
+}
+
+/// Grupa, której dwa OSTATNIE przyciski przy braku miejsca stają jeden pod drugim
+/// („Init 1" nad „Init 2", „Init" nad „Edit all" — prośba użytkownika 2026-12-16).
+/// Nie ściska niczego: albo cały rząd, albo złożona para.
+struct TopBarFoldingGroup: Layout {
+    var spacing: CGFloat
+    /// Dwa przyciski po 24 pt i ta szczelina mieszczą się w wysokości gałki Vol,
+    /// więc złożenie nie podnosi pasa.
+    private let foldedGap: CGFloat = 2
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        guard folds(width: proposal.width, sizes: sizes) else {
+            return CGSize(width: rowWidth(sizes), height: sizes.map(\.height).max() ?? 0)
+        }
+        let pair = sizes.suffix(2)
+        let pairHeight = pair.reduce(foldedGap) { $0 + $1.height }
+        return CGSize(width: rowWidth(foldedColumns(sizes)),
+                      height: max(pairHeight, sizes.dropLast(2).map(\.height).max() ?? 0))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache _: inout ())
+    {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let folded = folds(width: proposal.width, sizes: sizes)
+        var x = bounds.minX
+        for index in subviews.indices.dropLast(folded ? 2 : 0) {
+            subviews[index].place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading,
+                                  proposal: ProposedViewSize(sizes[index]))
+            x += sizes[index].width + spacing
+        }
+        guard folded, let column = foldedColumns(sizes).last else { return }
+        var y = bounds.midY - column.height / 2
+        for index in subviews.indices.suffix(2) {
+            subviews[index].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
+                                  proposal: ProposedViewSize(width: column.width, height: sizes[index].height))
+            y += sizes[index].height + foldedGap
+        }
+    }
+
+    private func folds(width: CGFloat?, sizes: [CGSize]) -> Bool {
+        guard let width, sizes.count >= 2 else { return false }
+        // Pół punktu zapasu na zaokrąglenia do pikseli.
+        return width < rowWidth(sizes) - 0.5
+    }
+
+    /// Rozmiary kolumn po złożeniu: ostatnia niesie dwa przyciski.
+    private func foldedColumns(_ sizes: [CGSize]) -> [CGSize] {
+        let pair = sizes.suffix(2)
+        return sizes.dropLast(2) + [CGSize(width: pair.map(\.width).max() ?? 0,
+                                           height: pair.reduce(foldedGap) { $0 + $1.height })]
+    }
+
+    private func rowWidth(_ sizes: [CGSize]) -> CGFloat {
+        sizes.reduce(0) { $0 + $1.width } + spacing * CGFloat(max(0, sizes.count - 1))
+    }
+}
+
 /// Kreska sekcji w pasie zawijanym. Funkcja, a nie osobny `View`, bo znacznik układu
 /// musi wisieć na widoku, który `TopBarFlowLayout` widzi jako swój bezpośredni element —
 /// schowany w `body` własnego typu byłby dla układu niewidoczny.
@@ -410,6 +498,9 @@ func topBarFlowDivider() -> some View {
 /// do zera albo wyjeżdżać poza krawędź okna. Tak właśnie znikały „Init 1"/„Init 2":
 /// `HStack` ściska najbardziej ustępliwe dziecko, a nie chowa całą grupę.
 ///
+/// Zanim cokolwiek spadnie niżej, składają się grupy oznaczone `topBarFolds()` — wszystkie
+/// naraz, żeby pas miał dwa wyglądy, a nie cztery.
+///
 /// Kreska sekcji należy do grupy PO NIEJ: wchodzą do rzędu razem albo wcale, a kreska,
 /// która wypadłaby na początku rzędu, zwija się do zera.
 struct TopBarFlowLayout: Layout {
@@ -427,8 +518,7 @@ struct TopBarFlowLayout: Layout {
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        let rows = rows(sizes: sizes, subviews: subviews, maxWidth: proposal.width ?? .infinity)
+        let (_, rows) = arrange(subviews: subviews, maxWidth: proposal.width ?? .infinity)
         let height = rows.reduce(0) { $0 + $1.height }
             + rowSpacing * CGFloat(max(0, rows.count - 1))
         return CGSize(width: proposal.width ?? (rows.map(\.width).max() ?? 0), height: height)
@@ -437,9 +527,7 @@ struct TopBarFlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
                        subviews: Subviews, cache _: inout ())
     {
-        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-        let rows = rows(sizes: sizes, subviews: subviews,
-                        maxWidth: proposal.width ?? bounds.width)
+        let (sizes, rows) = arrange(subviews: subviews, maxWidth: proposal.width ?? bounds.width)
         var y = bounds.minY
         for row in rows {
             for index in row.hidden {
@@ -456,6 +544,20 @@ struct TopBarFlowLayout: Layout {
             }
             y += row.height + rowSpacing
         }
+    }
+
+    private func arrange(subviews: Subviews, maxWidth: CGFloat) -> (sizes: [CGSize], rows: [Row]) {
+        let full = subviews.map { $0.sizeThatFits(.unspecified) }
+        let fullRows = rows(sizes: full, subviews: subviews, maxWidth: maxWidth)
+        guard fullRows.count > 1, subviews.contains(where: { $0[TopBarFoldsKey.self] }) else {
+            return (full, fullRows)
+        }
+        let folded = subviews.indices.map { index in
+            subviews[index][TopBarFoldsKey.self]
+                ? subviews[index].sizeThatFits(ProposedViewSize(width: 0, height: nil))
+                : full[index]
+        }
+        return (folded, rows(sizes: folded, subviews: subviews, maxWidth: maxWidth))
     }
 
     private func rows(sizes: [CGSize], subviews: Subviews, maxWidth: CGFloat) -> [Row] {

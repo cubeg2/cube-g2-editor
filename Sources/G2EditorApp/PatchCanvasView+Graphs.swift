@@ -155,7 +155,7 @@ extension PatchCanvasView {
                 let iconSize = min(gRect.width - 0.5, 5.5)
                 let iconX = gRect.minX + (gRect.width - iconSize) / 2
                 let iconRect = CGRect(x: iconX, y: gRect.minY - iconSize - 2.0, width: iconSize, height: iconSize)
-                drawMagnifierIcon(ctx, in: iconRect, color: Color(white: 0.15))
+                drawMagnifierIcon(ctx, in: iconRect, color: theme.magnifier)
             }
 
             // Graph:26 (note display) — przyciski oktaw pod ekranem
@@ -195,7 +195,7 @@ extension PatchCanvasView {
     /// Ekran wykresu (obwiednie, filtry, fale…) — wspólna obudowa wszystkich GraphFunc.
     private func drawGraphFrame(_ ctx: GraphicsContext, rect: CGRect) {
         PanelFace.recessed(ctx, rect, cornerRadius: UIMetrics.graphCornerRadius,
-                           fill: UIColor.graphBackground, border: UIColor.graphBorder, shaded: panelShading)
+                           fill: theme.graphBackground, border: theme.graphBorder, shaded: panelShading, theme: theme)
     }
 
     func drawGraph(_ ctx: GraphicsContext, graph: BVGraph, module: G2Module, rect: CGRect,
@@ -490,7 +490,7 @@ extension PatchCanvasView {
         var baseline = Path()
         baseline.move(to: CGPoint(x: rect.minX, y: rect.maxY))
         baseline.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-        ctx.stroke(baseline, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+        ctx.stroke(baseline, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
 
         // Indeks = pozycja 0...9 (lewo→prawo, krok co 1/9 szerokości — w oryginale
         // co 2 Gen1px poczynając od lewej krawędzi shrinkniętego prostokąta).
@@ -503,7 +503,7 @@ extension PatchCanvasView {
             var tick = Path()
             tick.move(to: CGPoint(x: x, y: rect.minY))
             tick.addLine(to: CGPoint(x: x, y: rect.maxY))
-            ctx.stroke(tick, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+            ctx.stroke(tick, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
         }
     }
 
@@ -513,7 +513,7 @@ extension PatchCanvasView {
         let displayRect = CGRect(x: rect.minX, y: rect.minY,
                                  width: max(1, rect.width - buttonWidth - gap), height: rect.height)
         PanelFace.recessed(ctx, displayRect, cornerRadius: UIMetrics.graphCornerRadius,
-                           fill: UIColor.lcdBackground, border: UIColor.graphBorder, shaded: panelShading)
+                           fill: theme.lcdBackground, border: theme.graphBorder, shaded: panelShading, theme: theme)
 
         let presetName = (drumSynthPresetIndex(for: params).map { DrumSynthPreset.data[$0].name } ?? "none")
             .replacingOccurrences(of: " ", with: "")
@@ -874,7 +874,7 @@ extension PatchCanvasView {
             drawing.modulation.map {
                 $0.map { DXRouterAtlas.displayModulationPoint($0, algorithm: algorithm + 1) }
             },
-            color: UIColor.graphLine
+            color: theme.graphLine
         )
 
         // Grot wyjścia jest jedynym wypełnionym elementem atlasu; pozycja zmienia się
@@ -889,15 +889,15 @@ extension PatchCanvasView {
         head.addLine(to: arrowTip)
         head.addLine(to: arrowRight)
         head.closeSubpath()
-        ctx.fill(head, with: .color(UIColor.graphLine))
+        ctx.fill(head, with: .color(theme.graphLine))
 
         for op in 1 ... 6 {
             let b = box(op)
-            ctx.fill(Path(roundedRect: b, cornerRadius: 0.5), with: .color(UIColor.graphBackground))
-            ctx.stroke(Path(roundedRect: b, cornerRadius: 0.5), with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+            ctx.fill(Path(roundedRect: b, cornerRadius: 0.5), with: .color(theme.graphBackground))
+            ctx.stroke(Path(roundedRect: b, cornerRadius: 0.5), with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
             ctx.draw(
                 Text("\(op)").font(.custom("MatrixSansScreen-Regular", size: boxH * 0.62))
-                    .foregroundColor(UIColor.lcdText),
+                    .foregroundColor(theme.lcdText),
                 at: CGPoint(x: b.midX, y: b.midY), anchor: .center
             )
         }
@@ -1024,7 +1024,7 @@ extension PatchCanvasView {
             if abs(a.midX - b.midX) < 0.5, srcBottom, dstTop, isTopRow(edge.from) {
                 path.move(to: CGPoint(x: a.midX, y: a.maxY))
                 path.addLine(to: CGPoint(x: b.midX, y: b.minY))
-                ctx.stroke(path, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+                ctx.stroke(path, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
                 continue
             }
             let start = CGPoint(x: a.midX, y: srcBottom ? a.maxY : a.minY)
@@ -1074,7 +1074,7 @@ extension PatchCanvasView {
             path.addLine(to: CGPoint(x: corridorX, y: dstLane))
             path.addLine(to: CGPoint(x: end.x, y: dstLane))
             path.addLine(to: end)
-            ctx.stroke(path, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+            ctx.stroke(path, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
         }
 
         // Carrier = operator który nie jest źródłem żadnej krawędzi → miksowany do "Main".
@@ -1088,7 +1088,7 @@ extension PatchCanvasView {
             if isTopRow { p.addLine(to: CGPoint(x: dropX, y: b.maxY)) }
             p.addLine(to: CGPoint(x: dropX, y: busY))
             p.addLine(to: CGPoint(x: arrowX, y: busY))
-            ctx.stroke(p, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+            ctx.stroke(p, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
         }
         // Strzałka wyjścia "Main" — stała pozycja (granica kolumn 0/1) niezależnie od tego,
         // które operatory są carrierami; grot to wypełniony trójkąt. 1:1 ze szkicem SVG.
@@ -1097,24 +1097,24 @@ extension PatchCanvasView {
         var arrow = Path()
         arrow.move(to: CGPoint(x: arrowX, y: busY))
         arrow.addLine(to: CGPoint(x: arrowX, y: arrowTipY - headSize))
-        ctx.stroke(arrow, with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+        ctx.stroke(arrow, with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
         var head = Path()
         head.move(to: CGPoint(x: arrowX - headSize, y: arrowTipY - headSize))
         head.addLine(to: CGPoint(x: arrowX, y: arrowTipY))
         head.addLine(to: CGPoint(x: arrowX + headSize, y: arrowTipY - headSize))
         head.closeSubpath()
-        ctx.fill(head, with: .color(UIColor.graphLine))
+        ctx.fill(head, with: .color(theme.graphLine))
 
         // Gniazda operatorów — rysowane NA liniach, żeby zakończenia wchodziły "pod" box.
         // Sam outline (bez żółtego wypełnienia) — tło takie jak reszta grafu, żeby linie
         // pod spodem nie prześwitywały na styku z krawędzią.
         for op in 1 ... 6 {
             let b = box(op)
-            ctx.fill(Path(roundedRect: b, cornerRadius: 0.5), with: .color(UIColor.graphBackground))
-            ctx.stroke(Path(roundedRect: b, cornerRadius: 0.5), with: .color(UIColor.graphLine), lineWidth: UIMetrics.graphLineWidth)
+            ctx.fill(Path(roundedRect: b, cornerRadius: 0.5), with: .color(theme.graphBackground))
+            ctx.stroke(Path(roundedRect: b, cornerRadius: 0.5), with: .color(theme.graphLine), lineWidth: UIMetrics.graphLineWidth)
             ctx.draw(
                 Text("\(op)").font(.custom("MatrixSansScreen-Regular", size: boxH * 0.62))
-                    .foregroundColor(UIColor.lcdText),
+                    .foregroundColor(theme.lcdText),
                 at: CGPoint(x: b.midX, y: b.midY), anchor: .center
             )
         }
@@ -1138,7 +1138,7 @@ extension PatchCanvasView {
         // wchodzące od lewej krawędzi paska. Wcześniej pasek miał ciemne tło
         // i wszystkie klawisze rysowane osobno, przez co czytał się jako szara siatka.
         let blackKeys: Set = [1, 3, 6, 8, 10]
-        let boardColor = Color(white: 0.94)
+        let boardColor = theme.keyboardWhite
         let blackKey = Color(white: 0.12)
         let sepColor = Color(white: 0.55)
         let blackW = rect.width * 0.62
@@ -1185,8 +1185,8 @@ extension PatchCanvasView {
         // nieodróżnialna od dekoracji.
         let button = rect.insetBy(dx: -0.6, dy: -0.6)
         PanelFace.raised(ctx, button, cornerRadius: UIMetrics.buttonCornerRadius,
-                         fill: UIColor.buttonActive, shaded: panelShading)
-        let color = Color.white
+                         fill: theme.buttonActive, shaded: panelShading, theme: theme)
+        let color = theme.buttonText
 
         // Mniejsze kółko i dłuższy uchwyt — przy proporcjach 1:1 ikona czytała się
         // jak litera „Q".
@@ -1256,9 +1256,10 @@ extension PatchCanvasView {
     }
 
     private func strokeGraphPath(_ ctx: GraphicsContext, _ path: Path,
-                                 color: Color = UIColor.graphLine,
+                                 color: Color? = nil,
                                  lineWidth: CGFloat = UIMetrics.graphLineWidth)
     {
+        let color = color ?? theme.graphLine
         ctx.stroke(path, with: .color(color),
                    style: StrokeStyle(lineWidth: lineWidth, lineJoin: .round))
     }
@@ -1273,7 +1274,7 @@ extension PatchCanvasView {
         fill.addLine(to: CGPoint(x: last.x, y: rect.maxY))
         fill.addLine(to: CGPoint(x: first.x, y: rect.maxY))
         fill.closeSubpath()
-        ctx.fill(fill, with: .color(UIColor.graphLine.opacity(0.30)))
+        ctx.fill(fill, with: .color(theme.filterFill ?? theme.graphLine.opacity(0.30)))
     }
 
     /// Obrysowuje ścieżkę, a potem DOKŁADA po jej odcinkach poziomych cienką (pół
@@ -1395,8 +1396,8 @@ extension PatchCanvasView {
         var fill = path
         fill.addLine(to: CGPoint(x: leftX, y: baselineY))
         fill.closeSubpath()
-        ctx.fill(fill, with: .color(UIColor.graphLine.opacity(0.20)))
-        strokeGraphPath(ctx, path)
+        ctx.fill(fill, with: .color(theme.filterFill ?? theme.graphLine.opacity(0.20)))
+        strokeGraphPath(ctx, path, color: theme.filterLine)
 
         var baseline = Path()
         baseline.move(to: CGPoint(x: rect.minX, y: baselineY))
@@ -1519,7 +1520,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xR, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1573,7 +1574,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xEnd, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1623,7 +1624,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xEnd, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1658,7 +1659,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xEnd, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1760,7 +1761,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xR, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1832,7 +1833,7 @@ extension PatchCanvasView {
         fillPath.addLine(to: CGPoint(x: xR, y: yFill))
         fillPath.addLine(to: CGPoint(x: x0, y: yFill))
         fillPath.closeSubpath()
-        ctx.fill(fillPath, with: .color(UIColor.graphLine.opacity(0.20)))
+        ctx.fill(fillPath, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
 
         strokeGraphPath(ctx, path)
 
@@ -1958,7 +1959,7 @@ extension PatchCanvasView {
 
         var clippedCtx = ctx
         clippedCtx.clip(to: Path(rect))
-        clippedCtx.fill(fill, with: .color(UIColor.graphLine.opacity(0.20)))
+        clippedCtx.fill(fill, with: .color(theme.envelopeFill ?? theme.graphLine.opacity(0.20)))
         strokeGraphPath(clippedCtx, path)
 
         var baseline = Path()
@@ -2112,7 +2113,7 @@ extension PatchCanvasView {
         baseline.move(to: CGPoint(x: rect.minX, y: baselineY))
         baseline.addLine(to: CGPoint(x: rect.maxX, y: baselineY))
         clipped.stroke(baseline, with: .color(UIColor.graphBaseline.opacity(0.85)), lineWidth: 0.5)
-        strokeGraphPath(clipped, response)
+        strokeGraphPath(clipped, response, color: theme.filterLine)
 
         let labelBox = CGRect(x: rect.minX + rect.width * 0.63,
                               y: rect.minY,
@@ -2120,7 +2121,7 @@ extension PatchCanvasView {
                               height: max(1, baselineY - rect.minY))
         let slopeFontSize = UIFont.lcdDisplay(boxHeight: labelBox.height) * (5.0 / 3.0)
         drawLcdText(clipped, text: String(slopeValue), box: labelBox,
-                    fontSize: slopeFontSize, centered: true)
+                    fontSize: slopeFontSize, color: theme.filterText, centered: true)
     }
 
     /// GraphFunc 20/21/40 — odwzorowanie Filter Graph ABC (Draw)() z oryginalnego
@@ -2191,7 +2192,7 @@ extension PatchCanvasView {
         let last = point(shape.segments.last?.end ?? shape.lineTo ?? shape.start)
 
         fillUnderGraph(clipped, path: path, first: first, last: last, rect: rect)
-        strokeGraphPath(clipped, path)
+        strokeGraphPath(clipped, path, color: theme.filterLine)
 
         // Oryginał wypisuje nachylenie przy prawej krawędzi, na wysokości 7.
         // Rozmiar bierzemy ze stałej wysokości w jednostkach źródłowych — tej
@@ -2207,7 +2208,7 @@ extension PatchCanvasView {
                               width: rect.width * 0.32,
                               height: max(1, baselineY - rect.minY))
         drawLcdText(clipped, text: String(slope), box: labelBox,
-                    fontSize: slopeFontSize, centered: true)
+                    fontSize: slopeFontSize, color: theme.filterText, centered: true)
     }
 
     /// GraphFunc 13/35 — odwzorowanie Feedback Flt (Draw)() z oryginalnego edytora.
@@ -2352,7 +2353,7 @@ extension PatchCanvasView {
         )
 
         fillUnderGraph(clipped, path: path, first: firstPoint, last: lastPoint, rect: rect)
-        strokeGraphPath(clipped, path)
+        strokeGraphPath(clipped, path, color: theme.filterLine)
     }
 
     // MARK: - Vocoder
@@ -2364,8 +2365,8 @@ extension PatchCanvasView {
         let sourceScale = PatchLayout.bverhuePixelScale
         let inner = rect.insetBy(dx: sourceScale, dy: sourceScale)
 
-        PanelFace.recessed(ctx, Path(rect), fill: UIColor.graphBackground,
-                           border: UIColor.graphBorder, shaded: panelShading)
+        PanelFace.recessed(ctx, Path(rect), fill: theme.graphBackground,
+                           border: theme.graphBorder, shaded: panelShading, theme: theme)
 
         var clipped = ctx
         clipped.clip(to: Path(inner))
@@ -2386,7 +2387,7 @@ extension PatchCanvasView {
         }
         clipped.stroke(
             bands,
-            with: .color(UIColor.graphLine),
+            with: .color(theme.graphLine),
             style: StrokeStyle(lineWidth: UIMetrics.graphLineWidth, lineCap: .butt)
         )
     }
@@ -2403,13 +2404,13 @@ extension PatchCanvasView {
             let buttonRect = buttonRects[index]
             let isSelected = selectedPreset == index
             let path = Path(roundedRect: buttonRect, cornerRadius: UIMetrics.buttonFlatCornerRadius)
-            PanelFace.raised(ctx, path, fill: isSelected ? UIColor.buttonTextOn : UIColor.buttonNeutral,
-                             shaded: panelShading)
+            PanelFace.raised(ctx, path, fill: isSelected ? theme.buttonActive : theme.buttonNeutral,
+                             shaded: panelShading, theme: theme)
             ctx.draw(
                 Text(label)
                     .font(.system(size: UIFont.buttonLabel, weight: .bold))
                     .fontWidth(.condensed)
-                    .foregroundColor(isSelected ? .white : Color(white: 0.25)),
+                    .foregroundColor(isSelected ? theme.buttonText : theme.dimText(Color(white: 0.25))),
                 at: CGPoint(x: buttonRect.midX, y: buttonRect.midY),
                 anchor: .center
             )
@@ -2463,7 +2464,7 @@ extension PatchCanvasView {
         // Kropka na punkcie przegięcia (breakpoint)
         let dotR: CGFloat = 0.9
         ctx.fill(Path(ellipseIn: CGRect(x: xk - dotR, y: yk - dotR, width: dotR * 2, height: dotR * 2)),
-                 with: .color(UIColor.graphLine))
+                 with: .color(theme.graphLine))
     }
 
     // MARK: - Ekrany korektorów (port Eq*Graph)
@@ -2508,7 +2509,7 @@ extension PatchCanvasView {
         }
 
         fillUnderGraph(clipped, path: path, first: first, last: point(shape.end), rect: rect)
-        strokeGraphPath(clipped, path)
+        strokeGraphPath(clipped, path, color: theme.filterLine)
     }
 
     /// GraphFunc 36 — port Eq Hi Lo Graph (Draw)(). Zależnościami są wyłącznie
@@ -2631,9 +2632,10 @@ extension PatchCanvasView {
                              phase: Int,
                              outputType: Int,
                              rect: CGRect,
-                             color: Color = UIColor.graphLine,
+                             color: Color? = nil,
                              lineWidth: CGFloat = UIMetrics.graphLineWidth)
     {
+        let color = color ?? theme.graphLine
         let phaseOffset = CGFloat(min(max(phase, 0), 127)) / 128.0
         let inverted = outputType % 2 == 1
         let amplitudeSign: CGFloat = inverted ? -1 : 1
@@ -2709,9 +2711,10 @@ extension PatchCanvasView {
                                       phase: Int,
                                       outputType: Int,
                                       rect: CGRect,
-                                      color: Color = UIColor.graphLine,
+                                      color: Color? = nil,
                                       lineWidth: CGFloat = UIMetrics.graphLineWidth)
     {
+        let color = color ?? theme.graphLine
         let s = Double(min(max(shape, 0), 127)) / 128.0
         let phaseFrac = Double(min(max(phase, 0), 127)) / 128.0
         let inverted = outputType % 2 == 1
@@ -2801,9 +2804,10 @@ extension PatchCanvasView {
                                      shape: Int,
                                      isShapeB: Bool,
                                      rect: CGRect,
-                                     color: Color = UIColor.graphLine,
+                                     color: Color? = nil,
                                      lineWidth: CGFloat = UIMetrics.graphLineWidth)
     {
+        let color = color ?? theme.graphLine
         switch waveIndex {
         case 0: claviaDualSine(ctx, phase: 0.25, shape: shape, rect: rect, color: color, lineWidth: lineWidth)
         case 1: claviaDualSine(ctx, phase: 0.0, shape: shape, rect: rect, color: color, lineWidth: lineWidth)
@@ -2874,8 +2878,9 @@ extension PatchCanvasView {
     /// krawędzią, dlatego bez tego przycięcia fala wychodziłaby na panel.
     private func strokeClaviaWave(
         _ ctx: GraphicsContext, _ plot: ClaviaWavePlot, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         // Prymitywy zostawiają tylko ~1 jednostkę Gen1px marginesu (mimikra oryginalnej,
         // dokładnie jednopikselowej linii) — przy grubszym, skalowalnym obrysie (zwłaszcza
         // powiększonym `hoverScale` na liście rozwijanej) zaokrąglona końcówka linii wychodziła
@@ -2894,8 +2899,9 @@ extension PatchCanvasView {
     /// `phase`: 0.25 dla pierwszej fali selektora, 0.0 dla drugiej.
     private func claviaDualSine(
         _ ctx: GraphicsContext, phase: CGFloat, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let span = w - 2
@@ -2936,8 +2942,9 @@ extension PatchCanvasView {
     /// ćwiartka wysokości, bo przy a→1 wartości uciekają i są obcinane do ramki.
     private func claviaDsf(
         _ ctx: GraphicsContext, harmonic: Int, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let period = w - 2
@@ -2964,8 +2971,9 @@ extension PatchCanvasView {
     /// zbiegają się do krawędzi i fala staje się opadającą piłą.
     private func claviaTweekTri(
         _ ctx: GraphicsContext, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let span = w - 2
@@ -2991,8 +2999,9 @@ extension PatchCanvasView {
     /// zwykły prostokąt 50%, Shape=127 wąską iglicę na linii zera.
     private func claviaPulse(
         _ ctx: GraphicsContext, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let span = w - 2
@@ -3019,8 +3028,9 @@ extension PatchCanvasView {
     /// `DrawSquare` — prostokąt o wypełnieniu span·(1 + Shape/128)/2.
     private func claviaSquare(
         _ ctx: GraphicsContext, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let span = w - 2
@@ -3045,8 +3055,9 @@ extension PatchCanvasView {
     /// Shape przesuwa fazę drugiej względem pierwszej.
     private func claviaDoubleSaw(
         _ ctx: GraphicsContext, shape: Int, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let w = plot.w, h = plot.h
         let right = w - 2
@@ -3088,8 +3099,9 @@ extension PatchCanvasView {
     /// `DrawBlank` — pozioma linia na wysokości zera dla nieznanego kształtu.
     private func claviaBlank(
         _ ctx: GraphicsContext, rect: CGRect,
-        color: Color = UIColor.graphLine, lineWidth: CGFloat = UIMetrics.graphLineWidth
+        color: Color? = nil, lineWidth: CGFloat = UIMetrics.graphLineWidth
     ) {
+        let color = color ?? theme.graphLine
         var plot = ClaviaWavePlot(rect: rect)
         let midY = plot.h * 0.5 - 1
         plot.move(1, midY)
@@ -3148,10 +3160,11 @@ extension PatchCanvasView {
     private func drawSampledOscWave(_ ctx: GraphicsContext,
                                     rect: CGRect,
                                     amplitudeFraction: CGFloat = 0.42,
-                                    color: Color = UIColor.graphLine,
+                                    color: Color? = nil,
                                     lineWidth: CGFloat = UIMetrics.graphLineWidth,
                                     sample: (CGFloat) -> CGFloat)
     {
+        let color = color ?? theme.graphLine
         // Gęstość próbek nie zależy od rozmiaru ekranu na panelu, tylko od tego, jak
         // gładko ma wyglądać krzywa po powiększeniu canvasu — stąd stała, wysoka
         // wartość zamiast „jedna próbka na piksel panelu" jak w oryginale.
@@ -3292,13 +3305,17 @@ extension PatchCanvasView {
         guard pitch > 0 else { return }
 
         // Krok próbkowania mniejszy od połowy komórki — przy rzadszym linia się rwie.
-        var cells = Set<Cell>()
+        // Rysowane w kolejności od `p0`: kwadraciki stykają się krawędziami, więc losowa kolejność
+        // ze zbioru dawała przy każdym uruchomieniu odrobinę inny obraz.
+        var cells: [Cell] = []
+        var seen = Set<Cell>()
         let steps = max(24, Int((abs(p1.x - p0.x) + abs(p1.y - p0.y)) / (pitch / 2)))
         for i in 0 ... steps {
             let t = CGFloat(i) / CGFloat(steps)
             let p = CGPoint(x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t)
-            cells.insert(Cell(col: Int(((p.x - rect.midX) / pitch).rounded()),
-                              row: Int(((p.y - rect.midY) / pitch).rounded())))
+            let cell = Cell(col: Int(((p.x - rect.midX) / pitch).rounded()),
+                            row: Int(((p.y - rect.midY) / pitch).rounded()))
+            if seen.insert(cell).inserted { cells.append(cell) }
         }
 
         ctx.drawLayer { layer in
@@ -3581,7 +3598,7 @@ extension PatchCanvasView {
         let cx = rect.midX
         let cy = rect.midY + rect.height * 0.08 // lekko w dół żeby zmieścić linię
         let r = min(rect.width, rect.height) * 0.30
-        let color: Color = isOn ? UIColor.powerIconOn : UIColor.powerIconOff
+        let color: Color = isOn ? theme.powerIconOn : theme.powerIconOff
         let lw: CGFloat = 0.65
 
         // Okrąg z luką na górze (od -50° do 230°)
@@ -4266,8 +4283,8 @@ extension PatchCanvasView {
             // tej samej, w której `LiveIndicatorLayer` zapala je na żywo.
             for bar in LedGeometry.compressorMeterBars(ui: ui, rect: rect) {
                 PanelFace.recessed(ctx, bar, cornerRadius: 0.4,
-                                   fill: UIColor.compressorSegmentOff,
-                                   border: .black.opacity(0.55), lineWidth: 0.35, shaded: panelShading)
+                                   fill: theme.compressorSegmentOff,
+                                   border: .black.opacity(0.55), lineWidth: 0.35, shaded: panelShading, theme: theme)
             }
             return
         }
@@ -4277,7 +4294,7 @@ extension PatchCanvasView {
         // Geometria (i tylko ona) jest wspólna dla obu warstw: `LedGeometry`.
         for led in ui.leds {
             let ledRect = LedGeometry.rect(for: led, typeID: module.typeID, in: rect)
-            LedGeometry.draw(ctx, rect: ledRect, type: led.type, lit: false, shaded: panelShading)
+            LedGeometry.draw(ctx, rect: ledRect, type: led.type, lit: false, shaded: panelShading, theme: theme)
         }
     }
 

@@ -14,7 +14,7 @@ public enum EuclidGroup {
     /// out one by one to the other lanes (two lanes: lane 2 is exactly the rests of lane 1). Together the
     /// lanes play every step once.
     public static func interlock(hits: Int, steps: Int, rotation: Int, lanes: Int) -> [[Bool]] {
-        let steps = max(1, min(SequencerLayout.steps, steps))
+        let steps = max(1, min(EuclideanRhythm.maxSteps, steps))
         let first = EuclideanRhythm.pattern(hits: hits, steps: steps, rotation: rotation)
         guard lanes > 1 else { return lanes == 1 ? [first] : [] }
         var result = [first] + Array(repeating: Array(repeating: false, count: steps), count: lanes - 1)
@@ -32,7 +32,7 @@ public enum EuclidGroup {
     public static func randomLanes(steps: [Int], using generator: inout some RandomNumberGenerator) -> [[Bool]] {
         var result: [[Bool]] = []
         for (index, length) in steps.enumerated() {
-            let length = max(1, min(SequencerLayout.steps, length))
+            let length = max(1, min(EuclideanRhythm.maxSteps, length))
             let position = steps.count > 1 ? Double(index) / Double(steps.count - 1) : 0.5
             let hits = max(1, min(length, Int((Double(length) * (0.2 + 0.4 * position)).rounded())))
             func pattern(_ rotation: Int) -> [Bool] {
@@ -55,15 +55,16 @@ public enum EuclidGroup {
     // MARK: Meeting points
 
     /// Steps shown for lanes of the given lengths: the time after which they all start over together,
-    /// at most 32 (and 16 when there are no lanes).
+    /// at most 32 or the longest of them (and 16 when there are no lanes).
     public static func span(ofLengths lengths: [Int]) -> Int {
         guard !lengths.isEmpty else { return SequencerLayout.steps }
+        let limit = max(32, lengths.max() ?? 0)
         var result = 1
         for length in lengths.map({ max(1, $0) }) {
             var (a, b) = (result, length)
             while b != 0 { (a, b) = (b, a % b) }
             result = result / a * length
-            if result >= 32 { return 32 }
+            if result >= limit { return limit }
         }
         return result
     }

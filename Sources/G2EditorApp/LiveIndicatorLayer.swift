@@ -168,19 +168,21 @@ enum LedGeometry {
         return centerY + size / 2 + margin
     }
 
-    static func color(type: BVLEDType, lit: Bool) -> Color {
+    static func color(type: BVLEDType, lit: Bool, theme: CanvasTheme) -> Color {
         switch type {
-        case .green: lit ? UIColor.ledGreenOn : UIColor.ledGreenOff
-        case .sequencer: lit ? UIColor.ledSequencerOn : UIColor.ledSequencer
+        case .green: lit ? theme.ledGreenOn : theme.ledGreenOff
+        case .sequencer: lit ? theme.ledSequencerOn : theme.ledSequencer
         }
     }
 
     /// Jedna dioda — wklęsła jak ekran. Kanwa rysuje wszystkie zgaszone, a warstwa na
     /// żywo kładzie zapaloną na wierzch; ta zakrywa wgłębienie pod sobą, więc ma własne.
-    static func draw(_ ctx: GraphicsContext, rect ledRect: CGRect, type: BVLEDType, lit: Bool, shaded: Bool) {
-        PanelFace.recessed(ctx, ledRect, cornerRadius: 0.5, fill: color(type: type, lit: lit),
+    static func draw(_ ctx: GraphicsContext, rect ledRect: CGRect, type: BVLEDType, lit: Bool, shaded: Bool,
+                     theme: CanvasTheme)
+    {
+        PanelFace.recessed(ctx, ledRect, cornerRadius: 0.5, fill: color(type: type, lit: lit, theme: theme),
                            border: .black.opacity(type == .green ? 0.5 : 0.4),
-                           lineWidth: type == .green ? 0.4 : 0.3, shaded: shaded)
+                           lineWidth: type == .green ? 0.4 : 0.3, shaded: shaded, theme: theme)
     }
 }
 
@@ -315,6 +317,7 @@ struct LiveIndicatorLayer: View {
     /// View ▸ 3D Buttons and Screens — zapalone diody i kreski Mini VU dostają to samo
     /// wgłębienie co zgaszone.
     var panelShading = true
+    var theme = CanvasTheme.classic
     /// Setup ▸ Options ▸ Glow — blask wokół zapalonych diod i kresek Mini VU.
     var glow = 0.0
     /// Moduły w trakcie przeciągania i droga myszy (pt kanwy) — diody jadą razem z nimi.
@@ -362,7 +365,7 @@ struct LiveIndicatorLayer: View {
                                                           codeRefs: module.groupCodeRefs))
                 guard !refs.isEmpty else { continue }
                 for led in module.groupLeds where refs.contains(led.codeRef) {
-                    LedGeometry.draw(ctx, rect: led.rect, type: led.type, lit: true, shaded: panelShading)
+                    LedGeometry.draw(ctx, rect: led.rect, type: led.type, lit: true, shaded: panelShading, theme: theme)
                 }
             }
             // Pojedyncze diody (obwiednie, LFO) — osobny komunikat `0x39`.
@@ -370,7 +373,7 @@ struct LiveIndicatorLayer: View {
                 guard let module = plan.modules[moduleID] else { continue }
                 for codeRef in codeRefs {
                     guard let led = module.singleLeds[codeRef] else { continue }
-                    LedGeometry.draw(ctx, rect: led.rect, type: led.type, lit: true, shaded: panelShading)
+                    LedGeometry.draw(ctx, rect: led.rect, type: led.type, lit: true, shaded: panelShading, theme: theme)
                 }
             }
         }
@@ -397,14 +400,14 @@ struct LiveIndicatorLayer: View {
             guard let module = plan.modules[moduleID], !module.groupLeds.isEmpty else { continue }
             let refs = Set(G2VisualStream.litCodeRefs(groupValue: value, codeRefs: module.groupCodeRefs))
             for led in module.groupLeds where refs.contains(led.codeRef) {
-                lights.append((led.rect, LedGeometry.color(type: led.type, lit: true)))
+                lights.append((led.rect, LedGeometry.color(type: led.type, lit: true, theme: theme)))
             }
         }
         for (moduleID, codeRefs) in lit {
             guard let module = plan.modules[moduleID] else { continue }
             for codeRef in codeRefs {
                 if let led = module.singleLeds[codeRef] {
-                    lights.append((led.rect, LedGeometry.color(type: led.type, lit: true)))
+                    lights.append((led.rect, LedGeometry.color(type: led.type, lit: true, theme: theme)))
                 }
             }
         }

@@ -60,4 +60,15 @@ final class G2ValueEntryTests: XCTestCase {
         XCTAssertNil(entry("abc", typeID: 92, param: 0))
         XCTAssertNil(entry("5 BPM", typeID: 92, param: 0))
     }
+
+    /// SeqVal w Uni pokazuje połówki samą kropką — wpisane „16.5” ma trafić w „16.”, nie w „16”.
+    func testHalfStepsOfSeqValCanBeTyped() {
+        func value(_ typed: String) -> Int? {
+            G2ValueEntry.value(for: typed, current: 0, in: 0 ... 127) { g2SeqValText($0, bipolar: false) }
+        }
+        XCTAssertEqual(value("16"), 32)
+        XCTAssertEqual(value("16."), 33)
+        XCTAssertEqual(value("16.5"), 33)
+        XCTAssertEqual(value("64"), 127)
+    }
 }

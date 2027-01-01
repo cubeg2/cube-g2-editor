@@ -8,6 +8,7 @@
 //   1…8        Morph Groups (0…127)
 //   11…18      Patch Adjuster (−50…50)
 //   21…28      gałki bieżącej strony parametrów (0…1 × zakres przypisanego parametru)
+//   31…34      fader wariacji: położenie (0…1), tryb (0 = wszystkie, 1 = para), From i To (0…7)
 //   100…219    wszystkie 120 gałek stron (strona × 8 + gałka), stały adres
 //   300…331    Learn: parametry przypisane ruchem („dotknij, żeby przypisać"); mapę trzyma wtyczka
 //              w projekcie i przysyła edytorowi (`learn_map`)
@@ -24,12 +25,17 @@ public enum PluginAutomation {
     public static let morphs = 1 ... 8
     public static let adjusters = 11 ... 18
     public static let pageKnobs = 21 ... 28
+    public static let fade = 31
+    public static let fadeMode = 32
+    public static let fadeFrom = 33
+    public static let fadeTo = 34
+    public static let fades = fade ... fadeTo
     public static let allKnobs = 100 ... 219
     public static let learned = 300 ... 331
 
     /// Wszystkie numery listy, po kolei.
     public static let ids: [Int] = [variation] + Array(morphs) + Array(adjusters) + Array(pageKnobs)
-        + Array(allKnobs) + Array(learned)
+        + Array(allKnobs) + Array(learned) + Array(fades)
 
     /// Stan jednego parametru listy, tak jak zobaczy go DAW. `value` w jednostkach listy
     /// (gałki: 0…1). `name` pusta = nazwa stała, zna ją wtyczka; dla gałki pusta = gałka wolna.
@@ -61,7 +67,15 @@ public enum PluginAutomation {
         let patch = state.slots[slot]
         let active = patch.activeVariation
         var entries: [Int: Entry] = [:]
-        entries[variation] = Entry(value: Double(active), text: "\(active + 1)")
+        // Bufor odsłuchu (Mutator, fader wariacji) to nie wariacja 1–8 — wtyczka nagrałaby skok na ósmą.
+        let shown = (0 ..< G2Patch.initVariation).contains(active) ? active : playedVariation(state, slot: slot)
+        if let shown { entries[variation] = Entry(value: Double(shown), text: "\(shown + 1)") }
+        var fading = state.variationFade(slot: slot)
+        fading.amount = shownAmount(state, slot: slot, fading)
+        entries[fade] = Entry(value: fading.amount, text: fadeText(state, slot: slot, fading))
+        entries[fadeMode] = Entry(value: fading.pair ? 1 : 0, text: fading.pair ? "From – To" : "All")
+        entries[fadeFrom] = Entry(value: Double(fading.from), text: "\(fading.from + 1)")
+        entries[fadeTo] = Entry(value: Double(fading.to), text: "\(fading.to + 1)")
         for morph in 0 ..< G2Morph.count {
             let value = patch.morphDial(morph, in: active)
             entries[morphs.lowerBound + morph] = Entry(value: Double(value), text: "\(value)")
@@ -82,6 +96,60 @@ public enum PluginAutomation {
             entries[id] = entry(target(state, slot: slot, assignment: learn[id]))
         }
         return entries
+    }
+
+    /// Wariacja najbliższa temu, co gra spod fadera; `nil`, gdy gra dźwięk z Mutatora.
+    @MainActor
+    private static func playedVariation(_ state: PatchState, slot: Int) -> Int? {
+        guard let fader = state.activeVariationFader(slot: slot) else { return nil }
+        let index = Int(fader.position.rounded())
+        return fader.stops.indices.contains(index) ? fader.stops[index] : nil
+    }
+
+    /// Położenie fadera dla wtyczki: po wybraniu wariacji przyciskiem stoi na jej przystanku, jak suwak
+    /// w edytorze — inaczej następny ruch zaczynałby się skokiem ze starego miejsca.
+    @MainActor
+    private static func shownAmount(_ state: PatchState, slot: Int, _ fading: VariationFade) -> Double {
+        let active = state.slots[slot].activeVariation
+        guard !state.variationComesFromFade(slot: slot), !state.isVariationFading(slot: slot) else { return fading.amount }
+        if fading.pair { return active == fading.from ? 0 : active == fading.to ? 1 : fading.amount }
+        let stops = state.header(slot: slot).faderStops
+        guard stops.count > 1, let index = G2VariationFade.stopIndex(of: active, in: stops) else { return fading.amount }
+        return Double(index) / Double(stops.count - 1)
+    }
+
+    /// Między czym a czym stoi fader: „2”, „2 → 5 40 %”.
+    @MainActor
+    static func fadeText(_ state: PatchState, slot: Int, _ fading: VariationFade) -> String {
+        let stops = fading.pair ? [fading.from, fading.to] : state.header(slot: slot).faderStops
+        guard let last = stops.indices.last else { return "" }
+        let position = min(1, max(0, fading.amount)) * Double(last)
+        let lower = Int(position.rounded(.down)), percent = Int(((position - Double(lower)) * 100).rounded())
+        if percent == 0 || lower == last { return "\(stops[lower] + 1)" }
+        if percent == 100 { return "\(stops[lower + 1] + 1)" }
+        return "\(stops[lower] + 1) → \(stops[lower + 1] + 1) \(percent) %"
+    }
+
+    /// Ustawienia fadera z projektu DAW-a: `fade_setup {slot, values: [[id, value], …]}`.
+    static func fadeSetup(_ values: [[Any]], over current: VariationFade) -> VariationFade {
+        var result = current
+        for item in values {
+            guard item.count == 2, let id = item[0] as? Int, let value = (item[1] as? NSNumber)?.doubleValue else { continue }
+            set(id, value, in: &result)
+        }
+        return result
+    }
+
+    private static func set(_ id: Int, _ value: Double, in fading: inout VariationFade) {
+        guard value.isFinite else { return }
+        let number = Int(min(max(value, 0), 7).rounded())
+        switch id {
+        case fade: fading.amount = min(max(value, 0), 1)
+        case fadeMode: fading.pair = value >= 0.5
+        case fadeFrom: fading.from = number
+        case fadeTo: fading.to = number
+        default: break
+        }
     }
 
     /// Gałka strony: nazwa „Moduł Parametr", wartość 0…1 i napis jak w oknie Parameter Pages.
@@ -179,6 +247,10 @@ public enum PluginAutomation {
                              learn: [Int: G2KnobAssignment] = [:])
     {
         guard state.slots.indices.contains(slot), value.isFinite else { return }
+        if fades.contains(id) {
+            state.automateVariationFade(slot: slot, moved: id == fade) { set(id, value, in: &$0) }
+            return
+        }
         state.automate(slot: slot) {
             switch id {
             case variation:
@@ -212,7 +284,9 @@ public enum PluginAutomation {
         let raw = Int((min(max(value, 0), 1) * Double(target.maxValue)).rounded())
         switch target.kind {
         case let .parameter(area, moduleID, paramIndex):
-            state.setParameter(slot: slot, moduleID: moduleID, paramIndex: paramIndex, value: raw, area: area)
+            state.turningKnob(of: [moduleID], slot: slot, area: area) {
+                state.setParameter(slot: slot, moduleID: moduleID, paramIndex: paramIndex, value: raw, area: area)
+            }
         case let .morphDial(morph):
             state.setMorphDial(morph, value: raw, slot: slot)
         case let .morphSource(morph):

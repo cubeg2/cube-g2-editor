@@ -314,7 +314,7 @@ public enum BVerhueParser {
     private static func makeLED(_ f: [String: String]) -> BVLED? {
         let type = BVLEDType(rawValue: s(f, "Type")) ?? .green
         return BVLED(id: n(f, "ID"), xPt: px(f, "XPos"), yPt: px(f, "YPos"),
-                     codeRef: n(f, "CodeRef"), type: type)
+                     codeRef: n(f, "CodeRef"), groupID: n(f, "GroupId"), type: type)
     }
 
     private static func makeLevelShift(_ f: [String: String]) -> BVLevelShift? {

@@ -66,11 +66,11 @@ enum MorphIndicator {
     /// Zabarwienie tarczy i wycinek zakresu. Rysowane po tarczy, a przed wskaźnikiem —
     /// w oryginale kreska wartości leży na wycinku, nie pod nim.
     static func draw(_ ctx: GraphicsContext, cx: CGFloat, cy: CGFloat,
-                     faceRadius r: CGFloat, tint: Tint, look: KnobLook)
+                     faceRadius r: CGFloat, tint: Tint, look: KnobLook, fill: Double = 0.30)
     {
         let color = color(focused: tint.focused)
         let face = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
-        ctx.fill(Path(ellipseIn: face), with: .color(color.opacity(0.30)))
+        ctx.fill(Path(ellipseIn: face), with: .color(color.opacity(fill)))
         guard tint.hasRange else { return }
         let centre = CGPoint(x: cx, y: cy)
         var wedge = Path()

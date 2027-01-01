@@ -82,6 +82,27 @@ final class MutatorGroupsTests: XCTestCase {
         XCTAssertEqual(weights[.motion], 1, "suwak nie wychodzi poza 100 %")
     }
 
+    /// „None" zatrzymuje wszystko, a podniesiony sam Timbre działa od razu, bo składowe są pełne.
+    func testNoneMovesNothingUntilAGroupIsRaised() throws {
+        let state = PatchState()
+        state.slots = try [fixture()]
+        state.mutatorLocks = allUnlocked
+        state.mutatorSettings.setProbability(1)
+        var weights = G2MutatorProfile.none.weights
+        XCTAssertTrue(weights.movesNothing)
+        state.mutatorPanel = G2MutatorPanelSettings(onlyAudible: false, poolSize: 32, groupWeights: weights)
+        for press in [{ state.mutatorMutate() }, { state.mutatorRandomize() }] {
+            press()
+            let mother = try XCTUnwrap(state.mutatorParents[G2Mutator.motherIndex])
+            let children = state.mutatorParents.prefix(G2Mutator.childCount).compactMap(\.self)
+            XCTAssertEqual(children.count, G2Mutator.childCount)
+            XCTAssertTrue(children.allSatisfy { $0 == mother })
+        }
+        weights[.timbre] = 1
+        XCTAssertFalse(weights.movesNothing)
+        XCTAssertEqual(weights, G2MutatorProfile.timbre.weights)
+    }
+
     func testStateUsesWeightsOnlyWithPanel() throws {
         let state = PatchState()
         state.slots = try [fixture()]

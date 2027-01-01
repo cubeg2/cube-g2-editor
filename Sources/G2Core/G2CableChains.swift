@@ -75,6 +75,59 @@ public extension G2Cable {
     }
 }
 
+/// The cables of one area with the inputs they touch, sorted out once. Following a chain by searching all the
+/// cables again for every input cost seconds on a patch with 160 cables (guru_seq, 2026-12-31).
+struct CableLinks {
+    let cables: [G2Cable]
+    /// Input → the cables with an end there, in patch order.
+    private let touching: [G2Connector: [Int]]
+
+    init(_ cables: [G2Cable]) {
+        self.cables = cables
+        var touching: [G2Connector: [Int]] = [:]
+        for (index, cable) in cables.enumerated() {
+            touching[cable.destinationConnector, default: []].append(index)
+            if !cable.sourceIsOutput, cable.sourceConnector != cable.destinationConnector {
+                touching[cable.sourceConnector, default: []].append(index)
+            }
+        }
+        self.touching = touching
+    }
+
+    /// The first cable of the patch that joins the same two sockets.
+    func index(of cable: G2Cable) -> Int? {
+        touching[cable.destinationConnector]?.first { cables[$0].connectsSameAs(cable) }
+    }
+
+    /// The first cable of the patch with an end in this input.
+    func firstCable(at input: G2Connector) -> G2Cable? {
+        touching[input]?.first.map { cables[$0] }
+    }
+
+    /// See `G2Patch.cableChain(containing:in:)`; `cable` does not have to be in the patch yet.
+    func chain(containing cable: G2Cable) -> [G2Cable] {
+        var chain = [cable]
+        var inChain: Set<Int> = []
+        if let index = index(of: cable) { inChain.insert(index) }
+
+        // Gniazda wejściowe, przez które łańcuch może się jeszcze rozrosnąć.
+        var frontier = [cable.sourceConnector, cable.destinationConnector].filter { !$0.isOutput }
+        var visited = Set(frontier)
+        while let input = frontier.popLast() {
+            for index in touching[input] ?? [] where inChain.insert(index).inserted {
+                let next = cables[index]
+                chain.append(next)
+                for end in [next.sourceConnector, next.destinationConnector]
+                    where !end.isOutput && visited.insert(end).inserted
+                {
+                    frontier.append(end)
+                }
+            }
+        }
+        return chain
+    }
+}
+
 public extension G2Patch {
     // MARK: - Łańcuch
 
@@ -83,28 +136,43 @@ public extension G2Patch {
     /// Rozrost idzie wyłącznie przez gniazda **wejściowe**: wyjście jest ścianą,
     /// więc równoległe gałęzie z tego samego wyjścia zostają osobno.
     func cableChain(containing cable: G2Cable, in area: PatchArea) -> [G2Cable] {
-        let all = cables(in: area)
-        var chain: [G2Cable] = [cable]
-        var inChain: Set<Int> = []
-        if let index = all.firstIndex(where: { $0.connectsSameAs(cable) }) { inChain.insert(index) }
+        CableLinks(cables(in: area)).chain(containing: cable)
+    }
 
-        // Gniazda wejściowe, przez które łańcuch może się jeszcze rozrosnąć.
-        var frontier: [G2Connector] = [cable.sourceConnector, cable.destinationConnector]
-            .filter { !$0.isOutput }
-        var visited = Set(frontier)
-
-        while let connector = frontier.popLast() {
-            for (index, candidate) in all.enumerated() where !inChain.contains(index) {
-                let ends = [candidate.sourceConnector, candidate.destinationConnector]
-                guard ends.contains(connector) else { continue }
-                inChain.insert(index)
-                chain.append(candidate)
-                for end in ends where !end.isOutput && visited.insert(end).inserted {
-                    frontier.append(end)
+    /// The cables a module gets its signals through, all the way back to the outputs they come
+    /// from, and the modules of those outputs. An input fed by another input is followed on;
+    /// branches of such a series that lead elsewhere are left out.
+    func cablesFeeding(moduleID: Int, in area: PatchArea) -> (cables: [G2Cable], sources: Set<Int>) {
+        var links: [G2Connector: [(cable: G2Cable, other: G2Connector)]] = [:]
+        for cable in cables(in: area) {
+            let (source, destination) = (cable.sourceConnector, cable.destinationConnector)
+            links[destination, default: []].append((cable, source))
+            if !source.isOutput { links[source, default: []].append((cable, destination)) }
+        }
+        var found: [G2Cable] = []
+        var sources: Set<Int> = []
+        for start in links.keys where start.moduleID == moduleID && !start.isOutput {
+            // The way back to `start`, for every input reached so far.
+            var cameBy: [G2Connector: (cable: G2Cable, from: G2Connector)] = [:]
+            var visited: Set<G2Connector> = [start]
+            var frontier = [start]
+            while let input = frontier.popLast() {
+                for (cable, other) in links[input] ?? [] where visited.insert(other).inserted {
+                    cameBy[other] = (cable, input)
+                    guard other.isOutput else {
+                        frontier.append(other)
+                        continue
+                    }
+                    sources.insert(other.moduleID)
+                    var connector = other
+                    while let step = cameBy[connector] {
+                        if !found.contains(where: { $0.connectsSameAs(step.cable) }) { found.append(step.cable) }
+                        connector = step.from
+                    }
                 }
             }
         }
-        return chain
+        return (found, sources.subtracting([moduleID]))
     }
 
     // MARK: - Jedno wyjście na wejście
@@ -121,15 +189,13 @@ public extension G2Patch {
     /// Łańcuchy, w które wpięte są co najmniej dwa różne wyjścia. Plik z zewnątrz
     /// może taki mieć — `PatchValidator` go wskazuje, nic nie kasujemy.
     func chainsWithSeveralOutputs(in area: PatchArea) -> [[G2Cable]] {
-        let all = cables(in: area)
+        let links = CableLinks(cables(in: area))
         var found: [[G2Cable]] = []
         var handled = Set<Int>()
 
-        for (index, cable) in all.enumerated() where !handled.contains(index) {
-            let chain = cableChain(containing: cable, in: area)
-            for member in chain {
-                if let i = all.firstIndex(where: { $0.connectsSameAs(member) }) { handled.insert(i) }
-            }
+        for (index, cable) in links.cables.enumerated() where !handled.contains(index) {
+            let chain = links.chain(containing: cable)
+            handled.formUnion(chain.compactMap(links.index))
             if Self.distinctOutputs(of: chain) > 1 { found.append(chain) }
         }
         return found
@@ -261,15 +327,13 @@ public extension G2Patch {
     /// nigdzie nie dochodzi wyjście. Instrukcja rysuje je na biało i kasuje
     /// poleceniem „Delete Unused Cables".
     func unusedCables(in area: PatchArea) -> [G2Cable] {
-        let all = cables(in: area)
+        let links = CableLinks(cables(in: area))
         var unused: [G2Cable] = []
         var handled = Set<Int>()
 
-        for (index, cable) in all.enumerated() where !handled.contains(index) {
-            let chain = cableChain(containing: cable, in: area)
-            for member in chain {
-                if let i = all.firstIndex(where: { $0.connectsSameAs(member) }) { handled.insert(i) }
-            }
+        for (index, cable) in links.cables.enumerated() where !handled.contains(index) {
+            let chain = links.chain(containing: cable)
+            handled.formUnion(chain.compactMap(links.index))
             let hasOutput = chain.contains { $0.sourceIsOutput }
             if !hasOutput { unused.append(contentsOf: chain) }
         }

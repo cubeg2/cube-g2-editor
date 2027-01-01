@@ -40,6 +40,11 @@ public struct G2BlockSetting: Equatable, Sendable {
 public struct G2BlockMorph: Equatable, Sendable {
     public var variation: Int
     public var assignment: G2MorphAssignment
+
+    public init(variation: Int, assignment: G2MorphAssignment) {
+        self.variation = variation
+        self.assignment = assignment
+    }
 }
 
 /// Wynik wstawienia bloku: nowe moduły i to, co przyszło z jego przypisań.
@@ -112,6 +117,10 @@ public extension G2Patch {
         let variation = activeVariation
         var insertion = G2BlockInsertion()
         var idMaps: [PatchArea: [Int: Int]] = [:]
+        // Blok wchodzi w całości albo wcale.
+        guard PatchArea.allCases.allSatisfy({
+            modules(in: $0).count + source.modules(in: $0).count <= Self.maxModulesPerArea
+        }) else { return insertion }
 
         for area in PatchArea.allCases {
             let blockModules = source.modules(in: area)
@@ -452,6 +461,33 @@ public extension G2Patch {
             }
         }
         if area == .voice { voiceModules = existing } else { fxModules = existing }
+    }
+
+    /// Rozsuwa w dół moduły, które w pliku na siebie zachodzą (każda kolumna od góry,
+    /// przy równym rzędzie w kolejności pliku). Na kanwie się tego nie da zrobić, ale plik
+    /// z zewnątrz — np. zbudowany skryptem z jawnymi pozycjami — potrafi to zawierać.
+    /// Przerwy i kolejność modułów zostają. `true` = coś się przesunęło.
+    @discardableResult
+    mutating func removeOverlaps() -> Bool {
+        var moved = false
+        for area in PatchArea.allCases {
+            var list = modules(in: area)
+            for column in Set(list.map(\.column)) {
+                let inColumn = list.indices
+                    .filter { list[$0].column == column }
+                    .sorted { (list[$0].row, $0) < (list[$1].row, $1) }
+                var bottom = 0
+                for index in inColumn {
+                    if list[index].row < bottom {
+                        list[index].row = bottom
+                        moved = true
+                    }
+                    bottom = list[index].row + Self.blockHeight(of: list[index])
+                }
+            }
+            if area == .voice { voiceModules = list } else { fxModules = list }
+        }
+        return moved
     }
 
     private static func blockHeight(of module: G2Module) -> Int {

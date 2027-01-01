@@ -50,4 +50,28 @@ final class G2ParameterTextTests: XCTestCase {
         let drumOptions = try XCTUnwrap(G2ParameterText.buttonOptions(moduleTypeID: drum.id, paramIndex: noiseMode))
         XCTAssertEqual((0 ..< 3).map(drumOptions.text(for:)), ["LP", "BP", "HP"])
     }
+
+    /// Panel ma cztery napisy (0/+6/+12/+18 dB), a wyjście zna dwa stany. Napisy spoza
+    /// zakresu trafiały do list wyboru i do plików (Loquelic Seq Keys, 2026-12-30).
+    func testOutputPadOffersOnlyTheTwoRealStates() throws {
+        for typeID in [3, 4] {
+            let options = try XCTUnwrap(G2ParameterText.buttonOptions(moduleTypeID: typeID, paramIndex: 2))
+            XCTAssertEqual(options.count, 2)
+            XCTAssertEqual(options.labels, ["0dB", "+6dB"])
+            XCTAssertEqual(options.text(for: 3), "+6dB") // tak gra wartość 3 z pliku
+        }
+    }
+
+    /// Reguła ogólna: przycisk nie proponuje więcej stanów, niż ma parametr (LfoA, LfoC… bez „Clk").
+    func testButtonsNeverOfferMoreStatesThanTheParameterHas() {
+        for definition in ModuleDatabase.all {
+            for index in definition.paramNames.indices {
+                guard let options = G2ParameterText.buttonOptions(moduleTypeID: definition.id, paramIndex: index),
+                      let range = ParameterRangeDatabase.range(moduleTypeID: definition.id, codeRef: index)
+                else { continue }
+                XCTAssertLessThanOrEqual(options.count, range.upperBound + 1,
+                                         "\(definition.shortName).\(definition.paramNames[index])")
+            }
+        }
+    }
 }

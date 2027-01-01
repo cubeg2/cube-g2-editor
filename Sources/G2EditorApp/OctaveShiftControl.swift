@@ -9,7 +9,7 @@ import G2EditorCore
 import SwiftUI
 
 struct OctaveShiftControl: View {
-    /// Settings ▸ Display: shown in the slot bar or not — hidden by default (user's choice 2026-11-26).
+    /// View ▸ Octave Buttons and Settings ▸ Display: shown in the slot bar or not — hidden by default (user's choice 2026-11-26).
     static let storageKey = "showOctaveShiftInTopBar"
 
     let state: PatchState

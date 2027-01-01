@@ -15,6 +15,7 @@
 import CLibUsb
 import Darwin
 import Foundation
+import IOKit
 
 /// Kanał bajtowy do urządzenia G2. Metody są synchroniczne i blokujące dokładnie tak
 /// samo jak `libusb_bulk_transfer` — aktor już dziś blokuje się na nich przez 100 ms.
@@ -41,40 +42,140 @@ extension G2Transport {
 
 // MARK: - Prawdziwy Nord (libusb)
 
-/// Czy Nord jest w gnieździe USB — **tylko lista urządzeń**, bez otwierania i bez resetu,
-/// więc nie przeszkadza połączeniu, które go właśnie używa. Pyta o to samoczynny wirtualny
-/// G2: ustępuje miejsca Nordowi, gdy ten się pojawi.
-public enum G2HardwareProbe {
-    public static func isNordPluggedIn() -> Bool {
+/// Konteksty libusb bierzemy tylko stąd. libusb 1.0.30 przy zamknięciu OSTATNIEGO kontekstu
+/// czeka na koniec swojego wątku zdarzeń, trzymając blokadę, na którą ten wątek czeka przy
+/// odłączeniu urządzenia — wyłączenie Norda w złej chwili wieszało edytor na stałe (#240).
+/// `keepAlive` nigdy nie jest zamykany, więc żaden nasz `libusb_exit` nie jest ostatni.
+/// Każde połączenie ma dalej własny kontekst, bo ten przy otwarciu przegląda gniazda od nowa.
+private enum LibUsbContext {
+    private static let keepAlive = make()
+
+    static func open() -> OpaquePointer? {
+        _ = keepAlive
+        return make()
+    }
+
+    private static func make() -> OpaquePointer? {
         var context: OpaquePointer?
-        guard libusb_init(&context) == 0, let context else { return false }
+        return libusb_init(&context) == 0 ? context : nil
+    }
+}
+
+/// Którędy Nord jest podłączony. G2 nie ma numeru seryjnego USB, więc jedyne, co odróżnia
+/// dwa egzemplarze na poziomie kabla, to gniazdo: szyna i kolejne porty (także przez hub).
+/// Adres przeżywa restart Norda i reset portu; zmienia się dopiero po przełożeniu kabla.
+public enum G2DeviceAddress: Hashable, Sendable {
+    case usb(bus: UInt8, ports: [UInt8])
+    /// Wirtualny G2 pod wskazanym gniazdem — próba kilku urządzeń bez sprzętu.
+    case socket(String)
+}
+
+/// Z czym ma się połączyć `G2MidiManager`.
+public enum G2ConnectionTarget: Equatable, Sendable {
+    /// Pierwszy Nord z brzegu, a bez Norda wirtualny G2 — tak łączy się edytor z jednym G2.
+    case automatic
+    /// Dokładnie ten egzemplarz; gdy go nie ma, `deviceNotFound`.
+    case device(G2DeviceAddress)
+}
+
+/// Jakie Nordy są w gniazdach USB — **tylko lista urządzeń**, bez otwierania i bez resetu,
+/// więc nie przeszkadza połączeniu, które ich właśnie używa.
+public enum G2HardwareProbe {
+    /// Samoczynny wirtualny G2 ustępuje miejsca Nordowi, gdy ten się pojawi. Pyta o to
+    /// główny wątek co 2 s, więc bez libusb: jej blokady zatrzymałyby całe okno (#240).
+    public static func isNordPluggedIn() -> Bool {
+        nordCount() > 0
+    }
+
+    /// Gniazda wszystkich podłączonych G2, zawsze w tej samej kolejności.
+    public static func nordAddresses() -> [G2DeviceAddress] {
+        guard let context = LibUsbContext.open() else { return [] }
         defer { libusb_exit(context) }
+        var found: [(bus: UInt8, ports: [UInt8])] = []
+        forEachNord(in: context) { device in
+            found.append((libusb_get_bus_number(device), ports(of: device)))
+            return true
+        }
+        return found
+            .sorted { $0.bus != $1.bus ? $0.bus < $1.bus : $0.ports.lexicographicallyPrecedes($1.ports) }
+            .map { .usb(bus: $0.bus, ports: $0.ports) }
+    }
+
+    /// Ile G2 widzi system — z rejestru macOS, bez libusb. Pytanie pada co 2 s także
+    /// w trakcie gry, a przy jednym Nordzie na nim się kończy.
+    public static func nordCount() -> Int {
+        let matching = IOServiceMatching("IOUSBHostDevice") as NSMutableDictionary
+        matching["idVendor"] = Int(G2UsbProtocol.vendorID)
+        matching["idProduct"] = Int(G2UsbProtocol.productID)
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return 0 }
+        defer { IOObjectRelease(iterator) }
+        var count = 0
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            IOObjectRelease(service)
+            count += 1
+        }
+        return count
+    }
+
+    /// Wirtualne G2 udające kolejne Nordy: ścieżki gniazd po dwukropku w `G2_TEST_DEVICES`.
+    /// Tylko do prób kilku urządzeń bez sprzętu; bez tej zmiennej lista jest pusta.
+    public static var testDevices: [G2DeviceAddress] {
+        let list = ProcessInfo.processInfo.environment["G2_TEST_DEVICES"] ?? ""
+        return list.split(separator: ":").map(String.init)
+            .filter { FileManager.default.fileExists(atPath: $0) }
+            .map { .socket($0) }
+    }
+
+    static func address(of device: OpaquePointer) -> G2DeviceAddress {
+        .usb(bus: libusb_get_bus_number(device), ports: ports(of: device))
+    }
+
+    private static func ports(of device: OpaquePointer) -> [UInt8] {
+        var ports = [UInt8](repeating: 0, count: 8)
+        let depth = libusb_get_port_numbers(device, &ports, Int32(ports.count))
+        return depth > 0 ? Array(ports.prefix(Int(depth))) : []
+    }
+
+    /// Podaje po kolei urządzenia G2 z listy libusb; `false` z `body` kończy przegląd.
+    /// Wskaźnik jest ważny tylko w trakcie `body` (otwarcie urządzenia bierze własną referencję).
+    static func forEachNord(in context: OpaquePointer, _ body: (OpaquePointer) -> Bool) {
         var list: UnsafeMutablePointer<OpaquePointer?>?
         let count = libusb_get_device_list(context, &list)
-        guard count > 0, let list else { return false }
+        guard let list else { return }
         defer { libusb_free_device_list(list, 1) }
-        for index in 0 ..< count {
+        for index in 0 ..< max(0, count) {
             guard let device = list[index] else { continue }
             var descriptor = libusb_device_descriptor()
-            guard libusb_get_device_descriptor(device, &descriptor) == 0 else { continue }
-            if descriptor.idVendor == G2UsbProtocol.vendorID, descriptor.idProduct == G2UsbProtocol.productID {
-                return true
-            }
+            guard libusb_get_device_descriptor(device, &descriptor) == 0,
+                  descriptor.idVendor == G2UsbProtocol.vendorID,
+                  descriptor.idProduct == G2UsbProtocol.productID
+            else { continue }
+            if !body(device) { return }
         }
-        return false
     }
 }
 
 final class LibUsbTransport: G2Transport {
     private var context: OpaquePointer?
     private var handle: OpaquePointer?
+    /// Gniazdo otwieranego Norda; `nil` = pierwszy znaleziony.
+    private let wanted: G2DeviceAddress?
+
+    init(address: G2DeviceAddress? = nil) {
+        wanted = address
+    }
+
+    /// Gniazdo otwartego Norda — także wtedy, gdy wzięliśmy pierwszego z brzegu.
+    var address: G2DeviceAddress? {
+        handle.flatMap { libusb_get_device($0) }.map(G2HardwareProbe.address(of:))
+    }
 
     func open() throws {
-        var ctx: OpaquePointer?
-        guard libusb_init(&ctx) == 0, let ctx else { throw G2UsbError.libusbInitFailed }
+        guard let ctx = LibUsbContext.open() else { throw G2UsbError.libusbInitFailed }
         context = ctx
 
-        guard let device = libusb_open_device_with_vid_pid(ctx, G2UsbProtocol.vendorID, G2UsbProtocol.productID) else {
+        guard let device = openHandle(in: ctx) else {
             libusb_exit(ctx)
             context = nil
             throw G2UsbError.deviceNotFound
@@ -92,6 +193,19 @@ final class LibUsbTransport: G2Transport {
             throw G2UsbError.claimInterfaceFailed
         }
         handle = device
+    }
+
+    private func openHandle(in context: OpaquePointer) -> OpaquePointer? {
+        guard let wanted else {
+            return libusb_open_device_with_vid_pid(context, G2UsbProtocol.vendorID, G2UsbProtocol.productID)
+        }
+        var opened: OpaquePointer?
+        G2HardwareProbe.forEachNord(in: context) { device in
+            guard G2HardwareProbe.address(of: device) == wanted else { return true }
+            if libusb_open(device, &opened) != 0 { opened = nil }
+            return false
+        }
+        return opened
     }
 
     func close() {
@@ -183,6 +297,13 @@ final class EmulatorTransport: G2Transport {
             ?? "/tmp/g2-emulator.sock"
     }
 
+    /// Gniazdo tej instancji — domyślnie wspólne `socketPath`.
+    let path: String
+
+    init(path: String = EmulatorTransport.socketPath) {
+        self.path = path
+    }
+
     private var fd: Int32 = -1
     /// Pakiety odebrane „nie w swojej kolejce" — przyszły z endpointu, na który akurat
     /// nikt nie czekał. Wyrzucenie ich znaczyłoby gubienie powiadomień, bo `receiveResponse`
@@ -190,7 +311,6 @@ final class EmulatorTransport: G2Transport {
     private var queues: [UInt8: [[UInt8]]] = [:]
 
     func open() throws {
-        let path = Self.socketPath
         guard FileManager.default.fileExists(atPath: path) else {
             throw G2UsbError.deviceNotFound
         }
@@ -302,7 +422,7 @@ final class EmulatorTransport: G2Transport {
 
     func describeEndpoints() -> String {
         """
-        emulator G2 (gniazdo \(Self.socketPath))
+        emulator G2 (gniazdo \(path))
           ep 0x3 bulk (wyjście)
           ep 0x81 interrupt wMaxPacketSize \(G2UsbProtocol.interruptMessageSize)
           ep 0x82 bulk (dane rozszerzone)

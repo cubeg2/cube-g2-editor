@@ -5,7 +5,10 @@
 //   swift run G2EditorApp --snapshot-mutator <plik.png>              # panel zwinięty
 //   swift run G2EditorApp --snapshot-mutator <plik.png> --expanded   # panel wysunięty
 //   … --expanded --tab Session --patch <plik.pch2> --breed 3          # zakładka i hodowla
+//   … --breed 1 --amount 60                                          # suwak Amount na 60 %
+//   … --tab Generate --profile None -g2_mutator_timbre_open YES       # grupy na 0 %, składowe Timbre rozwinięte
 //   … --dark                                                          # tryb nocny
+//   … --locks 0 0                                                     # wszystkie Quick Locks zapalone
 //   … --patch <plik.pch2> --compare 5                                 # porównanie z wariacją 5
 //
 // Rysuje pusty mutator (nowy patch, domyślne ustawienia) w rozmiarze bazowym okna,
@@ -64,9 +67,29 @@ enum MutatorSnapshot {
                     state.mutatorMutate(from: generation == 0 ? nil : .child(2))
                 }
             }
+            // `--amount N` — the Amount fader at N %, with a lit child box.
+            if let flag = args.firstIndex(of: "--amount"), args.indices.contains(flag + 1),
+               let percent = Double(args[flag + 1])
+            {
+                state.mutatorAxisSetAmount(percent / 100)
+                state.mutatorAxisEndGesture()
+            }
+            // `--profile None` — one of the Profile & Groups buttons.
+            if let flag = args.firstIndex(of: "--profile"), args.indices.contains(flag + 1),
+               let profile = G2MutatorProfile(rawValue: args[flag + 1])
+            {
+                panels.mutatorPanelSettings.groupWeights = profile.weights
+            }
+            // `--locks <enabled> <solo>` — maski Quick Locks (bit zgaszony = zablokowane).
+            if let flag = args.firstIndex(of: "--locks"), args.indices.contains(flag + 2),
+               let enabled = UInt8(args[flag + 1]), let solo = UInt8(args[flag + 2])
+            {
+                state.mutatorLocks = G2MutatorLocks(enabled: enabled, solo: solo)
+            }
             let size = panels.baseWindowSize(of: .mutator) ?? .zero
             let view = MutatorPanel(state: state, panels: panels)
                 .environment(\.mutatorSnapshot, true)
+                .defaultAppStorage(UserDefaults(suiteName: suite) ?? .standard)
                 .environment(\.colorScheme, args.contains("--dark") ? .dark : .light)
                 .frame(width: size.width, height: size.height)
             let renderer = ImageRenderer(content: view)

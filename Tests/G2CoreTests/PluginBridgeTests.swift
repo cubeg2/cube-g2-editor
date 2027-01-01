@@ -2,7 +2,8 @@
 // Most dla wtyczek DAW bez Norda i bez DAW-a: prawdziwe gniazdo, klienci jak wtyczki.
 // Bramka Etapu 2: dwie instancje na dwóch slotach, trzecia na zajętym dostaje czytelny komunikat.
 
-import G2Core
+import CLibUsb
+@testable import G2Core
 @testable import G2EditorCore
 import XCTest
 
@@ -31,6 +32,166 @@ final class PluginBridgeTests: XCTestCase {
 
     override func tearDown() async throws {
         bridge.stop()
+    }
+
+    // MARK: - Fokus urządzenia po zapisie z wtyczki (#204)
+
+    /// Podłącza do mostu urządzenie w pamięci, z fokusem na slocie A.
+    private func connectDevice() async -> (DeviceConnection, RecordingTransport) {
+        let transport = RecordingTransport()
+        let manager = G2MidiManager()
+        await manager.attachTransportForTesting(transport)
+        let device = DeviceConnection(connectedTo: manager)
+        state.selectedSlot = 0
+        bridge.device = device
+        return (device, transport)
+    }
+
+    /// Zmiany na żywo idą tylko do slotu z fokusem — po zapisie do innego slotu fokus ma wrócić
+    /// na ten wybrany w edytorze, inaczej jego gałki przestają dochodzić na Norda.
+    func testPutSlotIntoAnotherSlotGivesTheFocusBack() async throws {
+        let (device, transport) = await connectDevice()
+        let plugin = try await TestPlugin.greeted(path)
+        let slot = try await plugin.ask(["type": "claim", "slot": "B"])
+        let patch = try await plugin.ask(["type": "get_slot", "slot": "B"])
+        let stored = try await plugin.ask(["type": "put_slot", "slot": "B", "patch": XCTUnwrap(patch["patch"]),
+                                           "expect_version": XCTUnwrap(slot["version"])])
+        XCTAssertEqual(stored["type"] as? String, "stored")
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertEqual(transport.frames(0x37).map { $0[3] }, [0x29], "the whole patch goes to slot B")
+        XCTAssertEqual(state.selectedSlot, 0)
+        XCTAssertEqual(device.activeSlot, 0, "the focus stays where the editor has it")
+        XCTAssertEqual(transport.frames(0x09).last?[6], 0, "and the G2 is told so")
+    }
+
+    func testLoadPatchIntoAnotherSlotGivesTheFocusBack() async throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/simplesynth001-20240802.pch2")
+        let (device, transport) = await connectDevice()
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "C"])
+        let loaded = try await plugin.ask(["type": "load_patch", "slot": "C", "path": file.path])
+        XCTAssertEqual(loaded["type"] as? String, "loaded")
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertEqual(transport.frames(0x37).map { $0[3] }, [0x2A], "the whole patch goes to slot C")
+        XCTAssertEqual(device.activeSlot, 0)
+        XCTAssertEqual(transport.frames(0x09).last?[6], 0)
+    }
+
+    /// Mute z wtyczki może zgasić slot wybrany w edytorze — oddanie fokusu go nie zapala.
+    func testGivingTheFocusBackLeavesAMutedSlotMuted() async throws {
+        let (device, _) = await connectDevice()
+        await device.setPlayingSlots([false, false, true, false])
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "B"])
+        let patch = try await plugin.ask(["type": "get_slot", "slot": "B"])
+        _ = try await plugin.ask(["type": "put_slot", "slot": "B", "patch": XCTUnwrap(patch["patch"]),
+                                  "replace": true])
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertEqual(device.activeSlot, 0)
+        XCTAssertEqual(device.playingSlots, [false, true, true, false], "only the written slot is switched on")
+    }
+
+    /// #208: "Send to G2" of a Performance plugin writes the settings after slot A and the
+    /// patches of B–D after them — the song's slots must stay as the song has them.
+    func testSendFromAPerformancePluginEndsWithTheSongsSlots() async throws {
+        var settings = G2PerformanceSettings()
+        for index in settings.slots.indices {
+            settings.slots[index].enabled = index != 3
+            settings.slots[index].keyboard = index == 0
+        }
+        state.applyPerformanceSettings(settings, name: "Song Perf", actionName: "Test")
+        let (device, _) = await connectDevice()
+        await device.setPlayingSlots([true, false, false, false])
+        let plugin = try await TestPlugin.greeted(path, host: "Logic Pro")
+        try plugin.send(["type": "claim", "performance": true])
+        let song = try await plugin.next(of: "performance")
+
+        func sendToG2() async throws {
+            for (index, slot) in ["A", "B", "C", "D"].enumerated() {
+                try plugin.send(["type": "get_slot", "slot": slot])
+                let patch = try await plugin.next(of: "slot")
+                try plugin.send(["type": "put_slot", "slot": slot, "patch": XCTUnwrap(patch["patch"]),
+                                 "replace": true])
+                _ = try await plugin.next(of: "stored")
+                if index == 0 {
+                    try plugin.send(["type": "put_performance", "name": "Song Perf",
+                                     "data": XCTUnwrap(song["data"])])
+                    _ = try await plugin.next(of: "stored_performance")
+                }
+            }
+            await device.awaitStructureSyncForTesting()
+        }
+
+        try await sendToG2()
+        XCTAssertEqual(device.playingSlots, [true, true, true, false])
+        XCTAssertEqual(device.keyboardSlots, [true, false, false, false])
+
+        // Switched on by hand since then: the same settings have to go out again.
+        await device.togglePlayingSlot(3)
+        try await sendToG2()
+        XCTAssertEqual(device.playingSlots, [true, true, true, false])
+    }
+
+    /// #209: right after connecting, the editor took the Nord's content after the song's
+    /// settings had arrived and before they went out — the window kept the old name and tempo.
+    func testSongSettingsStayOnScreenWhenTheDeviceContentArrivesBeforeTheyGoOut() async throws {
+        var settings = G2PerformanceSettings()
+        settings.masterClock = 120
+        state.rememberPerformanceFile(data: PatchParser.emptyPerformanceFile)
+        state.applyPerformanceSettings(settings, name: "Song Perf", actionName: "Test")
+        let (device, _) = await connectDevice()
+        let plugin = try await TestPlugin.greeted(path, host: "Logic Pro")
+        try plugin.send(["type": "claim", "performance": true])
+        let song = try await plugin.next(of: "performance")
+
+        let (gate, open) = AsyncStream.makeStream(of: Void.self)
+        device.queueAfterStructureSync { _ in for await _ in gate {} }
+        try plugin.send(["type": "put_performance", "name": "Song Perf", "data": XCTUnwrap(song["data"])])
+        _ = try await plugin.next(of: "stored_performance")
+        var old = G2PerformanceSettings()
+        old.masterClock = 142
+        state.loadFromDevice(patches: state.slots, performanceName: "-----", performance: old)
+        open.finish()
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertEqual(device.clockBPM, 120)
+        XCTAssertEqual(state.performance.masterClock, 120, "the window shows what the G2 got")
+        XCTAssertEqual(state.performanceName, "Song Perf")
+    }
+
+    /// The DAW's tempo reaches the G2 as MIDI clock; a plugin that still sends it over the bridge
+    /// changes nothing and gets no error back.
+    func testTransportFromAPluginIsIgnored() async throws {
+        let (device, transport) = await connectDevice()
+        let before = device.clockBPM
+        let plugin = try await TestPlugin.greeted(path, host: "Logic Pro")
+        _ = try await plugin.ask(["type": "claim", "slot": "A"])
+
+        try plugin.send(["type": "transport", "bpm": 99, "playing": true])
+        try plugin.send(["type": "clock_follow", "on": true])
+        let reply = try await plugin.ask(["type": "get_slot", "slot": "A"])
+        await device.awaitStructureSyncForTesting()
+
+        XCTAssertNotEqual(reply["type"] as? String, "error")
+        XCTAssertTrue(transport.frames(0x3F).isEmpty, "nothing goes to the G2")
+        XCTAssertEqual(device.clockBPM, before)
+    }
+
+    /// The user quit the editor: every plugin hears it before the socket closes, so it waits for
+    /// "Open Editor" instead of starting the editor again by itself (user, 2026-11-29).
+    func testQuitIsAnnouncedToEveryPlugin() async throws {
+        let first = try await TestPlugin.greeted(path)
+        let second = try await TestPlugin.greeted(path)
+        try await waitUntil { self.bridge.clients.count == 2 }
+
+        bridge.announceQuit()
+
+        _ = try await first.next(of: "editor_quit")
+        _ = try await second.next(of: "editor_quit")
     }
 
     func testHelloAnswersWithProtocolAndEditorName() async throws {
@@ -556,6 +717,86 @@ final class PluginBridgeTests: XCTestCase {
         try plugin.send(["type": "automate", "values": [[1, 0, 6], [0, 0, 2]]])
         try await waitUntil { self.state.slots[0].activeVariation == 2 }
         XCTAssertNotEqual(state.slots[1].activeVariation, 5)
+    }
+
+    // MARK: - Fader wariacji z DAW-a
+
+    /// Slot A z morfem 1 na 0 w pierwszej wariacji i na 100 w piątej.
+    private func makeFadePatch() {
+        for variation in 0 ..< G2Patch.initVariation {
+            state.selectVariation(variation, slot: 0)
+            state.setMorphDial(0, value: variation == 4 ? 100 : 0, slot: 0)
+        }
+        state.selectVariation(0, slot: 0)
+    }
+
+    func testDAWFadesBetweenTwoChosenVariations() async throws {
+        makeFadePatch()
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "A"])
+        _ = try await plugin.nextAutomation()
+        // Sama para nic nie zmienia w brzmieniu.
+        try plugin.send(["type": "automate", "values": [[0, 32, 1], [0, 33, 0], [0, 34, 4]]])
+        try await waitUntil { self.state.variationFade(slot: 0) == VariationFade(pair: true, from: 0, to: 4) }
+        XCTAssertEqual(state.slots[0].activeVariation, 0)
+
+        try plugin.send(["type": "automate", "values": [[0, 31, 0.5]]])
+        try await waitUntil { self.state.slots[0].morphDial(0, in: G2Patch.mutatorVariation) == 50 }
+        XCTAssertEqual(state.slots[0].activeVariation, G2Patch.mutatorVariation)
+        try plugin.send(["type": "automate", "values": [[0, 31, 1]]])
+        try await waitUntil { self.state.slots[0].activeVariation == 4 }
+    }
+
+    /// Wtyczka nie może dostać „wariacji 10” (nagrałaby skok na ósmą) ani gałek jako ruchu ręki.
+    func testEditorFaderIsReportedAsTheFadeAndNotAsKnobMoves() async throws {
+        makeFadePatch()
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "A"])
+        _ = try await plugin.nextAutomation()
+        state.toggleCompare(with: 4, slot: 0)
+        state.moveVariationFader(to: 0.5, slot: 0)
+        let moving = try await plugin.nextAutomation()
+        XCTAssertEqual(moving["touch"] as? Bool, true)
+        let ids = (moving["values"] as? [[Any]] ?? []).compactMap { $0[0] as? Int }
+        XCTAssertTrue(ids.contains(PluginAutomation.fade))
+        XCTAssertTrue(ids.contains(PluginAutomation.fadeTo))
+        XCTAssertTrue(ids.allSatisfy(PluginAutomation.fades.contains), "only the fader moves: \(ids)")
+
+        state.moveVariationFader(to: 1, slot: 0)
+        state.endVariationFaderGesture(slot: 0)
+        let last = try await plugin.nextAutomation()
+        XCTAssertEqual(last["touch"] as? Bool, true, "the end of the travel is recorded as well")
+        XCTAssertEqual((last["values"] as? [[Any]])?.first?[1] as? Int, 1)
+        let rest = try await plugin.nextAutomation()
+        XCTAssertEqual(rest["touch"] as? Bool, false)
+        XCTAssertEqual(rest["fade"] as? Bool, true)
+        let variation = (rest["values"] as? [[Any]])?.first { $0[0] as? Int == PluginAutomation.variation }
+        XCTAssertEqual(variation?[1] as? Int, 4)
+    }
+
+    func testMutatorSoundIsNotReportedAsAVariation() async throws {
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "A"])
+        _ = try await plugin.nextAutomation()
+        state.audition(state.currentIndividual(), registerUndo: false)
+        state.setMorphDial(0, value: 33, slot: 0)
+        let change = try await plugin.nextAutomation()
+        let ids = (change["values"] as? [[Any]] ?? []).compactMap { $0[0] as? Int }
+        XCTAssertFalse(ids.contains(PluginAutomation.variation))
+    }
+
+    func testFadeSetupOfTheProjectIsKeptWithoutPlaying() async throws {
+        makeFadePatch()
+        let plugin = try await TestPlugin.greeted(path)
+        _ = try await plugin.ask(["type": "claim", "slot": "A"])
+        try plugin.send(["type": "fade_setup", "slot": "A", "values": [[31, 0.5], [32, 1], [33, 2], [34, 4]]])
+        try await waitUntil {
+            self.state.variationFade(slot: 0) == VariationFade(pair: true, from: 2, to: 4, amount: 0.5)
+        }
+        XCTAssertEqual(state.slots[0].activeVariation, 0)
+        try plugin.send(["type": "fade_setup", "slot": "B", "values": [[32, 1]]])
+        _ = try await plugin.ask(["type": "learn", "on": false])
+        XCTAssertFalse(state.variationFade(slot: 1).pair, "the slot of another plug-in stays")
     }
 
     func testLearnAssignsTheNextMovedParameter() async throws {
@@ -1174,6 +1415,55 @@ final class PluginBridgeTests: XCTestCase {
 }
 
 /// Klient jak wtyczka: JSON po linii. Czyta poza głównym wątkiem, bo most odpowiada z głównego.
+/// Udawany Nord: każda ramka dostaje `OK`, wysyłka slotu (`0x37`) — numer sesji slotu (`0x36`).
+private final class RecordingTransport: G2Transport {
+    private var queue: [[UInt8]] = []
+    private var written: [[UInt8]] = []
+    private let okFrame: [UInt8] = [0x62, 0x01, 0x0C, 0x00, 0x7F, 0x8C, 0xAD] + [UInt8](repeating: 0, count: 9)
+
+    private func sessionReply(slot: UInt8) -> [UInt8] {
+        let body: [UInt8] = [0x01, 0x08 + slot, 0x40, 0x36, slot, 0x03]
+        let crc = G2UsbProtocol.crc16(body)
+        let data = body + [UInt8(crc >> 8), UInt8(crc & 0xFF)]
+        let packet = [UInt8(data.count << 4) | 0x02] + data
+        return packet + [UInt8](repeating: 0, count: 16 - packet.count)
+    }
+
+    func open() throws {}
+    func close() {}
+
+    func write(_ frame: inout [UInt8], endpoint _: UInt8, timeout _: UInt32) -> (code: Int32, length: Int32) {
+        written.append(frame)
+        let isUpload = frame.count > 5 && frame[5] == 0x37
+        queue.append(isUpload ? sessionReply(slot: frame[3] & 0x03) : okFrame)
+        return (0, Int32(frame.count))
+    }
+
+    func read(_ buffer: inout [UInt8], endpoint: UInt8, timeout _: UInt32) -> (code: Int32, length: Int32) {
+        guard endpoint == G2UsbProtocol.endpointInterrupt, !queue.isEmpty else {
+            return (LIBUSB_ERROR_TIMEOUT.rawValue, 0)
+        }
+        let packet = queue.removeFirst()
+        for (index, byte) in packet.enumerated() {
+            buffer[index] = byte
+        }
+        return (0, Int32(packet.count))
+    }
+
+    func clearHalt(endpoint _: UInt8) -> Int32 {
+        0
+    }
+
+    func describeEndpoints() -> String {
+        "recording"
+    }
+
+    /// Ramka: `[długość:2][0x01][adresat][sesja][podkomenda]…`
+    func frames(_ subCommand: UInt8) -> [[UInt8]] {
+        written.filter { $0.count > 5 && $0[5] == subCommand }
+    }
+}
+
 private final class TestPlugin: @unchecked Sendable {
     private let fd: Int32
     private var pending = Data()
@@ -1208,7 +1498,7 @@ private final class TestPlugin: @unchecked Sendable {
     func next() async throws -> [String: Any] {
         while true {
             let message = try await any()
-            if !["automation", "sequencers", "pages", "display", "focus", "keyboard_slots", "arp", "rhythm_bank", "playhead"].contains(message["type"] as? String) { return message }
+            if !["automation", "fade_stops", "sequencers", "pages", "display", "focus", "keyboard_slots", "arp", "rhythm_bank", "playhead"].contains(message["type"] as? String) { return message }
         }
     }
 

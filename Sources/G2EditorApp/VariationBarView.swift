@@ -51,7 +51,7 @@ struct VariationBarView: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
+        TopBarFoldingGroup(spacing: 6) {
             // Przyciski na dawnej wysokości, fader pod nimi jako nakładka — jak podpis nad
             // nimi, nie bierze miejsca w układzie, wchodzi w wolne pole pod przyciskami,
             // które zostawia wysoka gałka Vol (Kuba 2026-11-03: przyciski mają nie skakać).
@@ -65,14 +65,14 @@ struct VariationBarView: View {
                 VariationFaderView(state: state, slot: slot)
                     .alignmentGuide(.bottom) { $0[.top] - 2 }
             }
-            TopBarButton(content: .text("Init")) {
+            TopBarButton(content: .text("Init"), fillsWidth: true) {
                 focusing { state.copyVariation(from: G2Patch.initVariation, to: active, slot: slot) }
             }
             .help("Recall the init values into \(activeName.lowercased())")
             // Z edytora BVerhue (Clavia go nie ma): pomarańczowy, bo zapomniany zmienia
             // po cichu wszystkie osiem wariacji przy każdym ruchu gałki.
             TopBarButton(content: .text("Edit all"), isOn: state.editAllVariationSlots.contains(slot),
-                         tint: .orange)
+                         tint: .orange, fillsWidth: true)
             {
                 focusing { state.toggleEditAllVariations(slot: slot) }
             }
@@ -88,7 +88,7 @@ struct VariationBarView: View {
 
     /// „Zapisz to, co słychać, do wariacji N” — brzmienie znalezione faderem „pomiędzy”.
     private var storeMenu: some View {
-        Menu("Store Fader Sound To") {
+        Menu("Save Fader Sound To") {
             ForEach(0 ..< 8, id: \.self) { variation in
                 Button("Variation \(variation + 1)") {
                     focusing { state.storeVariationFaderSound(to: variation, slot: slot) }
@@ -128,8 +128,11 @@ struct VariationBarView: View {
                     .allowsHitTesting(false)
             }
         }
-        .help(compared ? "Variation \(variation + 1) – compared (Shift-click or Esc to stop)"
-            : "Variation \(variation + 1) – Shift-click to compare with \(activeName.lowercased())")
+        .help(helpTip("Variation \(variation + 1)" + (compared ? " – compared" : ""),
+                      compared ? "Shift-click or Esc: stop comparing (hold Option to see all the values)"
+                          : "Shift-click: compare with \(activeName.lowercased())",
+                      fading ? "Right-click: save the fader sound in a variation"
+                          : "Right-click: copy \(activeName.lowercased()) to another variation"))
     }
 
     private var compareMenu: some View {

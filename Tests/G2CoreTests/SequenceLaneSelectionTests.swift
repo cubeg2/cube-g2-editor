@@ -1,84 +1,49 @@
-// SequenceLaneSelectionTests.swift — Finder-style selection of the lanes in the All tab.
+// SequenceLaneSelectionTests.swift — which rows of the All view the tools work on.
 
 @testable import G2Core
 import XCTest
 
 final class SequenceLaneSelectionTests: XCTestCase {
-    private let order = [10, 20, 30, 40, 50, 60, 70]
+    private let order = [10, 20, 30, 40]
 
-    private func click(_ selection: inout SequenceLaneSelection, _ id: Int, shift: Bool = false, command: Bool = false) {
-        selection.click(id, order: order, shift: shift, command: command)
+    private func clicked(_ ids: [(id: Int, adding: Bool)], from start: SequenceLaneSelection<Int> = .init(active: 10)) -> SequenceLaneSelection<Int> {
+        var selection = start
+        for click in ids {
+            selection.click(click.id, adding: click.adding, order: order)
+        }
+        return selection
     }
 
-    func testPlainClickSelectsOneAndClickingItAgainClears() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 30)
-        XCTAssertEqual(selection.selected, [30])
-        XCTAssertEqual(selection.anchor, 30)
-        click(&selection, 50)
-        XCTAssertEqual(selection.selected, [50])
-        click(&selection, 50)
-        XCTAssertEqual(selection.selected, [])
-        XCTAssertNil(selection.anchor)
+    func testAClickChoosesOneRow() {
+        let selection = clicked([(20, true), (30, true), (40, false)])
+        XCTAssertEqual(selection.active, 40)
+        XCTAssertEqual(selection.selected, [40])
+        XCTAssertEqual(clicked([(40, false)], from: selection), selection, "the same click again changes nothing")
     }
 
-    func testCommandClickAddsAndRemovesSingleLanes() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 10)
-        click(&selection, 40, command: true)
-        click(&selection, 60, command: true)
-        XCTAssertEqual(selection.selected, [10, 40, 60])
-        click(&selection, 40, command: true)
-        XCTAssertEqual(selection.selected, [10, 60])
-        XCTAssertEqual(selection.anchor, 40)
+    func testAClickOnOneOfSeveralLeavesOnlyThatOne() {
+        XCTAssertEqual(clicked([(20, true), (30, true), (30, false)]).selected, [30])
     }
 
-    func testShiftClickSelectsEverythingBetweenTheAnchorAndTheClickedLane() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 20)
-        click(&selection, 50, shift: true)
-        XCTAssertEqual(selection.selected, [20, 30, 40, 50])
-        // The other way round, and the range replaces what was selected.
-        click(&selection, 70)
-        click(&selection, 40, shift: true)
-        XCTAssertEqual(selection.selected, [40, 50, 60, 70])
+    func testAddingKeepsTheActiveRow() {
+        let selection = clicked([(20, false), (40, true), (10, true)])
+        XCTAssertEqual(selection.active, 20)
+        XCTAssertEqual(selection.selected, [10, 20, 40])
+        XCTAssertEqual(clicked([(40, true)], from: selection).selected, [10, 20])
     }
 
-    func testShiftClickKeepsTheAnchorSoTheRangeCanBeMoved() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 20)
-        click(&selection, 60, shift: true)
-        XCTAssertEqual(selection.selected, [20, 30, 40, 50, 60])
-        click(&selection, 30, shift: true)
-        XCTAssertEqual(selection.selected, [20, 30])
-        XCTAssertEqual(selection.anchor, 20)
+    func testTakingOutTheActiveRowMakesAnotherOneActive() {
+        let selection = clicked([(20, false), (40, true), (30, true), (20, true)])
+        XCTAssertEqual(selection.active, 30)
+        XCTAssertEqual(selection.selected, [30, 40])
     }
 
-    func testCommandShiftClickAddsTheRangeToTheSelection() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 10)
-        click(&selection, 40, command: true)
-        click(&selection, 60, shift: true, command: true)
-        XCTAssertEqual(selection.selected, [10, 40, 50, 60])
+    func testTheLastRowStays() {
+        XCTAssertEqual(clicked([(10, true)]).selected, [10])
     }
 
-    func testShiftClickWithoutAUsableAnchorActsLikeCommandClick() {
-        var selection = SequenceLaneSelection()
-        click(&selection, 30, shift: true)
-        XCTAssertEqual(selection.selected, [30])
-        XCTAssertEqual(selection.anchor, 30)
-        // An anchor that is no longer in the list (the lane was removed).
-        var stale = SequenceLaneSelection(selected: [99], anchor: 99)
-        click(&stale, 40, shift: true)
-        XCTAssertEqual(stale.selected, [99, 40])
-    }
-
-    func testSelectGroupSelectsExactlyThoseAndAnchorsOnTheFirst() {
-        var selection = SequenceLaneSelection(selected: [70], anchor: 70)
-        selection.select([20, 30, 40])
-        XCTAssertEqual(selection.selected, [20, 30, 40])
-        XCTAssertEqual(selection.anchor, 20)
-        click(&selection, 60, shift: true)
-        XCTAssertEqual(selection.selected, [20, 30, 40, 50, 60])
+    /// A sequencer chosen in the list on the left: the rows ticked before do not count any more.
+    func testRowsTickedBesideAnotherActiveOneDoNotCount() {
+        XCTAssertEqual(SequenceLaneSelection(active: 30, selected: [10, 20]).selected, [30])
     }
 }

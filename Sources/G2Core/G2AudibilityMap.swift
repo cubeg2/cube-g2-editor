@@ -169,9 +169,10 @@ public struct G2AudibilityMap: Equatable, Sendable {
         74: [0: 1], // WaveWrap: AmountMod→Mod
         87: [1: 1], // FltLP: FreqMod→Pitch
         92: [1: 1], // FltClassic: PitchMod→PitchVar
+        97: [3: 1], // OscA: PitchMod→PitchVar
         98: [1: 1], // FreqShift: ShiftMod→Shift
         102: [0: 1, 2: 2, 8: 3], // FltPhase: PitchMod→PitchVar, SpreadMod→Spr, FBMod→FB
-        106: [3: 1, 6: 2], // OscNoise: PitchMod→PitchVar, WidthMod→Width
+        106: [3: 1, 5: 2], // OscNoise: PitchMod→PitchVar, WidthMod→Width
         113: [1: 1], // Fade1-2: MixMod→Mod
         114: [1: 2], // Fade2-1: MixMod→Mod
         118: [2: 1], // Digitizer: RateMod→Rate

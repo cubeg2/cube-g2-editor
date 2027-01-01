@@ -145,10 +145,15 @@ final class DropTargetNSView: NSView {
             guard let url = FinderOpen.patchFile(in: files) else { return false }
             // Pytanie o zapis zmian dopiero po zakończeniu przeciągania — modalne okno
             // w trakcie trzymałoby Findera w zawieszeniu.
-            DispatchQueue.main.async { FinderOpen.shared.open(url) }
+            DispatchQueue.main.async { [window] in
+                NordSessions.shared.activate(window: window)
+                FinderOpen.shared.open(url)
+            }
             return true
         }
         guard let string = sender.draggingPasteboard.string(forType: .string) else { return false }
+        // Gałka, blok albo moduł upuszczony na okno innego Norda: panele idą za tym oknem.
+        NordSessions.shared.activate(window: window)
         if let drag = Self.patchDrag(sender) {
             onDropPatch?(drag)
             return onDropPatch != nil
@@ -366,7 +371,7 @@ struct SeqScrollHandlerRepresentable: NSViewRepresentable {
 
 // MARK: - Prawy klawisz i dwuklik nad kanwą
 
-/// Przechwytuje `rightMouseDown` i drugie kliknięcie lewym nad kanwą i podaje punkt
+/// Przechwytuje drugie kliknięcie lewym nad kanwą i podaje punkt
 /// w układzie patcha. Ta sama konstrukcja co `SeqScrollWheelNSView`: `hitTest` zwraca
 /// nil, więc widok jest przezroczysty dla zwykłych kliknięć, a zdarzenie łapie lokalny
 /// monitor.
@@ -376,7 +381,7 @@ struct SeqScrollHandlerRepresentable: NSViewRepresentable {
 final class CanvasRightClickNSView: NSView {
     var zoom: CGFloat = 1.0
     /// Zwraca `true`, gdy klik został obsłużony — wtedy zdarzenie nie leci dalej.
-    var onRightClick: ((CGPoint) -> Bool)?
+    /// Prawego klawisza widok nie łapie: od 2026-12-09 zawsze należy do menu kontekstowego.
     var onDoubleClick: ((CGPoint) -> Bool)?
 
     private var monitor: Any?
@@ -395,7 +400,7 @@ final class CanvasRightClickNSView: NSView {
             // guard let self, nie optional chaining — patrz komentarz przy
             // SeqScrollWheelNSView: `NSEvent??` spłaszczone do `nil` jest nie do
             // odróżnienia od zwolnionego self i `?? event` przywracałoby zdarzenie.
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
                 guard let self else { return event }
                 return self.handleClick(event)
             }
@@ -407,9 +412,7 @@ final class CanvasRightClickNSView: NSView {
 
     private func handleClick(_ event: NSEvent) -> NSEvent? {
         guard let myWindow = window, event.window === myWindow else { return event }
-        let handler = event.type == .rightMouseDown ? onRightClick
-            : event.clickCount == 2 ? onDoubleClick : nil
-        guard let handler else { return event }
+        guard event.clickCount == 2, let handler = onDoubleClick else { return event }
         let viewPt = convert(event.locationInWindow, from: nil)
         // Poza kanwą (paski, panele boczne) nie ma czego trafiać.
         guard bounds.contains(viewPt) else { return event }
@@ -420,7 +423,6 @@ final class CanvasRightClickNSView: NSView {
 
 struct CanvasRightClickRepresentable: NSViewRepresentable {
     let zoom: CGFloat
-    var onRightClick: ((CGPoint) -> Bool)?
     var onDoubleClick: ((CGPoint) -> Bool)?
 
     func makeNSView(context _: Context) -> CanvasRightClickNSView {
@@ -429,7 +431,6 @@ struct CanvasRightClickRepresentable: NSViewRepresentable {
 
     func updateNSView(_ v: CanvasRightClickNSView, context _: Context) {
         v.zoom = zoom
-        v.onRightClick = onRightClick
         v.onDoubleClick = onDoubleClick
     }
 }
@@ -452,6 +453,21 @@ final class CanvasZoomPanController: CanvasZoomRequesting {
         } else {
             onZoomChange?(newZoom)
         }
+    }
+
+    /// The middle of what is on screen, in the canvas's own points; `nil` before the view is there.
+    var visibleCenter: CGPoint? {
+        view.map { CGPoint(x: $0.visibleRect.midX / $0.zoom, y: $0.visibleRect.midY / $0.zoom) }
+    }
+
+    /// The keys go back to the canvas after a small window of its own closed.
+    func takeKeysBack() {
+        view?.releaseFocusAfterPopover()
+    }
+
+    /// Brings a part of the canvas (in its own points, without zoom) into view.
+    func reveal(_ rect: CGRect) {
+        view?.reveal(rect)
     }
 }
 
@@ -617,6 +633,19 @@ final class CanvasZoomPanNSView: NSView {
         }
     }
 
+    /// The same after a popover closes: the window becomes key again and the cursor lands in the
+    /// patch name, so the next key would go there. The moment is not fixed, hence the few tries.
+    /// A click in the editor window decides about the focus itself.
+    func releaseFocusAfterPopover() {
+        guard let window else { return }
+        if let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window { return }
+        for delay in [0, 0.03, 0.08, 0.15, 0.25] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+            }
+        }
+    }
+
     // MARK: - Space = rączka (hand tool)
 
     private func handleKeyEvent(_ event: NSEvent) -> NSEvent? {
@@ -726,6 +755,16 @@ final class CanvasZoomPanNSView: NSView {
         clip.setBoundsOrigin(NSPoint(x: min(max(0, origin.x), maxX),
                                      y: min(max(0, origin.y), maxY)))
         scrollView.reflectScrolledClipView(clip)
+    }
+
+    /// Leaves the view alone when the whole rect is already on screen, clear of the Find bar;
+    /// otherwise puts it in the middle.
+    func reveal(_ rect: CGRect) {
+        guard let scrollView = enclosingScrollView, let document = scrollView.documentView else { return }
+        let target = convert(rect.applying(CGAffineTransform(scaleX: zoom, y: zoom)), to: document)
+        let visible = scrollView.contentView.bounds
+        guard !visible.insetBy(dx: 10, dy: 45).contains(target) else { return }
+        scrollTo(NSPoint(x: target.midX - visible.width / 2, y: target.midY - visible.height / 2), in: scrollView)
     }
 
     /// Zmienia zoom zachowując pozycję `anchorDocPoint` (w lokalnych/document coords,

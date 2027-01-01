@@ -9,7 +9,7 @@ extension PatchCanvasView {
     func findModuleBody(at point: CGPoint) -> ModuleHit? {
         let ro = rowOffset
         let mods = modules
-        for module in mods {
+        for module in mods where PatchLayout.isNear(module, def: moduleDefinition(module.typeID), point: point, margin: 0, rowOffset: ro) {
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
             if rect.contains(point) {
@@ -296,7 +296,7 @@ extension PatchCanvasView {
         var best: ConnectorEndpoint?
         var bestDist = hitR
 
-        for module in mods {
+        for module in mods where PatchLayout.isNear(module, def: moduleDefinition(module.typeID), point: point, margin: hitR * 2, rowOffset: ro) {
             guard let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID) else { continue }
             for (i, conn) in ui.inputs.enumerated() {
                 let c = PatchLayout.connectorCenter(module: module, def: moduleDefinition(module.typeID),
@@ -330,7 +330,7 @@ extension PatchCanvasView {
             byID[m.id] = m
         }
         let ro = rowOffset
-        let threshold: CGFloat = UIMetrics.cableWidth + 3.0
+        let threshold: CGFloat = UIMetrics.cableWidth * max(1, CGFloat(cableTone.width)) + 3.0
 
         for cable in cables {
             guard !hiddenColors.contains(cable.color) else { continue }
@@ -340,6 +340,7 @@ extension PatchCanvasView {
                                                  rowOffset: ro)
             let p2 = PatchLayout.connectorCenter(module: dst, def: moduleDefinition(dst.typeID),
                                                  connIndex: cable.toConnector, isOutput: false, rowOffset: ro)
+            guard Self.cableBounds(from: p1, to: p2, shakeX: threshold).insetBy(dx: 0, dy: -threshold).contains(point) else { continue }
             if nearestDistanceToCable(point: point, p1: p1, p2: p2) < threshold {
                 return cable
             }
@@ -441,7 +442,7 @@ extension PatchCanvasView {
         let ro = rowOffset
         let mods = modules
 
-        for module in mods {
+        for module in mods where PatchLayout.isNear(module, def: moduleDefinition(module.typeID), point: lp, margin: 6, rowOffset: ro) {
             guard let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID) else { continue }
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
@@ -532,9 +533,12 @@ extension PatchCanvasView {
                 let fallback = (d?.paramNames.indices.contains(btn.codeRef) == true)
                     ? d!.paramNames[btn.codeRef] : ""
                 // InfoFunc:9 = Loop/1-Cycle (ikonowy, options=[]) → opis zależny od stanu
+                // Wartość ponad zakresem dostaje napis ostatniego stanu, jak na przycisku.
+                let lastState = flatButtonStates(btn, module: module) - 1
                 let flatOpts: [String]? = btn.infoFunc == 9
                     ? ["1-Cycle", "Loop"]
-                    : (btn.options.isEmpty ? nil : btn.options.map { expandedButtonFlatLabel($0) })
+                    : (btn.options.isEmpty ? nil : btn.options.indices
+                        .map { expandedButtonFlatLabel(btn.options[min($0, lastState)]) })
                 return ParamHoverHit(moduleID: module.id, paramIndex: btn.codeRef,
                                      infoFunc: -1, paramName: fallback,
                                      isKnob: false,

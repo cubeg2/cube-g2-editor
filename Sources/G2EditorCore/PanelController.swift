@@ -53,6 +53,19 @@ public final class PanelController {
         /// module's context menu or Patch ▸ Sequence Editor; follows the clicked sequencer
         /// unless pinned → [[Docs/roadmap]] "Sequence Editor".
         case sequenceEditor
+        /// All parameters that follow the morphs in this variation, with their ranges.
+        case morphs
+        /// The meters of all modules of a slot: the last half minute, clips, peaks per variation.
+        case levels
+        /// The hand in front of the camera turns morph knobs → [[Docs/ui/hand-control]].
+        case handControl
+
+        /// The window buttons of the top bar, in their order from the left. The user may hide any
+        /// of them (`hiddenTopBarButtons`), so every panel here must also stand in a menu.
+        public static let topBarButtons: [Panel] = [
+            .parameterPages, .parameterOverview, .morphs, .levels, .patchAdjuster, .mutator,
+            .dsp, .keyboard, .sequenceEditor, .colors, .spectrogram, .xyPlot, .handControl,
+        ]
 
         /// Szerokość pasa szuflad. **Obie szuflady zajmują ten sam pas ekranu**, więc mają
         /// tę samą szerokość — a bierze się ona z biblioteki modułów z podglądami, bo tam
@@ -89,6 +102,9 @@ public final class PanelController {
             case .xyPlot: "X-Y Plot"
             case .mutatorTree: "Evolution Tree"
             case .sequenceEditor: "Sequence Editor"
+            case .morphs: "Morphs"
+            case .levels: "Levels"
+            case .handControl: "Hand Control"
             }
         }
 
@@ -116,7 +132,12 @@ public final class PanelController {
             case .mutatorTree: "arrow.triangle.branch"
             // Vertical sliders, like the step faders — available since macOS 11.
             case .sequenceEditor: "slider.vertical.3"
-                // A wave drawn as a path — available since macOS 11.
+            // One point leading to several, like a morph to its knobs — since macOS 11.
+            case .morphs: "point.3.connected.trianglepath.dotted"
+            // Bars of different heights, like the history of a meter — since macOS 11.
+            case .levels: "chart.bar.fill"
+            // Since macOS 11.
+            case .handControl: "hand.raised.fill"
             }
         }
 
@@ -137,7 +158,10 @@ public final class PanelController {
             case .spectrogram: 640
             case .xyPlot: 300
             case .mutatorTree: 420
-            case .sequenceEditor: 760
+            case .sequenceEditor: 1360
+            case .morphs: 720
+            case .levels: 680
+            case .handControl: 340
             }
         }
 
@@ -158,7 +182,9 @@ public final class PanelController {
             case .mutator: CGSize(width: 496, height: 509)
             // Belka 22 + klamra 12 + klawisze 64 + odstępy i marginesy → patrz `KeyboardPanel`.
             case .keyboard: CGSize(width: 740, height: 128)
-            case .parameterOverview: CGSize(width: 530, height: 765)
+            // +22 pt od 2026-12-01: rząd Auto Assign / Clear Selected — musi się zgadzać
+            // z `ParameterOverviewMetrics.contentSize`, inaczej górny rząd chowa się pod paskiem tytułu.
+            case .parameterOverview: CGSize(width: 530, height: 787)
             case .patchAdjuster: CGSize(width: 530, height: 84)
             // Siatka 6 × 4 próbek z paskiem pod spodem i marginesem 12 pt dookoła — patrz
             // `ColorsPanel`. Do 2026-09-27 okno było 232 × 190: pusty pas z prawej i u dołu.
@@ -170,7 +196,7 @@ public final class PanelController {
         /// Wysokość okna panelu przy pierwszym otwarciu — dla paneli o stałym
         /// rozmiarze to po prostu ich wysokość.
         public var defaultWindowHeight: CGFloat {
-            fixedWindowSize?.height ?? (squareWindowFooter.map { defaultWidth + $0 } ?? 420)
+            fixedWindowSize?.height ?? (squareWindowFooter.map { defaultWidth + $0 } ?? (minWindowSize.map { max(420, $0.height) } ?? 420))
         }
 
         /// Okno z kwadratem na górze, przy każdym powiększeniu — wykres X-Y ma dwie osie tej
@@ -200,8 +226,16 @@ public final class PanelController {
         public var minWindowSize: CGSize? {
             switch self {
             case .dsp: CGSize(width: 300, height: 330)
-            // Toolbar row of the Sequence Editor fits from this width on.
-            case .sequenceEditor: CGSize(width: 720, height: 490)
+            // The Sequence Editor stands in three columns (sequencers, steps, Create); narrower than this the tools
+            // over the steps and the chord hints would be cut (measured 2027-01-01: a value sequencer needs 1259).
+            case .sequenceEditor: CGSize(width: 1280, height: 700)
+            // The rows need this width; the height follows them (`PanelWindows.fitHeight`),
+            // this is the lowest: no knob under any morph.
+            case .morphs: CGSize(width: 600, height: 100)
+            // The height follows the rows (`PanelWindows.fitHeight`); this is one of them.
+            case .levels: CGSize(width: 560, height: 91)
+            // The height follows the content (`PanelWindows.fitHeight`).
+            case .handControl: CGSize(width: 320, height: 200)
             // Header + 3D view (190) + Position group + Motion/Layer row (2 × 24 + gaps) + Row group (bars 132)
             // + hint + margins.
             default: nil
@@ -249,7 +283,7 @@ public final class PanelController {
     }
 
     public static let minPanelWidth: CGFloat = 200
-    public static let maxPanelWidth: CGFloat = 560
+    public nonisolated static let maxPanelWidth: CGFloat = 560
 
     /// Wysunięta szuflada; `nil` = żadna. **Wysunięta jest dokładnie jedna.**
     public private(set) var drawer: Panel? {
@@ -273,6 +307,29 @@ public final class PanelController {
         }
     }
 
+    /// Window buttons the user took off the top bar (right-click on them, or View ▸ Top Bar Buttons).
+    /// The hidden ones are saved, not the shown ones: a window added in a later version then
+    /// appears in the bar by itself. Hiding a button closes nothing and disables nothing.
+    public private(set) var hiddenTopBarButtons: Set<Panel> = [] {
+        didSet {
+            guard hiddenTopBarButtons != oldValue else { return }
+            defaults.set(hiddenTopBarButtons.map(\.rawValue).sorted(), forKey: Self.hiddenButtonsKey)
+        }
+    }
+
+    /// The buttons to draw, in order; empty when the user hid them all.
+    public var visibleTopBarButtons: [Panel] {
+        Panel.topBarButtons.filter { !hiddenTopBarButtons.contains($0) }
+    }
+
+    public func setTopBarButton(_ panel: Panel, shown: Bool) {
+        if shown { hiddenTopBarButtons.remove(panel) } else { hiddenTopBarButtons.insert(panel) }
+    }
+
+    public func showAllTopBarButtons() {
+        hiddenTopBarButtons = []
+    }
+
     /// Wysunięty panel „Mutation settings" z prawej strony okna Patch Mutator.
     /// Zwinięty = okno dokładnie takie jak Standard. Zapamiętany między uruchomieniami.
     public var mutatorSettingsOpen: Bool {
@@ -291,11 +348,14 @@ public final class PanelController {
             defaults.set(mutatorPanelSettings.poolOperations.map(\.rawValue).sorted(), forKey: Self.poolOperationsKey)
             let weights = G2MutatorGroup.allCases.map { ($0.rawValue, mutatorPanelSettings.groupWeights[$0]) }
             defaults.set(Dictionary(uniqueKeysWithValues: weights), forKey: Self.groupWeightsKey)
+            let parts = G2MutatorTimbrePart.allCases.map { ($0.rawValue, mutatorPanelSettings.groupWeights[$0]) }
+            defaults.set(Dictionary(uniqueKeysWithValues: parts), forKey: Self.timbrePartsKey)
             let anchors = mutatorPanelSettings.anchors
             defaults.set(anchors.knobAssigned, forKey: Self.anchorKnobsKey)
             defaults.set(anchors.rootPitch ?? -1, forKey: Self.anchorPitchKey)
-            defaults.set(anchors.loudness ?? 0, forKey: Self.anchorLoudnessKey)
+            defaults.set(Self.storedLoudness(anchors.loudness), forKey: Self.anchorLoudnessKey)
             defaults.set(anchors.tempoGrid, forKey: Self.anchorTempoKey)
+            defaults.set(anchors.clean, forKey: Self.anchorCleanKey)
             defaults.set(mutatorPanelSettings.axisTarget.rawValue, forKey: Self.axisTargetKey)
             defaults.set(mutatorPanelSettings.familySpacing.rawValue, forKey: Self.familySpacingKey)
             defaults.set(mutatorPanelSettings.smoothAxis.rawValue, forKey: Self.smoothAxisKey)
@@ -326,14 +386,22 @@ public final class PanelController {
 
     private static let drawerKey = "g2_panel_drawer"
     private static let windowsKey = "g2_panel_windows"
+    private static let hiddenButtonsKey = "g2_top_bar_hidden_buttons"
     private static let mutatorSettingsKey = "g2_mutator_settings_open"
     private static let onlyAudibleKey = "g2_mutator_only_audible"
     private static let poolSizeKey = "g2_mutator_pool_size"
     private static let poolOperationsKey = "g2_mutator_pool_operations"
     private static let groupWeightsKey = "g2_mutator_group_weights"
+    private static let timbrePartsKey = "g2_mutator_timbre_parts"
+    private static let anchorCleanKey = "g2_mutator_anchor_clean"
     private static let anchorKnobsKey = "g2_mutator_anchor_knobs"
     private static let anchorPitchKey = "g2_mutator_anchor_pitch"
     private static let anchorLoudnessKey = "g2_mutator_anchor_loudness"
+    /// Zapisane 0 znaczy „Off" od pierwszej wersji panelu, więc okno 0 % ma własną liczbę.
+    private static func storedLoudness(_ window: Double?) -> Double {
+        window.map { $0 == 0 ? -1 : $0 } ?? 0
+    }
+
     private static let anchorTempoKey = "g2_mutator_anchor_tempo"
     private static let axisTargetKey = "g2_mutator_axis_target"
     private static let familySpacingKey = "g2_mutator_family_spacing"
@@ -343,6 +411,15 @@ public final class PanelController {
     private static let legacySidebarKey = "g2_sidebar_shown"
     private static func widthKey(_ panel: Panel) -> String {
         "g2_panel_width_\(panel.rawValue)"
+    }
+
+    private static func storedWeights<Slider: RawRepresentable & Hashable>(
+        _ defaults: UserDefaults, _ key: String, _ sliders: [Slider]
+    ) -> [Slider: Double] where Slider.RawValue == String {
+        let stored = defaults.dictionary(forKey: key) as? [String: Double] ?? [:]
+        return Dictionary(uniqueKeysWithValues: sliders.compactMap { slider in
+            stored[slider.rawValue].map { (slider, $0) }
+        })
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -357,6 +434,9 @@ public final class PanelController {
         windows = Set((defaults.stringArray(forKey: Self.windowsKey) ?? [])
             .compactMap(Panel.init(rawValue:))
             .filter { $0.placement == .window })
+        hiddenTopBarButtons = Set((defaults.stringArray(forKey: Self.hiddenButtonsKey) ?? [])
+            .compactMap(Panel.init(rawValue:))
+            .filter(Panel.topBarButtons.contains))
         mutatorSettingsOpen = defaults.bool(forKey: Self.mutatorSettingsKey)
         let defaultPanel = G2MutatorPanelSettings()
         mutatorPanelSettings = G2MutatorPanelSettings(
@@ -366,20 +446,20 @@ public final class PanelController {
             poolOperations: defaults.stringArray(forKey: Self.poolOperationsKey)
                 .map { Set($0.compactMap(G2MutatorPanelSettings.PoolOperation.init(rawValue:))) }
                 ?? defaultPanel.poolOperations,
-            groupWeights: (defaults.dictionary(forKey: Self.groupWeightsKey) as? [String: Double])
-                .map { stored in
-                    G2MutatorGroupWeights(Dictionary(uniqueKeysWithValues: G2MutatorGroup.allCases.compactMap { group in
-                        stored[group.rawValue].map { (group, $0) }
-                    }))
-                } ?? defaultPanel.groupWeights,
+            groupWeights: G2MutatorGroupWeights(
+                Self.storedWeights(defaults, Self.groupWeightsKey, G2MutatorGroup.allCases),
+                parts: Self.storedWeights(defaults, Self.timbrePartsKey, G2MutatorTimbrePart.allCases)
+            ),
             anchors: G2MutatorAnchors(
                 knobAssigned: defaults.object(forKey: Self.anchorKnobsKey) as? Bool
                     ?? defaultPanel.anchors.knobAssigned,
                 rootPitch: (defaults.object(forKey: Self.anchorPitchKey) as? Int)
                     .map { G2MutatorAnchors.pitchWindows.contains($0) ? $0 : nil } ?? defaultPanel.anchors.rootPitch,
                 loudness: (defaults.object(forKey: Self.anchorLoudnessKey) as? Double)
-                    .map { G2MutatorAnchors.loudnessWindows.contains($0) ? $0 : nil } ?? defaultPanel.anchors.loudness,
-                tempoGrid: defaults.object(forKey: Self.anchorTempoKey) as? Bool ?? defaultPanel.anchors.tempoGrid
+                    .map { stored in G2MutatorAnchors.loudnessWindows.first { Self.storedLoudness($0) == stored } }
+                    ?? defaultPanel.anchors.loudness,
+                tempoGrid: defaults.object(forKey: Self.anchorTempoKey) as? Bool ?? defaultPanel.anchors.tempoGrid,
+                clean: defaults.object(forKey: Self.anchorCleanKey) as? Double ?? defaultPanel.anchors.clean
             ),
             axisTarget: defaults.string(forKey: Self.axisTargetKey).flatMap(G2MutationAxis.Target.init(rawValue:))
                 ?? defaultPanel.axisTarget,
@@ -401,6 +481,8 @@ public final class PanelController {
     /// The sequencer the Sequence Editor shows. Not saved — after a restart the window
     /// waits for a click on a Seq module.
     public var sequenceTarget: SequenceEditorTarget?
+    /// Counts the clicks that chose a sequencer on the canvas: of a chain, the window then shows the part clicked.
+    public private(set) var sequenceClicks = 0
     /// Pinned: the window stays on `sequenceTarget` instead of following clicks.
     public var sequencePinned = false
     /// Set by the editor window: select this module on the canvas and show its area. The Sequence
@@ -412,29 +494,17 @@ public final class PanelController {
     /// Context menu / Patch menu: show this sequencer and open the window.
     public func showSequenceEditor(_ target: SequenceEditorTarget) {
         sequenceTarget = target
+        sequenceClicks += 1
         sequencePinned = false
         sequenceOpensOnAll = false
         windows.insert(.sequenceEditor)
-    }
-
-    /// The sequencer `step` places away from `current` in `targets` (‹ = −1, › = +1). Wraps around:
-    /// after the last one comes the first, so the arrows never go dead. An unknown `current` starts
-    /// from the first (›) or the last (‹); an empty list gives nothing.
-    public static func neighbour(of current: SequenceEditorTarget?, in targets: [SequenceEditorTarget],
-                                 step: Int) -> SequenceEditorTarget?
-    {
-        guard !targets.isEmpty else { return nil }
-        guard let current, let index = targets.firstIndex(of: current) else {
-            return step >= 0 ? targets[0] : targets[targets.count - 1]
-        }
-        let count = targets.count
-        return targets[((index + step) % count + count) % count]
     }
 
     /// A module was clicked on the canvas — the open, unpinned window follows it.
     public func sequencerClicked(_ target: SequenceEditorTarget) {
         guard windows.contains(.sequenceEditor), !sequencePinned else { return }
         sequenceTarget = target
+        sequenceClicks += 1
     }
 
     // MARK: - Otwieranie i zamykanie

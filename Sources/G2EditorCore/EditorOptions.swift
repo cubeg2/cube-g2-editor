@@ -36,6 +36,78 @@ public enum CableStyle: String, CaseIterable, Sendable {
     }
 }
 
+/// Nasycenie i przezroczystość kabli (Settings ▸ Display; nasze, nie Clavii). Kable są albo
+/// w pełni widoczne, albo przezroczyste; przełącza je ⌘-klik w przycisk Hide na górnym pasku.
+public struct CableTone: Hashable, Sendable {
+    public static let saturationKey = "g2_cable_saturation"
+    public static let opacityKey = "g2_cable_opacity"
+    public static let transparentKey = "g2_cables_transparent"
+    public static let widthKey = "g2_cable_width"
+
+    /// Procenty. 100 = pełne kolory, 0 = szare; działa w obu trybach.
+    public static let saturationRange = 0 ... 100
+    /// Domyślne wartości ustawień (tu i w `SignalAnimationStyle`) dobrał Kuba na swoich patchach.
+    public static let defaultSaturation = 65
+    /// Krycie w trybie przezroczystym; zera nie ma, bo od znikania jest Hide.
+    public static let opacityRange = 5 ... 100
+    public static let defaultOpacity = 52
+    /// Grubość w procentach zwykłej; działa na kable 3D i cienkie.
+    public static let widthRange = 50 ... 200
+    public static let defaultWidth = 100
+
+    /// 0…1
+    public let saturation: Double
+    /// 0…1; w trybie pełnym zawsze 1.
+    public let opacity: Double
+    /// 0,5…2 zwykłej grubości.
+    public let width: Double
+
+    /// Bez argumentów: kable w pełnych kolorach, jak rysuje je Clavia — nie ustawienia domyślne.
+    public init(saturation: Int = 100, opacity: Int = defaultOpacity, transparent: Bool = false,
+                width: Int = defaultWidth)
+    {
+        func share(_ percent: Int, _ range: ClosedRange<Int>) -> Double {
+            Double(min(range.upperBound, max(range.lowerBound, percent))) / 100
+        }
+        self.saturation = share(saturation, Self.saturationRange)
+        self.opacity = transparent ? share(opacity, Self.opacityRange) : 1
+        self.width = share(width, Self.widthRange)
+    }
+}
+
+/// Animacja sygnału na kanwie (Settings ▸ Display; nasze, nie Clavii).
+public struct SignalAnimationStyle: Hashable, Sendable {
+    public static let strengthKey = "g2_signal_strength"
+    public static let rateKey = "g2_signal_rate"
+    public static let flashKey = "g2_signal_flash"
+
+    /// Procenty. Poniżej 100 impulsy bledną, powyżej świecą szerzej.
+    public static let strengthRange = 10 ... 200
+    public static let defaultStrength = 58
+    /// Fale w dziesiątych częściach na sekundę. Moduły z diodą idą w tempie z Norda.
+    public static let rateRange = 1 ... 40
+    public static let defaultRate = 34
+    /// Procenty: jak daleko rozchodzi się błysk gniazda; 0 = bez błysku.
+    public static let flashRange = 0 ... 200
+    public static let defaultFlash = 30
+
+    /// 0,1…2
+    public let strength: Double
+    /// Fale na sekundę.
+    public let rate: Double
+    /// 0…2
+    public let flash: Double
+
+    public init(strength: Int = defaultStrength, rate: Int = defaultRate, flash: Int = defaultFlash) {
+        func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Double {
+            Double(min(range.upperBound, max(range.lowerBound, value)))
+        }
+        self.strength = clamp(strength, Self.strengthRange) / 100
+        self.rate = clamp(rate, Self.rateRange) / 10
+        self.flash = clamp(flash, Self.flashRange) / 100
+    }
+}
+
 /// Wygląd tarczy gałek (nasze, nie Clavii): jasne z blikiem — domyślne — ciemne
 /// jak we wtyczce DAW albo „Future": czarny pierścień z zielonym paskiem wartości,
 /// jasna tarcza z płaskim środkiem i czarny wskaźnik (od 2026-09-27).
@@ -200,6 +272,71 @@ public struct KnobLook: Hashable, Sendable {
     }
 }
 
+/// Wygląd kanwy i biblioteki modułów (Settings ▸ Display; nasze, nie Clavii). Kolory
+/// trzyma `CanvasTheme` w aplikacji.
+public enum CanvasLook: String, CaseIterable, Sendable {
+    /// Jasne panele w kolorach pierwszego edytora G2 (Kuba 2026-12-31).
+    case oldSchool
+    /// Jasne panele, jak dotąd.
+    case classic
+    /// Ciemne panele bez koloru modułu.
+    case totalDark
+    /// Ciemne panele lekko zabarwione kolorem modułu, z zakładką pod nazwą.
+    case darkColor
+
+    public static let storageKey = "g2_canvas_look"
+
+    public var title: String {
+        switch self {
+        case .oldSchool: "Old School"
+        case .classic: "Classic"
+        case .totalDark: "Total Dark"
+        case .darkColor: "Dark Color"
+        }
+    }
+
+    /// Jedno zdanie pod obrazkiem w Settings ▸ Display.
+    public var summary: String {
+        switch self {
+        case .oldSchool: "The colors of the first G2 editor."
+        case .classic: "Light panels in the module's own color."
+        case .totalDark: "Dark panels, all alike. Module colors do not show."
+        case .darkColor: "Dark panels with a hint of the module's color."
+        }
+    }
+
+    /// Jasne panele w kolorze modułu; ciemne wyglądy mają panel motywu i własne kolory.
+    public var isLight: Bool {
+        self == .oldSchool || self == .classic
+    }
+
+    /// Zapisany wybór — dla widoków, które nie dostają go z góry (podglądy modułów).
+    public static var stored: CanvasLook {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(CanvasLook.init) ?? .classic
+    }
+}
+
+/// Gniazda kabli w ciemnych wyglądach. Classic ma zawsze wypełnione.
+public enum SocketLook: String, CaseIterable, Sendable {
+    /// Wypełnione kolorem, z czarnym otworkiem.
+    case filled
+    /// Cienki obrys i kropka w kolorze gniazda.
+    case outline
+
+    public static let storageKey = "g2_canvas_sockets"
+
+    public var title: String {
+        switch self {
+        case .filled: "Filled"
+        case .outline: "Outline"
+        }
+    }
+
+    public static var stored: SocketLook {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(SocketLook.init) ?? .filled
+    }
+}
+
 /// Cieniowanie paneli modułów (nasze, nie Clavii): przyciski wypukłe, ekrany wgłębione.
 /// Domyślnie włączone; wyłącznik w menu View.
 public enum PanelShading {
@@ -208,6 +345,58 @@ public enum PanelShading {
     /// Zapisany wybór — dla widoków, które nie dostają go z góry (podglądy modułów).
     public static var stored: Bool {
         UserDefaults.standard.object(forKey: storageKey) as? Bool ?? true
+    }
+}
+
+/// Co wisi pod kursorem, gdy moduł z biblioteki jedzie nad kanwą (nasze, nie Clavii):
+/// obrazek modułu — domyślnie — albo ciemne pole z samą nazwą.
+public enum DragGhostStyle: String, CaseIterable, Sendable {
+    case picture
+    case darkBox
+
+    public static let storageKey = "g2_drag_ghost_style"
+
+    public var title: String {
+        switch self {
+        case .picture: "Picture"
+        case .darkBox: "Dark box"
+        }
+    }
+}
+
+/// Krycie, przyciemnienie i ramka przeciąganego modułu (`DragGhostStyle.picture`) — trzy
+/// suwaki w Settings ▸ Display. Zakresy kończą się tam, gdzie moduł przestaje być czytelny.
+public enum DragGhostLook {
+    public static let opacityKey = "g2_drag_ghost_opacity"
+    public static let opacityRange: ClosedRange<Double> = 0.2 ... 1
+    public static let defaultOpacity = 1.0
+
+    public static let darkenKey = "g2_drag_ghost_darken"
+    public static let darkenRange: ClosedRange<Double> = 0 ... 0.7
+    public static let defaultDarken = 0.0
+
+    /// Grubość ramki w punktach, niezależnie od zoomu. 0 = bez ramki.
+    public static let frameWidthKey = "g2_drag_ghost_frame_width"
+    public static let frameWidthRange: ClosedRange<Double> = 0 ... 4
+    public static let frameWidthStep = 0.5
+    public static let defaultFrameWidth = 2.0
+}
+
+/// Kolor ramki przeciąganego modułu — trzy kropki w Settings ▸ Display.
+public enum DragGhostFrameColor: String, CaseIterable, Sendable {
+    case white
+    case red
+    case black
+
+    public static let storageKey = "g2_drag_ghost_frame_color"
+    public static let defaultColor = DragGhostFrameColor.red
+
+    public var title: String {
+        switch self {
+        case .white: "White"
+        case .red: "Red"
+        case .black: "Black"
+        }
     }
 }
 
@@ -274,8 +463,8 @@ public enum PatchOpenMode: String, CaseIterable, Sendable {
     }
 }
 
-/// Co zrobić, gdy Nord się podłącza, a edytor ma już własny patch (plik otwarty bez Norda
-/// albo zmiany zrobione po odłączeniu kabla) — Setup ▸ Options. Wirtualny G2 dostaje
+/// Co zrobić, gdy Nord się podłącza albo włącza, a edytor ma własny patch, którego Nord nie ma
+/// (`PatchState.meetDevice`) — Setup ▸ Options. Wirtualny G2 dostaje
 /// zawartość edytora zawsze (#121), bo startuje pusty.
 public enum ConnectContentMode: String, CaseIterable, Sendable {
     /// Patch z edytora jedzie do Norda — słychać to, co widać (domyślne, decyzja
@@ -344,6 +533,31 @@ public enum SilentSlotClick: String, CaseIterable, Sendable {
         if self == .addToPlaying { keys[slot] = true }
         if !keys.contains(true), let first = enabled.firstIndex(of: true) { keys[first] = true }
         return (enabled, keys)
+    }
+}
+
+/// What a patch loaded into a slot does to the keyboard (Setup ▸ Options). The slot itself
+/// always starts playing, and a whole performance keeps the slots it was saved with.
+public enum LoadedPatchKeyboard: String, CaseIterable, Sendable {
+    /// As the original editor: the keyboard stays where it is (default).
+    case unchanged
+    /// The loaded slot gets the keyboard, the others keep it.
+    case add
+    /// The loaded slot is the only one with the keyboard.
+    case move
+
+    public static let storageKey = "g2_loaded_patch_keyboard"
+
+    public var title: String {
+        switch self {
+        case .unchanged: "Unchanged"
+        case .add: "Add"
+        case .move: "Move"
+        }
+    }
+
+    public static var stored: LoadedPatchKeyboard {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(LoadedPatchKeyboard.init) ?? .unchanged
     }
 }
 

@@ -277,7 +277,7 @@ public struct G2MutatorTree: Sendable {
                 lastArea = gene.area
             }
             guard let column = keyIndex[gene.key], column < row.count, !row[column].isNaN else { continue }
-            bytes.append(Int(row[column] + 1.0))
+            bytes.append(G2Mutator.chromosomeByte(row[column]))
         }
         return G2Mutator.walk(bytes)
     }

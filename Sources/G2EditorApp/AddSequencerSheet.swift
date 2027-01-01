@@ -241,6 +241,8 @@ struct AddSequencerSheet: View {
         let note: String = switch obstacle {
         case .wontFit: "Not enough DSP left for these modules."
         case .noSoundSource: "Nothing in this patch the sequencer could drive."
+        case nil where current.pitchTargets.isEmpty && current.gateTargets.isEmpty:
+            "It gets its clock but drives nothing yet: cable its Note and Trig outputs on the patch."
         default: current.mode == .byItself && state.voiceModeIndex(slot: slot) >= 2
             ? "The patch becomes Mono: one copy of the pattern." : ""
         }

@@ -1,15 +1,8 @@
 // SequenceToolButton.swift
-// Toolbar button of the Sequence Editor: a symbol, with its name beside it while "Labels" is on
-// (mockup "Sequence Editor Tune-Up", user's choice 2026-11-26). The symbol takes the colour of its
-// family: orange for the random tools, red for Clear, blue when a switch is on.
+// Toolbar button of the Sequence Editor and the Add sequencer sheet: a symbol with its name beside it.
 // → [[Docs/ui/sequence-editor-add-sequencer]]
 
 import SwiftUI
-
-/// Shown next to the icons in the Sequence Editor's toolbars; off = icons only for a narrow window.
-enum SequenceToolLabels {
-    static let key = "sequenceEditor.showLabels"
-}
 
 struct SeqToolButton: View {
     let icon: String
@@ -21,12 +14,41 @@ struct SeqToolButton: View {
     var outline: Color?
     let action: () -> Void
 
-    @AppStorage(SequenceToolLabels.key) private var showLabels = true
-
     var body: some View {
-        TopBarButton(content: showLabels ? .iconText(icon, title) : .icon(icon), isOn: isOn, tint: onTint,
+        TopBarButton(content: .iconText(icon, title), isOn: isOn, tint: onTint,
                      isEnabled: isEnabled, outline: outline, iconTint: tint, action: action)
             .accessibilityLabel(title)
+    }
+}
+
+/// A button that may be refused: then it is grey, and a click says why. A tooltip alone was not found (user's note,
+/// 2027-01-01).
+struct ExplainedButton: View {
+    let title: String
+    /// Why it cannot be used now; `nil` = it can.
+    let refusal: String?
+    let help: String
+    var fillsWidth = false
+    let action: () -> Void
+    @State private var explains = false
+
+    var body: some View {
+        TopBarButton(content: .text(title), isDimmed: refusal != nil, fillsWidth: fillsWidth) {
+            if refusal == nil { action() } else { explains = true }
+        }
+        .help(refusal ?? help)
+        .explanation(refusal, isPresented: $explains)
+    }
+}
+
+extension View {
+    /// The reason a control is refused, beside it.
+    func explanation(_ text: String?, isPresented: Binding<Bool>) -> some View {
+        popover(isPresented: isPresented, arrowEdge: .bottom) {
+            Text(text ?? "").font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+                .frame(width: 300, alignment: .leading)
+                .padding(14)
+        }
     }
 }
 

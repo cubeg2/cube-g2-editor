@@ -1,3 +1,76 @@
+## 1.0 — January 1, 2027
+**Several G2s at once, a new Sequence Editor, dark looks, module descriptions and much more. Cube G2 Editor is no longer a beta.**
+
+**The first start may take a moment.** The editor draws pictures of all the modules and makes a list of the patches in your folder; the more patches, the longer it takes. It does this once, and from then on it starts and works much faster.
+
+📄 **Shortcuts & Tricks:** a free four-page PDF with keyboard shortcuts and tips. [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
+
+**You asked for it:**
+- **Several G2s at once.** Choose the G2 you edit in the top bar, or give each its own window. Copy modules between them, and send a patch or a whole performance from one G2 to another. I only have one G2, so if you have two, please tell me how it works.
+- **Module descriptions.** Turn on the "i" button above the module list, then point at a module to read what it does.
+- **The G2 manual in the editor.** Right-click a module, knob or switch ▸ Open Manual opens the manual on the right page. You need the PDF of the version 1.4 manual; the editor asks for it the first time and can take you to the download page.
+- **Duplicate modules.** Option-drag, ⌘D or right-click ▸ Duplicate. Copies keep their settings in all variations and the cables between them. Send to G2 Slot is now ⇧⌘D.
+- **Softer colors** in the module list.
+
+**Sequence Editor, rebuilt from scratch:**
+- **One window instead of tabs:** sequencers on the left, steps in the middle, and Create with its ideas on the right.
+- **Up to 128 steps.** Linked sequencers work as one pattern, and +16 and −16 make it longer or shorter, even while it plays.
+- **Listen first, then decide.** Create shows up to twelve ideas; Keep keeps the one you hear, Back returns to what you had.
+- **Make a loop** writes chords, drums, bass and melody in the style and mood you choose. Make a song turns the loop into eight sections in variations 1–8.
+- **Chords** above the steps, with suggestions you hear when you point at them, ready progressions and 45 ways to play them. + Chord sound adds the modules that play them to your patch. In the All view the chords stand above all the melodies at once.
+- **A second melody for the first.** Fit to another writes one that goes with it, and with Auto-fit it follows when you change the first melody or a chord.
+- **Help with melodies:** Polish, Answer, Rests and a shape you draw.
+- **Plenty of ready material:** 57 note rows, 34 drum kits, 92 world rhythms, 94 scales, and Keep in key, where the G2 itself holds the scale.
+
+**Looks:**
+- **Four looks** in Settings ▸ Display: Classic, Old School in the colors of the first editor, Total Dark and Dark Color.
+- **Your own colors** in the dark looks, with twenty ready sets and room to save yours.
+- **Cables:** saturation, transparency and thickness. ⌘-click Hide switches between full and transparent cables.
+- **Signal animation.** ⌘-click Shake Cables shows how the signal flows through the patch.
+- A module you drag is shown as its picture.
+
+**Patch Mutator:**
+- **A separate one in every slot**, as in the original editor.
+- **Amount** shows live how the sound changes, and Next Gen turns the sound you hear into the new Mother with six children right away.
+- **Repair sound** softens what came out too harsh: Denoise, Soften, Tune, Dry and Calm. Clean keeps mutations from drifting into noise.
+- Save the sound you hear in any box. Store is now called Save.
+
+**Knobs, variations and morphs:**
+- **Automatic knob assignment:** Auto Assign, Fill Free Pages and the Assign Wizard.
+- **One knob, many modules.** Hold ⌘ to turn the same knob in all selected modules of the same type.
+- **Copy to Variation** (right-click) copies one setting or a whole module to another variation, or to all of them: knobs, envelopes, switches and sequencer steps.
+- **Morphs window:** every knob under the morphs, their ranges and a count up to 25.
+- **Hand Control (experimental).** Move your hand in front of the Mac's camera to turn the morphs, and make a fist to hold the value. Up–down and left–right (X and Y) work best. I haven't tested the other gestures (pinch, tilt, distance from the camera) yet, so please tell me how they work for you. You can record a move and loop it. The camera picture is never saved.
+- Select several assignments in Parameter Overview and clear them at once.
+
+**Patch and performance:**
+- **Levels window:** meters for the whole patch, the last 30 seconds and a comparison of variations.
+- **Perf button** in front of slots A–D switches the G2 between Patch and Performance mode.
+- **Find in Patch** (⌘F), and adding a module from the keyboard at the pointer (M).
+- Drag across the steps of a sequencer to switch them on or off. Dragging on a button no longer moves the module.
+- The editor can offer to save your patch in the G2 when you quit (Settings ▸ General, off by default).
+- A patch stays silent until all of it has loaded.
+- Tooltips show the hidden gestures of buttons, and a right-click on the window buttons chooses which ones you see.
+
+**Speed:**
+- Larger changes to a patch interrupt the sound for a shorter time while it plays.
+- DSP Load opens right away, changing slots takes half the time or less, and knobs turn smoothly with the Sequence Editor open.
+- Sorting and searching very large patch folders no longer stops the editor.
+
+**Fixes:**
+- The editor no longer hangs when you switch the G2 off, and switching it on again does not replace the performance you have open.
+- The variation fader and the Patch Adjuster send all the knobs to the G2, not just the first one.
+- Changes made while a patch is being sent, or in another slot, always reach the G2.
+- Knobs of the previous patch no longer change the one you just opened.
+- Overlapping modules are moved apart when a patch is opened.
+- Corrected values on the Glide, SeqVal and EnvMulti screens, ⌘C and ⌘V with Voice and FX both visible, and ⌘Z in floating windows.
+
+**What's next?** Much of this list started as one sentence from a user. I would be really grateful for your feedback, especially on the Sequence Editor and Hand Control. Write on [Discord](https://discord.gg/2kUhfYRa2t), [report a problem on GitHub](https://github.com/cubeg2/cube-g2-editor/issues) or fill in the [short survey](https://docs.google.com/forms/d/e/1FAIpQLSeoSqP36jOIYzCsFLuSn4FeuDXhBNf7V5pTh8YGOJLwOELDuQ/viewform).
+
+**Thank you** to the 6 people who bought me a coffee, the 11 people who filled in the survey, and everyone who writes on Discord, tests and reports bugs. The editor is free and will stay free. If you find it useful, you can [buy me a coffee](https://ko-fi.com/cubeg2) too.
+
+---
+
 ## 0.1.12 — November 26, 2026
 **Big performance update, Sequence Editor upgrades and more.**
 

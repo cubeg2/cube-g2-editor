@@ -23,15 +23,49 @@ public final class PatchState {
 
     /// Tablica-fasada: wewnętrzny kod i zewnętrzny legacy mogą nadal pisać `slots[n]`.
     /// `didSet` synchronizuje per-slot stored properties — tylko zmieniony slot budzi obserwatorów.
-    public var slots: [G2Patch] = Array(repeating: G2Patch(), count: PatchState.slotTotal) {
-        didSet {
-            if slots.indices.contains(0), slots[0] != slot0 { slot0 = slots[0] }
-            if slots.indices.contains(1), slots[1] != slot1 { slot1 = slots[1] }
-            if slots.indices.contains(2), slots[2] != slot2 { slot2 = slots[2] }
-            if slots.indices.contains(3), slots[3] != slot3 { slot3 = slots[3] }
-            refreshSlotSummaries()
+    ///
+    /// Akcesor pisany ręcznie, bo część okien słucha innego dzwonka niż reszta (`restRevision`).
+    public var slots: [G2Patch] {
+        get {
+            if Self.isReadingAtRest { _ = restRevision } else { access(keyPath: \.slots) }
+            return slotStorage
+        }
+        set {
+            withMutation(keyPath: \.slots) { slotStorage = newValue }
+        }
+        _modify {
+            access(keyPath: \.slots)
+            _$observationRegistrar.willSet(self, keyPath: \.slots)
+            defer { _$observationRegistrar.didSet(self, keyPath: \.slots) }
+            yield &slotStorage
         }
     }
+
+    @ObservationIgnored private var slotStorage: [G2Patch] = Array(repeating: G2Patch(), count: PatchState.slotTotal) {
+        didSet {
+            var changed: [Int] = []
+            if slots.indices.contains(0), slots[0] != slot0 { slot0 = slots[0]
+                changed.append(0)
+            }
+            if slots.indices.contains(1), slots[1] != slot1 { slot1 = slots[1]
+                changed.append(1)
+            }
+            if slots.indices.contains(2), slots[2] != slot2 { slot2 = slots[2]
+                changed.append(2)
+            }
+            if slots.indices.contains(3), slots[3] != slot3 { slot3 = slots[3]
+                changed.append(3)
+            }
+            refreshSlotSummaries(changed: changed)
+            slotsChangedForRestingReaders()
+        }
+    }
+
+    /// Budzi okna, które czekają, aż gałka się zatrzyma → `PatchState+RestingReaders.swift`.
+    var restRevision = 0
+    @ObservationIgnored var isKnobTurning = false
+    @ObservationIgnored var knobRest: ContinuousClock.Instant?
+    static var isReadingAtRest = false
 
     /// Liczba slotów i nagłówki pasów jako OSOBNE właściwości: kto potrzebuje tylko
     /// ich (okna slotów, pasy slotów), nie może czytać `slots` — pod `@Observable`
@@ -39,18 +73,22 @@ public final class PatchState {
     /// przeczytali, choćby po `.count`. Podmieniane wyłącznie przy realnej zmianie,
     /// bo sam zapis tej samej wartości też budzi obserwatorów → `SlotHeader`.
     public private(set) var slotCount = PatchState.slotTotal
-    public private(set) var slotHeaders: [SlotHeader] = Array(repeating: .empty, count: PatchState.slotTotal)
+    @ObservationIgnored private let slotHeaders = (0 ..< PatchState.slotTotal).map { _ in ObservedSlotHeader() }
 
-    private func refreshSlotSummaries() {
-        if slots.count != slotCount { slotCount = slots.count }
-        let headers = slots.map(SlotHeader.init)
-        if headers != slotHeaders { slotHeaders = headers }
+    /// Nagłówek liczy się z całego patcha (m.in. porównuje wariacje), więc tylko dla slotów, które się zmieniły.
+    private func refreshSlotSummaries(changed: [Int]) {
+        var changed = changed
+        if slots.count != slotCount {
+            slotCount = slots.count
+            changed = Array(slotHeaders.indices)
+        }
+        for slot in changed { slotHeaders[slot].show(slots.indices.contains(slot) ? SlotHeader(patch: slots[slot]) : .empty) }
     }
 
     /// Nagłówek pasa slotu — pusty, gdy slotu (jeszcze) nie ma, żeby pas nie miał
     /// prawa wywrócić aplikacji, bo dokument zmienił liczbę slotów.
     public func header(slot: Int) -> SlotHeader {
-        slotHeaders.indices.contains(slot) ? slotHeaders[slot] : .empty
+        slotHeaders.indices.contains(slot) ? slotHeaders[slot].header : .empty
     }
 
     /// Index of the currently selected slot (0 = A, 1 = B, …).
@@ -67,6 +105,8 @@ public final class PatchState {
 
     public var showPatchSettings: Bool = false
     public var showPatchNotes: Bool = false
+    /// Kreator „Assign Wizard…" automatycznego przypisania gałek (menu Patch, Parameter Overview).
+    public var showKnobAutoAssignWizard: Bool = false
     public var showPerformanceSettings: Bool = false
     /// Ustawienia samego urządzenia — okno żyje danymi z Norda (`DeviceConnection`),
     /// a nie patchem; tu jest tylko przełącznik, żeby menu miało co zapalić.
@@ -79,7 +119,8 @@ public final class PatchState {
     public var showSaveInSynth: Bool = false
     /// Bank wskazany przed otwarciem okna Save In Synth (pusty bank w panelu Banks);
     /// okno bierze go raz przy otwarciu i zeruje.
-    public var saveInSynthBank: (kind: G2BankEntry.Kind, bank: Int)?
+    /// Sam rodzaj (`bank == nil`) ustawia pytanie o zapis przy wychodzeniu z edytora.
+    public var saveInSynthBank: (kind: G2BankEntry.Kind, bank: Int?)?
 
     /// Ustawienia performance'u z sekcji 0x11 pliku `.prf2` (BPM, zegar, zakres
     /// klawiatury, cztery sloty). `hasPerformanceSettings` mówi, czy plik faktycznie
@@ -151,11 +192,16 @@ public final class PatchState {
     /// Tytuł okna: plik oglądanego slotu albo performance'u, inaczej nazwa zawartości.
     /// Zawartość Norda (podłączenie, performance z banku) bierze nazwę performance'u
     /// z urządzenia — do 2026-11-04 stało tam zawsze „Nord G2”, a performance z pliku
-    /// pokazywał swoją nazwę. „Nord G2” zostaje, gdy Nord nazwy nie podał.
+    /// pokazywał swoją nazwę. W trybie Patch zamiast niej jest nazwa patcha z oglądanego
+    /// slotu, a „Nord G2” zostaje, gdy Nord żadnej nie podał.
     public var title: String {
         if let fileURL { return fileURL.lastPathComponent }
         let name = performanceName.trimmingCharacters(in: .whitespaces)
-        return mirrorsDevice && !name.isEmpty ? name : fileName
+        guard mirrorsDevice, !name.isEmpty else { return fileName }
+        guard name.allSatisfy({ $0 == "-" }) else { return name }
+        // Nord w trybie Patch nie ma performance'u i zamiast nazwy podaje „-----”.
+        let patchName = header(slot: selectedSlot).name.trimmingCharacters(in: .whitespaces)
+        return patchName.isEmpty || patchName == Self.emptyPatchName ? fileName : patchName
     }
 
     public var isLoaded: Bool {
@@ -279,6 +325,17 @@ public final class PatchState {
         savedSlots[slot] = slots[slot]
     }
 
+    /// Zapis do banku Norda, gdy użytkownik chce, żeby liczył się tak samo jak zapis pliku
+    /// (Settings ▸ General). Plik na dysku, jeśli jest, zostaje przy starej zawartości.
+    public func markSavedInDevice(_ kind: G2BankEntry.Kind) {
+        if kind == .patch {
+            markSlotSaved(selectedSlot)
+        } else {
+            savedSlots = slots
+            markPerformanceSaved()
+        }
+    }
+
     private func markPerformanceSaved() {
         savedPerformance = SavedPerformance(slots: slots, settings: performance, name: performanceName)
     }
@@ -338,6 +395,35 @@ public final class PatchState {
                 }
             },
         ]
+    }
+
+    /// ⌘Z. An undone change of another slot brings that slot to the front, as loading undone does (`restoreSlot`):
+    /// the user sees what went back, and the G2, which takes edits only for the focused slot, gets it (#266).
+    public func undo() {
+        showingSlotOfHistoryStep { undoManager.undo() }
+    }
+
+    /// ⇧⌘Z, the same way.
+    public func redo() {
+        showingSlotOfHistoryStep { undoManager.redo() }
+    }
+
+    private func showingSlotOfHistoryStep(_ step: () -> Void) {
+        let (before, focus) = (slots, selectedSlot)
+        step()
+        guard selectedSlot == focus, slots.count == before.count else { return }
+        let changed = slots.indices.filter { slots[$0] != before[$0] }
+        guard let slot = changed.first, !changed.contains(focus) else { return }
+        focusMovedByHistory = true
+        selectedSlot = slot
+    }
+
+    @ObservationIgnored private var focusMovedByHistory = false
+
+    /// Did ⌘Z choose the slot shown now, and not a click? Asked once, by whoever passes the focus on to the G2.
+    public func takeFocusMovedByHistory() -> Bool {
+        defer { focusMovedByHistory = false }
+        return focusMovedByHistory
     }
 
     // MARK: - Parametry i tryby
@@ -408,8 +494,20 @@ public final class PatchState {
     @ObservationIgnored var faderGestureSlot: Int?
     @ObservationIgnored var faderFlushPending = false
 
+    /// Fader wariacji z DAW-a — logika w `PatchState+VariationAutomation`. Ustawienia slotu
+    /// (tryb, para, położenie); ruch suwaka myszą też je zapisuje, żeby DAW mógł go nagrać.
+    var variationFades: [Int: VariationFade] = [:]
+    /// Sloty, w których przejście właśnie trwa.
+    var fadingSlots: Set<Int> = []
+    /// Wariacja, którą przejście zostawiło w slocie (bufor albo przystanek).
+    @ObservationIgnored var fadePlayed: [Int: Int] = [:]
+    /// Ostatni dźwięk policzony dla linii DAW-a — co się w nim nie zmienia, tego nie ruszamy.
+    @ObservationIgnored var fadeSounds: [Int: G2Individual] = [:]
+    @ObservationIgnored var fadeFlushes: Set<Int> = []
+    @ObservationIgnored var fadeEnds: [Int: Task<Void, Never>] = [:]
+
     /// Czy trwa gest ciągły (przeciąganie gałki/fadera, przytrzymany +/−).
-    private var gestureActive = false
+    private(set) var gestureActive = false
     /// Wartości, dla których w tym geście zarejestrowano już undo.
     private var gestureRegistered: Set<ParameterKey> = []
     private var morphGestureRegistered: Set<MorphKey> = []
@@ -439,6 +537,10 @@ public final class PatchState {
     /// zgłoszenie obsługuje wszystkie drogi edycji — łącznie z undo/redo, które przywraca
     /// cały patch ze zdjęcia stanu i nie wie, co się w nim zmieniło.
     public var onLiveStructureChange: ((_ slot: Int, _ patch: G2Patch) -> Void)?
+
+    /// A running ClkGen has to stop and start once on the device, after the cables sent before it: its Active output
+    /// restarts what hangs on it only when it rises. The patch itself does not change → [[Docs/ui/sequencer-chains]].
+    public var onClockRestart: ((_ slot: Int, _ area: PatchArea, _ moduleID: Int, _ variation: Int) -> Void)?
 
     /// Przesłuchanie z Mutatora — CAŁY bufor odsłuchu naraz, a po nim przełączenie
     /// patcha na zestaw `variation`. Osobno od `onLiveParameterChange` i od
@@ -474,7 +576,17 @@ public final class PatchState {
         didSet {
             isUntouchedStart = false
             contentAtDeviceLoss = nil
+            if mirrorsDevice { slotsAwaitingDevice = [] }
         }
+    }
+
+    /// Slots with new content (a file, New, undo of a load) the G2 has not confirmed yet. Until then its knobs still
+    /// belong to the patch it holds: written into the new one they changed it, and went back to the G2 with it (#264).
+    private var slotsAwaitingDevice: Set<Int> = []
+
+    /// The G2 has confirmed the content of these slots — from now on its knobs are about what the editor shows.
+    public func slotsReachedDevice(_ slots: some Sequence<Int>) {
+        slotsAwaitingDevice.subtract(slots)
     }
 
     /// Zawartość z chwili, gdy Nord zniknął (`deviceLost`). Zmiana zrobiona potem do niego
@@ -503,6 +615,26 @@ public final class PatchState {
         return (mirrorsDevice && unchangedOffline) || (isUntouchedStart && !hasUnsavedChanges)
     }
 
+    /// Co zrobić z zawartością edytora, gdy Nord właśnie się połączył — patrz `meetDevice`.
+    public enum DeviceMeeting: Sendable {
+        /// W edytorze nie ma niczyjej pracy: wchodzi zawartość Norda.
+        case takeDevice
+        /// Nord gra to, co widać: dokument zostaje, z plikiem i historią zmian.
+        case alreadyThere
+        /// Nord ma co innego: rozstrzyga ustawienie „When the G2 Connects".
+        case editorDecides
+    }
+
+    /// Porównuje edytor z tym, co podłączony Nord naprawdę ma w slotach. Samo „nic się nie
+    /// zmieniło, odkąd zniknął" nie wystarcza: po wyłączeniu zasilania Nord wstaje ze swoim
+    /// patchem startowym, a ten zastępował otwarty performance bez pytania i bez ⌘Z (#241).
+    public func meetDevice(holding patches: [G2Patch]) -> DeviceMeeting {
+        guard isLoaded, !isUntouchedStart || hasUnsavedChanges else { return .takeDevice }
+        let same = zip(slots, fourSlots(patches)).allSatisfy { $0.soundsLike($1) }
+        mirrorsDevice = same
+        return same ? .alreadyThere : .editorDecides
+    }
+
     /// Start aplikacji: od razu pusta kanwa i cztery puste sloty zamiast ekranu powitalnego.
     public func startEmpty() {
         newPerformance()
@@ -516,6 +648,11 @@ public final class PatchState {
     /// znów może przejąć widok.
     public func markSentToDevice() {
         mirrorsDevice = true
+    }
+
+    /// Nord odrzucił wysłany patch — jest tylko w edytorze i urządzenie nie może go podmienić.
+    func markNotOnDevice() {
+        mirrorsDevice = false
     }
 
     /// Otwiera serię zmian jednego gestu: wszystkie zmiany tej samej wartości skleją się
@@ -583,6 +720,15 @@ public final class PatchState {
                          value: value, area: area)
         }
         if !alreadyInGesture { endParameterGesture() }
+    }
+
+    /// Step values that are only being tried out (`SequenceAudition`): heard at once, without an undo entry —
+    /// the audition registers one for all of them.
+    func auditionParameters(slot: Int, moduleID: Int, values: [Int: Int], area: PatchArea) {
+        for (index, value) in values.sorted(by: { $0.key < $1.key }) {
+            applyParameter(slot: slot, moduleID: moduleID, index: index,
+                           value: value, area: area, isMode: false, undoable: false)
+        }
     }
 
     /// Zmiana chwilowa (przycisk Push Clavii: 1 na czas kliknięcia, zaraz potem z powrotem 0).
@@ -688,6 +834,15 @@ public final class PatchState {
                                  values: values, before: before)
     }
 
+    /// Jedna wartość do wybranych wariacji naraz, z cofaniem; pozostałe zachowują swoją.
+    func setParameter(slot: Int, moduleID: Int, paramIndex: Int, value: Int, area: PatchArea, inVariations chosen: Set<Int>) {
+        guard slots.indices.contains(slot), let module = slots[slot].modules(in: area).first(where: { $0.id == moduleID }) else { return }
+        let old = module.parameterVariations.map { $0.indices.contains(paramIndex) ? $0[paramIndex] : value }
+        let new = old.indices.map { chosen.contains($0) && ($0 != G2Patch.initVariation || slots[slot].activeVariation == $0) ? value : old[$0] }
+        guard new != old else { return }
+        setParameterInVariations(slot: slot, moduleID: moduleID, index: paramIndex, area: area, values: new)
+    }
+
     /// Ta sama wartość dla zmiany „we wszystkie naraz” (blokada wariacji, „Edit all”):
     /// wariacje 1–8, a gdy gra bufor odsłuchu, także on — inaczej gałka przy słuchanym
     /// dziecku stała w miejscu. Init (pozycja 8) zostaje ze swoją wartością.
@@ -785,6 +940,31 @@ public final class PatchState {
         guard !changes.isEmpty else { return }
         applyVariationLocks(changes, slot: slot, area: area,
                             actionName: locked ? "Lock Across Variations" : "Unlock Across Variations")
+    }
+
+    /// „Copy to Variation" of a knob or a module: the values heard now go to the given variations
+    /// (0–7) once, unlike the lock, which keeps them equal. Locks and morph ranges stay as they are.
+    /// One ⌘Z gives each variation its own values back.
+    public func copyParameters(_ parameters: [(moduleID: Int, paramIndex: Int)], area: PatchArea,
+                               toVariations variations: Set<Int>)
+    {
+        let slot = selectedSlot
+        guard slots.indices.contains(slot) else { return }
+        let modules = slots[slot].modules(in: area)
+        let changes = parameters.compactMap { parameter -> VariationLockChange? in
+            guard let module = modules.first(where: { $0.id == parameter.moduleID }),
+                  module.parameters.indices.contains(parameter.paramIndex) else { return nil }
+            let before = variationValues(of: module, index: parameter.paramIndex)
+            let values = before.indices.map {
+                variations.contains($0) ? module.parameters[parameter.paramIndex] : before[$0]
+            }
+            guard values != before else { return nil }
+            return VariationLockChange(moduleID: parameter.moduleID, paramIndex: parameter.paramIndex,
+                                       locked: module.variationLockedParameters.contains(parameter.paramIndex),
+                                       values: values)
+        }
+        guard !changes.isEmpty else { return }
+        applyVariationLocks(changes, slot: slot, area: area, actionName: "Copy to Variation")
     }
 
     private func applyVariationLocks(_ changes: [VariationLockChange], slot: Int, area: PatchArea,
@@ -908,10 +1088,11 @@ public final class PatchState {
             guard let entry = adjusterBaseline[key] else { continue }
             let value = G2PatchAdjuster.adjusted(base: entry.base, maxValue: target.maxValue,
                                                  modifier: clamped)
-            if applyParameter(slot: selectedSlot, moduleID: target.moduleID, index: target.paramIndex,
-                              value: value, area: target.area, isMode: false, undoable: true,
-                              fromAdjuster: true)
-            {
+            let isChanged = turningKnob {
+                applyParameter(slot: selectedSlot, moduleID: target.moduleID, index: target.paramIndex,
+                               value: value, area: target.area, isMode: false, undoable: true, fromAdjuster: true)
+            }
+            if isChanged {
                 changes.append(G2ParameterChange(area: target.area, moduleID: target.moduleID,
                                                  paramIndex: target.paramIndex, value: value))
             }
@@ -1034,6 +1215,8 @@ public final class PatchState {
         let target = slot ?? selectedSlot
         guard slots.indices.contains(target), (0 ... 7).contains(variation) else { return }
         let previous = slots[target].activeVariation
+        // Od tej chwili gra wybrana wariacja, nie przystanek fadera — także gdy to ta sama.
+        fadePlayed[target] = nil
         guard previous != variation else { return }
         // Zwykły klik w porównywaną wariację kończy porównanie — para zniknęłaby i tak,
         // a po powrocie nie powinna wracać sama.
@@ -1042,7 +1225,7 @@ public final class PatchState {
         slots[target].setActiveVariation(variation)
         // Wybór wariacji kończy przesłuchiwanie w buforze mutatora — znacznik focusu
         // przenosi się na kratkę wariacji, tak jak w Muta Background dialog (SetupState).
-        if target == selectedSlot { mutatorFocus = G2MutatorBox(.variations, variation) }
+        mutatorSlots[target].focus = G2MutatorBox(.variations, variation)
         // Z bufora mutatora (zestaw 9) nie ma powrotu tą drogą — taki krok cofania nic
         // by nie zrobił i zjadał jedno ⌘Z (#135).
         if (0 ... 7).contains(previous) {
@@ -1168,9 +1351,10 @@ public final class PatchState {
     }
 
     /// Wspólna droga zbiorczych zmian morfów: zapamiętuje przypisania wskazanych
-    /// wariacji, robi zmianę, odsyła do urządzenia każdą różnicę osobno (zbiorczej
-    /// komendy protokół nie ma — zakres 0 kasuje wpis) i rejestruje jedno cofnięcie,
-    /// które przywraca stan sprzed zmiany tą samą drogą.
+    /// wariacji, robi zmianę, odsyła do urządzenia wszystkie różnice razem (zbiorczej
+    /// komendy protokół nie ma — zakres 0 kasuje wpis, ale ramka z potwierdzeniem może
+    /// nieść wiele `0x43`) i rejestruje jedno cofnięcie, które przywraca stan sprzed zmiany
+    /// tą samą drogą.
     private func editMorphs(in variations: [Int], slot: Int, actionName: String,
                             _ edit: (inout G2Patch, Int) -> Void)
     {
@@ -1180,15 +1364,20 @@ public final class PatchState {
         for variation in variations {
             edit(&slots[slot], variation)
         }
+        var sent: [G2BlockMorph] = []
         var changed = false
         for variation in variations {
             let old = before[variation] ?? []
             let new = slots[slot].morphs(in: variation)
             guard old != new else { continue }
             changed = true
-            sendMorphDifference(from: old, to: new, slot: slot, variation: variation)
+            sent += morphDifference(from: old, to: new, slot: slot, variation: variation)
         }
         guard changed else { return }
+        // Wszystkie wariacje jedną paczką z potwierdzeniem, w kolejce urządzenia (`onAssignmentChanges`).
+        var changes = G2AssignmentChanges()
+        changes.morphs = sent
+        publishAssignmentChanges(changes, slot: slot)
         undoManager.registerUndo(withTarget: self) { target in
             back(target)
             target.editMorphs(in: variations, slot: slot, actionName: actionName) { patch, variation in
@@ -1198,21 +1387,31 @@ public final class PatchState {
         undoManager.setActionName(actionName)
     }
 
-    private func sendMorphDifference(from old: [G2MorphAssignment], to new: [G2MorphAssignment],
-                                     slot: Int, variation: Int)
+    /// Różnica dwóch list przypisań jako wpisy do wysłania: wpis, którego już nie ma, dostaje
+    /// zakres 0, nowy i zmieniony — swój zakres. Kratka Mutatora dostaje je od razu,
+    /// na urządzenie idą dopiero razem (patrz `editMorphs`).
+    private func morphDifference(from old: [G2MorphAssignment], to new: [G2MorphAssignment],
+                                 slot: Int, variation: Int) -> [G2BlockMorph]
     {
         let key = { (a: G2MorphAssignment) in [Int(a.location), a.moduleID, a.paramIndex, a.morph] }
         let newKeys = Set(new.map(key))
+        var entries: [G2BlockMorph] = []
         for entry in old where !newKeys.contains(key(entry)) {
-            morphRangeChanged(slot: slot, location: entry.location, moduleID: entry.moduleID,
-                              paramIndex: entry.paramIndex, morph: entry.morph, range: 0,
-                              variation: variation)
+            var cleared = entry
+            cleared.range = 0
+            entries.append(G2BlockMorph(variation: variation, assignment: cleared))
         }
         for entry in new where !old.contains(entry) {
-            morphRangeChanged(slot: slot, location: entry.location, moduleID: entry.moduleID,
-                              paramIndex: entry.paramIndex, morph: entry.morph, range: entry.range,
-                              variation: variation)
+            entries.append(G2BlockMorph(variation: variation, assignment: entry))
         }
+        for entry in entries {
+            let a = entry.assignment
+            storeInFocusedBox(slot: slot, variation: variation) {
+                $0.setMorphRange(G2Individual.Key(location: a.location, moduleID: a.moduleID, paramIndex: a.paramIndex),
+                                 morph: a.morph, range: a.range)
+            }
+        }
+        return entries
     }
 
     /// Wartość gałki morfu w bieżącej wariacji.
@@ -1229,7 +1428,7 @@ public final class PatchState {
         let old = slots[slot].morphDial(morph, in: variation)
         let clamped = max(0, min(127, value))
         guard old != clamped else { return }
-        slots[slot].setMorphDial(morph, in: variation, value: clamped)
+        turningKnob { slots[slot].setMorphDial(morph, in: variation, value: clamped) }
         let key = MorphKey(slot: slot, location: 2, moduleID: Self.morphSettingsModule,
                            paramIndex: morph, morph: morph)
         let back = returningToAudition(slot: slot)
@@ -1237,6 +1436,35 @@ public final class PatchState {
             back(target)
             target.setMorphDial(morph, value: old, slot: slot)
         }
+        patchSettingChanged(slot: slot, moduleID: Self.morphSettingsModule, paramIndex: morph,
+                            value: clamped, variation: variation)
+    }
+
+    /// The knob of a morph moved by the hand in front of the camera (Hand Control): goes to the G2
+    /// like `setMorphDial`, but thirty times a second, so the undo step comes once the hand is
+    /// gone (`registerMorphMove`).
+    public func playMorphDial(_ morph: Int, value: Int, slot: Int) {
+        guard slots.indices.contains(slot) else { return }
+        writeMorphDial(morph, value: value, slot: slot, variation: slots[slot].activeVariation)
+    }
+
+    /// One undo step for a whole move of the hand. `old` is the value from before it.
+    public func registerMorphMove(_ morph: Int, from old: Int, slot: Int, variation: Int) {
+        guard slots.indices.contains(slot), (0 ..< G2Morph.count).contains(morph) else { return }
+        let moved = slots[slot].morphDial(morph, in: variation)
+        guard moved != old else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            target.writeMorphDial(morph, value: old, slot: slot, variation: variation)
+            target.registerMorphMove(morph, from: moved, slot: slot, variation: variation)
+        }
+        undoManager.setActionName("Hand Control")
+    }
+
+    private func writeMorphDial(_ morph: Int, value: Int, slot: Int, variation: Int) {
+        guard slots.indices.contains(slot), (0 ..< G2Morph.count).contains(morph) else { return }
+        let clamped = max(0, min(127, value))
+        guard slots[slot].morphDial(morph, in: variation) != clamped else { return }
+        turningKnob { slots[slot].setMorphDial(morph, in: variation, value: clamped) }
         patchSettingChanged(slot: slot, moduleID: Self.morphSettingsModule, paramIndex: morph,
                             value: clamped, variation: variation)
     }
@@ -1327,7 +1555,7 @@ public final class PatchState {
         let clamped = max(setting.range.lowerBound, min(setting.range.upperBound, value))
         let old = slots[slot].variationSettings[variation][keyPath: setting.keyPath]
         guard old != clamped else { return }
-        slots[slot].variationSettings[variation][keyPath: setting.keyPath] = clamped
+        turningKnob { slots[slot].variationSettings[variation][keyPath: setting.keyPath] = clamped }
 
         let key = MorphKey(slot: slot, location: 2, moduleID: setting.module,
                            paramIndex: setting.param, morph: -1)
@@ -1403,28 +1631,60 @@ public final class PatchState {
 
     // MARK: - Mutator
 
+    /// Each slot has its own Mutator, as each patch does in the original editor. The properties
+    /// below read and write the one of the selected slot; `mutatorPanel` is an editor preference.
+    @ObservationIgnored private let mutatorSlots = (0 ..< PatchState.slotTotal).map { _ in MutatorSlot() }
+    private var mutatorSlot: MutatorSlot {
+        mutatorSlots[selectedSlot]
+    }
+
     /// Prawdopodobieństwo, zasięg, prawdopodobieństwo krzyżowania i `Link`.
-    public var mutatorSettings = G2MutatorSettings()
+    public var mutatorSettings: G2MutatorSettings {
+        get { mutatorSlot.settings }
+        set { mutatorSlot.settings = newValue }
+    }
+
     /// Rząd `Quick Locks` pod oknem — siedem kategorii i solo pod każdą.
-    public var mutatorLocks = G2MutatorLocks()
+    public var mutatorLocks: G2MutatorLocks {
+        get { mutatorSlot.locks }
+        set { mutatorSlot.locks = newValue }
+    }
+
     /// Ustawienia panelu „Mutation settings", które obowiązują TERAZ — okno podaje tu
     /// `PanelController.effectiveMutatorSettings`, więc przy zwiniętym panelu to Standard.
     public var mutatorPanel = G2MutatorPanelSettings.standard
 
     /// Osiem kratek górnego rzędu: 0…5 to dzieci, 6 Mother, 7 Father.
-    public private(set) var mutatorParents: [G2Individual?] =
-        Array(repeating: nil, count: G2Mutator.parentBoxCount)
+    public private(set) var mutatorParents: [G2Individual?] {
+        get { mutatorSlot.parents }
+        set { mutatorSlot.parents = newValue }
+    }
+
     /// Temporary Storage — trzy rzędy po osiem kratek.
-    public private(set) var mutatorStorage: [G2Individual?] =
-        Array(repeating: nil, count: G2Mutator.storageCount)
+    public private(set) var mutatorStorage: [G2Individual?] {
+        get { mutatorSlot.storage }
+        set { mutatorSlot.storage = newValue }
+    }
+
     /// Kratka, której dźwięk jest w tej chwili w patchu.
-    public private(set) var mutatorFocus: G2MutatorBox?
+    public private(set) var mutatorFocus: G2MutatorBox? {
+        get { mutatorSlot.focus }
+        set { mutatorSlot.focus = newValue }
+    }
+
     /// Ilu rodziców zrobiło obecne dzieci — 1 albo 2. Oryginał tym maluje kratki
     /// dzieci: granatowo po `Mutate`/`Randomize`, oliwkowo po `Interpolate`/`Cross`.
-    public private(set) var mutatorParentCount = 1
+    public private(set) var mutatorParentCount: Int {
+        get { mutatorSlot.parentCount }
+        set { mutatorSlot.parentCount = newValue }
+    }
+
     /// Drzewo ewolucji — każdy dźwięk, który tu powstał, z rodzicami i przyciskiem.
     /// Tylko rośnie: undo cofa kratki, nie historię; czyści je dopiero inny patch.
-    public private(set) var mutatorTree = G2MutatorTree()
+    public private(set) var mutatorTree: G2MutatorTree {
+        get { mutatorSlot.tree }
+        set { mutatorSlot.tree = newValue }
+    }
 
     /// Genom bieżącego slotu. Przeliczany, gdy zmieni się układ modułów — sam
     /// spis parametrów jest drogi, a kratki odświeżają się przy każdym rysowaniu.
@@ -1439,8 +1699,24 @@ public final class PatchState {
     @ObservationIgnored private var cachedGenome: (signature: Int, genome: G2MutatorGenome)?
 
     private var mutatorGenomeSignature: Int {
+        Self.genomeSignature(of: patch, slot: selectedSlot)
+    }
+
+    /// Genom dowolnego slotu — linia DAW-a prowadzi fader także w slocie spoza ekranu.
+    func mutatorGenome(slot: Int) -> G2MutatorGenome {
+        guard slot != selectedSlot, slots.indices.contains(slot) else { return mutatorGenome }
+        let signature = Self.genomeSignature(of: slots[slot], slot: slot)
+        if let cached = slotGenomes[slot], cached.signature == signature { return cached.genome }
+        let genome = G2MutatorGenome(patch: slots[slot])
+        slotGenomes[slot] = (signature, genome)
+        return genome
+    }
+
+    @ObservationIgnored private var slotGenomes: [Int: (signature: Int, genome: G2MutatorGenome)] = [:]
+
+    private static func genomeSignature(of patch: G2Patch, slot: Int) -> Int {
         var hasher = Hasher()
-        hasher.combine(selectedSlot)
+        hasher.combine(slot)
         for area in [PatchArea.voice, PatchArea.fx] {
             for module in patch.modules(in: area) {
                 hasher.combine(module.id)
@@ -1466,6 +1742,36 @@ public final class PatchState {
         }
     }
 
+    /// Kratka tak, jak zabrzmi: moduły wyłączone z mutacji ręcznie i parametry
+    /// z `Lock Across Variations` wzięte z tego, co gra teraz — tak samo jak przy
+    /// odsłuchu (`audition`) i przy „v" / przeciągnięciu na wariację. Rysunek kratki
+    /// pokazuje więc ten sam dźwięk, który po „v" pokaże kratka wariacji.
+    public func mutatorSoundingIndividual(at box: G2MutatorBox) -> G2Individual? {
+        guard let individual = shownIndividual(at: box) else { return nil }
+        return box.kind == .variations && !mutatorDrawsAmount(box) ? individual : keepingHeldModules(individual)
+    }
+
+    /// The lit box while the Amount fader plays: it draws the sound of the fader, not its own,
+    /// until the two are the same. Any box, Mother and the variations too (Kuba 2026-12-31).
+    public func mutatorDrawsAmount(_ box: G2MutatorBox) -> Bool {
+        // The box first: only the lit one then follows every step of the fader.
+        guard box == mutatorFocus, let heard = amountSound(slot: selectedSlot) else { return false }
+        // A variation holds bytes, a box holds fractions: the first is compared with the buffer.
+        guard box.kind == .variations else { return mutatorIndividual(at: box) != heard }
+        let buffer = G2Mutator.individual(from: patch, variation: G2Patch.mutatorVariation, genome: mutatorGenome)
+        return mutatorIndividual(at: box) != buffer
+    }
+
+    /// The sound of the Amount fader as it plays, for the small box next to it; `nil` once a box plays.
+    public var mutatorAmountSound: G2Individual? {
+        amountSound(slot: selectedSlot).map(keepingHeldModules)
+    }
+
+    /// What a box draws, so what a mouse gesture takes from it.
+    private func shownIndividual(at box: G2MutatorBox) -> G2Individual? {
+        mutatorDrawsAmount(box) ? amountSound(slot: selectedSlot) : mutatorIndividual(at: box)
+    }
+
     public func mutatorHasData(at box: G2MutatorBox) -> Bool {
         box.kind == .variations ? box.index < 8 : mutatorIndividual(at: box) != nil
     }
@@ -1475,13 +1781,18 @@ public final class PatchState {
     /// `Mutate` — sześcioro dzieci z Mother. Kratka w argumencie (podwójny klik,
     /// klawisz `E`) wędruje najpierw na miejsce Mother.
     public func mutatorMutate(from source: G2MutatorBox? = nil) {
-        mutatorMutate(seed: source.flatMap { mutatorIndividual(at: $0) })
+        mutatorMutate(seed: source.flatMap { shownIndividual(at: $0) })
     }
 
     /// Podwójny klik w kratkę drzewa: ten dźwięk zostaje Mother i od razu ma dzieci.
     public func mutatorMutate(from node: G2MutatorTree.NodeID) {
         guard mutatorTree.contains(node) else { return }
         mutatorMutate(seed: mutatorTree.sound(of: node))
+    }
+
+    /// Klawisz `E`, gdy gra fader Amount: hodowla z tego, co słychać.
+    public func mutatorMutateHeardSound() {
+        mutatorMutate(seed: mutatorHeardSound)
     }
 
     private func mutatorMutate(seed: G2Individual?) {
@@ -1491,7 +1802,11 @@ public final class PatchState {
         } else if mutatorParents[G2Mutator.motherIndex] == nil {
             mutatorParents[G2Mutator.motherIndex] = currentIndividual()
         }
-        guard let mother = mutatorParents[G2Mutator.motherIndex] else { return }
+        if let mother = mutatorParents[G2Mutator.motherIndex] { breedMutations(of: mother) }
+    }
+
+    /// Six mutated children of Mother in their boxes; `playing` is the box heard afterwards.
+    private func breedMutations(of mother: G2Individual, playing: G2MutatorBox = .child(0)) {
         var generator = SystemRandomNumberGenerator()
         let audibility = mutatorAudibility(of: mother)
         let anchoring = mutatorAnchoring()
@@ -1508,14 +1823,15 @@ public final class PatchState {
                                                          audibility: audibility,
                                                          groups: mutatorPanel.groupWeights, using: &generator),
                                     mother: mother))
-        }, parents: [mother], origin: .mutate)
+        }, parents: [mother], origin: .mutate, playing: playing)
     }
 
     /// `Randomize` — sześcioro dzieci o wartościach losowanych od zera. Parametry
     /// zablokowane przepisujemy z dźwięku, który ma focus (tak jak `CopyRandomizeContext`).
     public func mutatorRandomize() {
         beginMutatorEdit("Randomize")
-        let base = mutatorFocus.flatMap { mutatorIndividual(at: $0) } ?? currentIndividual()
+        let base = amountSound(slot: selectedSlot)
+            ?? mutatorFocus.flatMap { mutatorIndividual(at: $0) } ?? currentIndividual()
         mutatorParents[G2Mutator.motherIndex] = base
         var generator = SystemRandomNumberGenerator()
         let audibility = mutatorAudibility(of: base)
@@ -1537,7 +1853,7 @@ public final class PatchState {
 
     /// `Interpolate` — sześcioro dzieci po drodze z Mother do Father.
     public func mutatorInterpolate(_ first: G2MutatorBox? = nil, _ second: G2MutatorBox? = nil) {
-        mutatorInterpolate(first.flatMap { mutatorIndividual(at: $0) }, second.flatMap { mutatorIndividual(at: $0) })
+        mutatorInterpolate(first.flatMap { shownIndividual(at: $0) }, second.flatMap { shownIndividual(at: $0) })
     }
 
     /// ⇧-przeciągnięcie kratki drzewa na kratkę okna: dźwięk z drzewa jako Mother.
@@ -1559,7 +1875,7 @@ public final class PatchState {
 
     /// `Cross` — sześcioro dzieci ze skrzyżowania Mother i Father.
     public func mutatorCross(_ first: G2MutatorBox? = nil, _ second: G2MutatorBox? = nil) {
-        mutatorCross(first.flatMap { mutatorIndividual(at: $0) }, second.flatMap { mutatorIndividual(at: $0) })
+        mutatorCross(first.flatMap { shownIndividual(at: $0) }, second.flatMap { shownIndividual(at: $0) })
     }
 
     /// ⌥-przeciągnięcie kratki drzewa na kratkę okna: dźwięk z drzewa jako Mother.
@@ -1679,16 +1995,16 @@ public final class PatchState {
     /// Wspólny ogon każdej operacji: dzieci na miejsca, do drzewa ewolucji pod rodziców
     /// (rodzic, którego drzewo jeszcze nie zna, zostaje korzeniem), focus na pierwsze
     /// i od razu je słychać — tak samo kończy każda `Get…ChildrenMolecules` oryginału
-    /// (`GetFocusIndividMolecules(…, {0, 0})`).
+    /// (`GetFocusIndividMolecules(…, {0, 0})`). „Next Gen" zostaje przy Mother (`playing`).
     private func finishBreeding(_ children: [G2Individual], parents: [G2Individual],
-                                origin: G2MutatorTree.Origin)
+                                origin: G2MutatorTree.Origin, playing: G2MutatorBox = .child(0))
     {
         for (index, child) in children.enumerated() where index < G2Mutator.childCount {
             mutatorParents[index] = child
         }
         mutatorParentCount = parents.count
         recordBreeding(children, parents: parents, origin: origin)
-        mutatorSetFocus(.child(0))
+        mutatorSetFocus(playing)
     }
 
     /// Dopisuje hodowlę do drzewa ewolucji.
@@ -1701,6 +2017,10 @@ public final class PatchState {
 
     /// Kopiuje dźwięk na miejsce rodzica — klawisze `O` (Mother) i `T` (Father).
     public func mutatorCopyToParent(_ source: G2MutatorBox, mother: Bool) {
+        if mutatorDrawsAmount(source) {
+            mutatorStoreHeardSound(in: mother ? .mother : .father)
+            return
+        }
         guard let individual = mutatorIndividual(at: source) else { return }
         beginMutatorEdit(mother ? "Copy To Mother" : "Copy To Father")
         mutatorParents[mother ? G2Mutator.motherIndex : G2Mutator.fatherIndex] = individual
@@ -1710,15 +2030,50 @@ public final class PatchState {
 
     /// Droga fadera Amount; `nil`, dopóki fader nie ruszył. Cel losuje się raz — fader
     /// już nie losuje, tylko przesuwa się po tej samej drodze.
-    public private(set) var mutatorAxis: G2MutationAxis?
+    public private(set) var mutatorAxis: G2MutationAxis? {
+        get { mutatorSlot.axis }
+        set { mutatorSlot.axis = newValue }
+    }
+
     /// Położenie fadera, 0…1.
-    public private(set) var mutatorAxisAmount = 0.0
+    public private(set) var mutatorAxisAmount: Double {
+        get { mutatorSlot.axisAmount }
+        set { mutatorSlot.axisAmount = newValue }
+    }
 
     /// Co ile najwyżej dźwięk spod fadera idzie do Norda — ruch myszy jest dużo gęstszy.
     static let axisSendInterval: Duration = .milliseconds(40)
     @ObservationIgnored private var axisFlushPending = false
     /// Czy bieżący gest fadera zapisał już swój krok undo.
     @ObservationIgnored private var axisGestureUndone = false
+    /// Fader sprzed bieżącego gestu — do niego wraca ⌘Z.
+    @ObservationIgnored private var axisBeforeGesture: MutatorSlot.AmountFader?
+
+    /// Dźwięk spod fadera Amount, dopóki to on gra — nie kratka i nie fader wariacji.
+    private func amountSound(slot: Int) -> G2Individual? {
+        guard mutatorSlots.indices.contains(slot), variationFaders[slot] == nil,
+              header(slot: slot).activeVariation == G2Patch.mutatorVariation else { return nil }
+        return mutatorSlots[slot].axisSound
+    }
+
+    /// Czy słychać dźwięk spod fadera Amount.
+    public var mutatorAmountPlaying: Bool {
+        amountSound(slot: selectedSlot) != nil
+    }
+
+    /// Miejsce na drodze Mother → cel, w którym leży to, co słychać: pod faderem jego
+    /// położenie, dla Mother 0, dla kratki będącej celem (Focus) 1. `nil`, gdy gra coś spoza
+    /// tej drogi — inaczej fader pokazywałby procent poprzedniego dźwięku.
+    public var mutatorAxisShownAmount: Double? {
+        if mutatorAmountPlaying {
+            guard let repair = mutatorSlot.repair, !repair.onAxis else { return mutatorAxisAmount }
+            guard repair.amounts.isZero else { return nil }
+        }
+        if mutatorParents[G2Mutator.motherIndex] == nil || mutatorHighlight == .mother { return 0 }
+        guard mutatorPanel.axisTarget == .focus, let focus = mutatorFocus,
+              mutatorHighlight == focus, mutatorHasData(at: focus) else { return nil }
+        return 1
+    }
 
     /// W trybie Focus: czy jest kratka, do której można jechać (inna niż Mother).
     public var mutatorAxisHasTarget: Bool {
@@ -1727,12 +2082,23 @@ public final class PatchState {
 
     /// Ruch fadera. Model i napis zmieniają się od razu, dźwięk dogania co `axisSendInterval`.
     public func mutatorAxisSetAmount(_ amount: Double) {
+        if axisBeforeGesture == nil { axisBeforeGesture = mutatorSlot.amountFader }
         mutatorAxisAmount = min(1, max(0, amount))
+        sendFaderSoon { $0.mutatorAxisFlush() }
+    }
+
+    private func sendFaderSoon(_ flush: @escaping @MainActor (PatchState) -> Void) {
         guard !axisFlushPending else { return }
         axisFlushPending = true
+        let slot = selectedSlot
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: Self.axisSendInterval)
-            self?.mutatorAxisFlush()
+            guard let self else { return }
+            guard selectedSlot == slot else {
+                axisFlushPending = false
+                return
+            }
+            flush(self)
         }
     }
 
@@ -1740,34 +2106,123 @@ public final class PatchState {
     public func mutatorAxisEndGesture() {
         mutatorAxisFlush()
         axisGestureUndone = false
+        axisBeforeGesture = nil
+    }
+
+    // MARK: Repair sound
+
+    /// Where a repair slider stands: 0 as soon as anything else plays.
+    public func mutatorRepairAmount(_ kind: G2SoundRepair.Kind) -> Double {
+        mutatorAmountPlaying ? mutatorSlot.repair?.amounts[kind] ?? 0 : 0
+    }
+
+    /// A repair slider moves: the heard sound follows it like the Amount fader, in the dashed box.
+    public func mutatorRepairSetAmount(_ kind: G2SoundRepair.Kind, _ amount: Double) {
+        if axisBeforeGesture == nil { axisBeforeGesture = mutatorSlot.amountFader }
+        var repair = (mutatorAmountPlaying ? mutatorSlot.repair : nil)
+            ?? MutatorSlot.Repair(base: mutatorHeardSound, amounts: .init(), onAxis: mutatorAmountPlaying)
+        repair.amounts[kind] = amount
+        // Until the first flush nothing repaired plays, and the slider would read 0 %.
+        if !mutatorAmountPlaying {
+            playRepaired(repair)
+            return
+        }
+        mutatorSlot.repair = repair
+        sendFaderSoon { $0.flushRepair() }
+    }
+
+    public func mutatorRepairEndGesture() {
+        flushRepair()
+        axisGestureUndone = false
+        axisBeforeGesture = nil
+    }
+
+    private func flushRepair() {
+        axisFlushPending = false
+        if mutatorAmountPlaying, let repair = mutatorSlot.repair { playRepaired(repair) }
+    }
+
+    private func playRepaired(_ repair: MutatorSlot.Repair) {
+        let box = mutatorAmountPlaying ? mutatorFocus : mutatorHighlight ?? mutatorFocus
+        audition(repaired(repair), focus: box, registerUndo: !axisGestureUndone, fromAmount: true, repair: repair)
+        axisGestureUndone = true
+    }
+
+    private func repaired(_ repair: MutatorSlot.Repair) -> G2Individual {
+        repair.amounts.isZero ? repair.base : G2SoundRepair(patch: patch, sound: repair.base).apply(repair.amounts)
+    }
+
+    /// What was repaired is saved: it is the new base and the sliders return to 0 %.
+    private func settleRepair(onAxis: Bool) {
+        guard mutatorAmountPlaying, let sound = mutatorSlot.axisSound, mutatorSlot.repair != nil else { return }
+        mutatorSlot.repair = MutatorSlot.Repair(base: sound, amounts: .init(), onAxis: onAxis)
     }
 
     /// „New target" — nowy cel, fader zostaje, gdzie był.
     public func mutatorAxisNewTarget() {
+        axisBeforeGesture = mutatorSlot.amountFader
         mutatorAxis = nil
-        mutatorAxisFlush()
-        axisGestureUndone = false
+        mutatorAxisEndGesture()
     }
 
     /// „Latch" — dźwięk spod fadera zostaje nową Mother, fader wraca na 0 %, cel ten sam.
     public func mutatorAxisLatch() {
-        guard let axis = mutatorAxis, mutatorAxisAmount > 0 else { return }
-        let point = axis.point(at: mutatorAxisAmount, genome: mutatorGenome, anchoring: mutatorAnchoring())
+        guard let axis = mutatorAxis, let point = amountSound(slot: selectedSlot), point != axis.origin else { return }
         beginMutatorEdit("Latch")
         recordBreeding([point], parents: [axis.origin], origin: .amount)
         mutatorParents[G2Mutator.motherIndex] = point
-        mutatorAxis = G2MutationAxis(origin: point, target: axis.target, kind: axis.kind)
+        mutatorAxis = G2MutationAxis(origin: point, target: axis.target, kind: axis.kind, smooth: axis.smooth)
         mutatorAxisAmount = 0
+        settleRepair(onAxis: true)
     }
 
-    /// „Store" — dźwięk spod fadera do pierwszej wolnej kratki magazynu.
+    /// Whether „Next Gen" has a sound to breed from: one under the fader, away from Mother.
+    public var mutatorCanGoNext: Bool {
+        mutatorAmountPlaying && mutatorAxisShownAmount != 0
+    }
+
+    /// „Next Gen": the heard sound becomes Mother and gets six new children at once. Mother stays
+    /// lit, so the sound does not jump; the fader is back at 0 % and its next move rolls a new target.
+    /// Nothing goes to Temporary Storage (Kuba 2026-12-31): the Evolution Tree and ⌘Z keep the old sounds.
+    public func mutatorNextGeneration() {
+        guard mutatorCanGoNext, let heard = amountSound(slot: selectedSlot) else { return }
+        beginMutatorEdit("Next Generation")
+        let mother = knowingAllModules(heard)
+        // A sound that was only repaired has no way from Mother yet, perhaps not even a Mother.
+        if let previous = mutatorAxis?.origin ?? mutatorParents[G2Mutator.motherIndex] {
+            recordBreeding([mother], parents: [previous], origin: .amount)
+        }
+        mutatorParents[G2Mutator.motherIndex] = mother
+        mutatorAxis = nil
+        mutatorAxisAmount = 0
+        breedMutations(of: mother, playing: .mother)
+    }
+
+    /// Pierwsza wolna kratka magazynu; `nil`, gdy wszystkie są zajęte.
+    public var mutatorFreeStorage: G2MutatorBox? {
+        mutatorStorage.firstIndex { $0 == nil }.map { G2MutatorBox(.storage, $0) }
+    }
+
+    /// Whether „Save" has something to save: under the fader until the lit box holds it.
+    public var mutatorCanStoreInPlace: Bool {
+        guard mutatorAmountPlaying, let focus = mutatorFocus else { return mutatorFreeStorage != nil }
+        return mutatorDrawsAmount(focus)
+    }
+
+    /// „Save": the sound of the fader goes to the box that changes with it (Kuba 2026-12-31).
+    /// With no such box it goes to Temporary Storage, like `S`.
+    public func mutatorStoreInPlace() {
+        guard mutatorCanStoreInPlace else { return }
+        if mutatorAmountPlaying, let focus = mutatorFocus {
+            mutatorStoreHeardSound(in: focus)
+        } else {
+            mutatorAxisStore()
+        }
+    }
+
+    /// Klawisz `S` — to, co słychać, do pierwszej wolnej kratki magazynu.
     public func mutatorAxisStore() {
-        guard let axis = mutatorAxis, mutatorAxisAmount > 0,
-              let free = mutatorStorage.firstIndex(where: { $0 == nil }) else { return }
-        beginMutatorEdit("Store Sound")
-        let point = axis.point(at: mutatorAxisAmount, genome: mutatorGenome, anchoring: mutatorAnchoring())
-        recordBreeding([point], parents: [axis.origin], origin: .amount)
-        mutatorStorage[free] = point
+        if let free = mutatorFreeStorage { mutatorStoreHeardSound(in: free) }
     }
 
     /// Przykłada dźwięk z bieżącego położenia fadera do bufora odsłuchu.
@@ -1775,7 +2230,14 @@ public final class PatchState {
         axisFlushPending = false
         guard let axis = preparedAxis() else { return }
         let point = axis.point(at: mutatorAxisAmount, genome: mutatorGenome, anchoring: mutatorAnchoring())
-        audition(point, focus: mutatorFocus, registerUndo: !axisGestureUndone)
+        // In a window just opened nothing was clicked yet, but the playing variation is lit.
+        let box = axis.kind == .focus || mutatorAmountPlaying ? mutatorFocus : mutatorHighlight ?? mutatorFocus
+        // Repair sliders stay on top of the moving fader.
+        var repair = mutatorAmountPlaying ? mutatorSlot.repair : nil
+        repair?.base = point
+        repair?.onAxis = true
+        audition(repair.map(repaired) ?? point, focus: box, registerUndo: !axisGestureUndone, fromAmount: true,
+                 repair: repair)
         axisGestureUndone = true
     }
 
@@ -1860,9 +2322,16 @@ public final class PatchState {
         case a, b
     }
 
-    private var compareBox: G2MutatorBox?
+    private var compareBox: G2MutatorBox? {
+        get { mutatorSlot.compareBox }
+        set { mutatorSlot.compareBox = newValue }
+    }
+
     /// Przełącznik „A = Father" z panelu; liczy się tylko, gdy Father ma dźwięk.
-    public var mutatorCompareAgainstFather = false
+    public var mutatorCompareAgainstFather: Bool {
+        get { mutatorSlot.compareAgainstFather }
+        set { mutatorSlot.compareAgainstFather = newValue }
+    }
 
     /// Kratka „A": Mother, albo Father, gdy tak ustawiono i Father nie jest pusty.
     public var mutatorCompareA: G2MutatorBox {
@@ -1878,7 +2347,7 @@ public final class PatchState {
 
     /// Co gra w tej chwili: A, B albo `nil`, gdy słychać coś innego.
     public var mutatorComparePlaying: CompareSide? {
-        guard let compare = mutatorCompare else { return nil }
+        guard let compare = mutatorCompare, !mutatorAmountPlaying else { return nil }
         if mutatorFocus == compare { return .b }
         return mutatorFocus == mutatorCompareA ? .a : nil
     }
@@ -1919,7 +2388,10 @@ public final class PatchState {
 
     /// Węzeł drzewa, który gra spoza kratek okna (klik w drzewo); kratka z focusem
     /// ma pierwszeństwo, więc gaśnie przy każdej zmianie focusu.
-    private var treePlayingNode: G2MutatorTree.NodeID?
+    private var treePlayingNode: G2MutatorTree.NodeID? {
+        get { mutatorSlot.treePlayingNode }
+        set { mutatorSlot.treePlayingNode = newValue }
+    }
 
     /// Który węzeł drzewa słychać: dźwięk kratki z focusem, a bez focusu — węzeł
     /// kliknięty w drzewie. `nil`, gdy gra coś, czego drzewo nie zna (fader w pół drogi).
@@ -1985,18 +2457,76 @@ public final class PatchState {
         mutatorCopy(node: node, to: G2MutatorBox(.storage, free))
     }
 
-    /// Menu kratki ▸ „Store Fader Sound Here” (prośba Kuby 2026-11-04): to, co słychać spod
-    /// fadera wariacji, do dowolnej kratki — magazyn, rodzic, dziecko albo wariacja.
-    public func mutatorStoreFaderSound(in box: G2MutatorBox) {
+    /// To, co słychać w oglądanym slocie: fader Amount, fader wariacji, kratka, węzeł drzewa
+    /// albo grająca wariacja.
+    public var mutatorHeardSound: G2Individual {
+        if let sound = amountSound(slot: selectedSlot) { return sound }
+        if activeVariationFader(slot: selectedSlot) == nil {
+            if let sound = mutatorHighlight.flatMap({ mutatorIndividual(at: $0) }) { return sound }
+            if mutatorFocus == nil, let node = treePlayingNode { return mutatorTree.sound(of: node) }
+        }
+        return currentIndividual()
+    }
+
+    /// Czy „Save Sound Here” coś zmieni: słychać fader albo inną kratkę niż wskazana.
+    public func mutatorCanStoreHeardSound(in box: G2MutatorBox) -> Bool {
+        guard box.kind != .variations || box.index < G2Patch.initVariation else { return false }
+        return mutatorAmountPlaying || activeVariationFader(slot: selectedSlot) != nil
+            || mutatorHighlight != box || !mutatorHasData(at: box)
+    }
+
+    /// Menu kratki ▸ „Save Sound Here” (prośby Kuby 2026-11-04 i 2026-12-31): to, co słychać,
+    /// do dowolnej kratki — magazyn, rodzic, dziecko albo wariacja.
+    ///
+    /// Spod fadera Amount do kratki zapalonej przy celu Focus: gra odtąd ona i jest nowym
+    /// celem. Do Mother: to samo co „Latch”.
+    public func mutatorStoreHeardSound(in box: G2MutatorBox) {
         let slot = selectedSlot
-        guard activeVariationFader(slot: slot) != nil, slots.indices.contains(slot) else { return }
+        guard slots.indices.contains(slot), mutatorCanStoreHeardSound(in: box) else { return }
         if box.kind == .variations {
-            storeVariationFaderSound(to: box.index, slot: slot)
+            if activeVariationFader(slot: slot) != nil {
+                storeVariationFaderSound(to: box.index, slot: slot)
+            } else {
+                let sound = keepingHeldModules(mutatorHeardSound)
+                let lit = mutatorAmountPlaying && box == mutatorFocus
+                // ⌘Z brings back the fader together with the variation.
+                if lit { beginMutatorEdit("Save Sound") }
+                writeIndividualToVariation(sound, variation: box.index)
+                if lit { settleAfterSaving() }
+            }
             return
         }
-        beginMutatorEdit("Store Fader Sound")
-        setBox(box, to: G2Mutator.individual(from: slots[slot], variation: G2Patch.mutatorVariation,
-                                             genome: mutatorGenome))
+        let fromAmount = mutatorAmountPlaying
+        if fromAmount, box == .mother, mutatorAxis != nil {
+            mutatorAxisLatch()
+            return
+        }
+        let sound = mutatorHeardSound
+        beginMutatorEdit("Save Sound")
+        if fromAmount, let axis = mutatorAxis {
+            recordBreeding([sound], parents: [mutatorSlot.repair.flatMap { $0.onAxis ? nil : $0.base } ?? axis.origin],
+                           origin: .amount)
+        } else if fromAmount, let repair = mutatorSlot.repair {
+            recordBreeding([sound], parents: [repair.base], origin: .amount)
+        }
+        setBox(box, to: sound)
+        // With a rolled target the fader plays on where it stands.
+        if fromAmount, box == mutatorFocus { settleAfterSaving() }
+    }
+
+    /// The lit box holds now what is heard. A repaired sound that is not on the way of the
+    /// fader, or one that was the target, is from now on simply the box.
+    private func settleAfterSaving() {
+        let onAxis = mutatorSlot.repair?.onAxis ?? true
+        if mutatorFocus?.kind == .variations {
+            if onAxis, mutatorAxis?.kind == .focus { mutatorAxisAmount = 1 }
+            settleRepair(onAxis: onAxis)
+        } else if !onAxis || mutatorAxis?.kind == .focus {
+            mutatorSlot.axisSound = nil
+            mutatorSlot.repair = nil
+        } else {
+            settleRepair(onAxis: true)
+        }
     }
 
     /// Kratki okna, w których siedzi dźwięk węzła — znaczki `M`, `F`, `1`…`6`, `S`
@@ -2038,16 +2568,34 @@ public final class PatchState {
     /// patcha (Octave Shift, Vol, Glide…) i morfy, z edytora i z Norda. Bez tego kratka
     /// pamiętała dźwięk sprzed zmiany i wracał on przy następnym kliknięciu w nią.
     private func storeInFocusedBox(slot: Int, variation: Int, _ change: (inout G2Individual) -> Void) {
-        guard variation == G2Patch.mutatorVariation, let box = playingBox(slot: slot),
-              var sound = mutatorIndividual(at: box) else { return }
+        guard variation == G2Patch.mutatorVariation, mutatorSlots.indices.contains(slot) else { return }
+        // The box of the slot that changed, which need not be the shown one.
+        let mutator = mutatorSlots[slot]
+        // Pod faderem Amount gra dźwięk spoza kratek — zmiana należy do niego, nie do celu.
+        if var sound = amountSound(slot: slot) {
+            change(&sound)
+            mutator.axisSound = sound
+            // The repair sliders count from the turned knob.
+            if var repair = mutator.repair {
+                change(&repair.base)
+                mutator.repair = repair
+            }
+            return
+        }
+        guard let box = playingBox(slot: slot) else { return }
+        let path: ReferenceWritableKeyPath<MutatorSlot, [G2Individual?]> =
+            box.kind == .parents ? \.parents : \.storage
+        guard mutator[keyPath: path].indices.contains(box.index),
+              var sound = mutator[keyPath: path][box.index] else { return }
         change(&sound)
-        setBox(box, to: sound)
+        mutator[keyPath: path][box.index] = sound
     }
 
     /// Rodzic, dziecko albo kratka magazynu, której dźwięk slot ma w buforze. `nil`, gdy
     /// buforem rządzi fader wariacji — wtedy nie gra żadna kratka.
     private func playingBox(slot: Int) -> G2MutatorBox? {
-        guard slot == selectedSlot, variationFaders[slot] == nil, let focus = mutatorFocus,
+        guard mutatorSlots.indices.contains(slot), variationFaders[slot] == nil,
+              let focus = mutatorSlots[slot].focus,
               focus.kind != .variations else { return nil }
         return focus
     }
@@ -2056,9 +2604,19 @@ public final class PatchState {
     /// Wybór wariacji z kratki nie ma własnego kroku undo (#135), więc bez tego ⌘Z
     /// wpisywało dawną wartość w wybraną wariację zamiast w kratkę.
     private func returningToAudition(slot: Int) -> (PatchState) -> Void {
+        if let sound = amountSound(slot: slot) {
+            let (box, repair) = (mutatorSlots[slot].focus, mutatorSlots[slot].repair)
+            return { state in state.resumeAmount(sound, focus: box, repair: repair, slot: slot) }
+        }
         guard let box = playingBox(slot: slot),
               slots[slot].activeVariation == G2Patch.mutatorVariation else { return { _ in } }
         return { state in state.resumeAudition(box, slot: slot) }
+    }
+
+    private func resumeAmount(_ sound: G2Individual, focus: G2MutatorBox?, repair: MutatorSlot.Repair?, slot: Int) {
+        if selectedSlot != slot { selectedSlot = slot }
+        guard amountSound(slot: slot) == nil else { return }
+        audition(sound, focus: focus, registerUndo: false, fromAmount: true, repair: repair)
     }
 
     private func resumeAudition(_ box: G2MutatorBox, slot: Int) {
@@ -2087,8 +2645,7 @@ public final class PatchState {
     /// ta sama kratka co w górnym pasku, także w świeżo otwartym oknie. Gra bufor
     /// odsłuchu: kratka, z której ten dźwięk przyszedł.
     ///
-    /// `mutatorFocus` jest jeden na cały edytor, nie na slot, więc o wariacji decyduje
-    /// sam slot — inaczej po przejściu z A na B świeciła kratka wariacji ze slotu A (#145).
+    /// The playing variation comes from the slot itself, so a newly shown slot lights its own (#145).
     public var mutatorHighlight: G2MutatorBox? {
         // Nagłówek, nie `patch` — kratki czytają to w `body`, a `patch` zmienia się
         // przy każdym ruchu gałki (canvas-performance).
@@ -2096,14 +2653,15 @@ public final class PatchState {
         if (0 ... 7).contains(variation) { return G2MutatorBox(.variations, variation) }
         // Bufor gra dźwięk spod fadera wariacji, nie z żadnej kratki.
         if variationFaders[selectedSlot] != nil { return nil }
-        return mutatorFocus
+        // Ani wariacji: spod fadera Amount gra dźwięk pomiędzy, a wariacja jest tylko jego celem.
+        return mutatorFocus?.kind == .variations ? nil : mutatorFocus
     }
 
     /// Czy kratka świeci: `mutatorHighlight`, a w trakcie przejścia fadera także kratka
     /// wariacji, na której kropce stoi suwak — od razu, nie dopiero po puszczeniu myszy
     /// (prośba Kuby 2026-11-04); pominięte kopie razem ze swoim przystankiem, jak w belce.
     public func mutatorLit(_ box: G2MutatorBox) -> Bool {
-        if mutatorHighlight == box { return true }
+        if mutatorHighlight == box || (box == mutatorFocus && mutatorAmountPlaying) { return true }
         guard box.kind == .variations else { return false }
         return variationFaderWeight(of: box.index, slot: selectedSlot).map { $0 >= 1 } ?? false
     }
@@ -2130,7 +2688,11 @@ public final class PatchState {
     ///
     /// `focus` — kratka, z której dźwięk przyszedł (`nil` = spoza kratek). Cofnięcie
     /// przywraca poprzednią razem z dźwiękiem, jak molekuła Set Marker oryginału.
-    func audition(_ individual: G2Individual, focus: G2MutatorBox? = nil, registerUndo: Bool = true) {
+    ///
+    /// `fromAmount` — dźwięk spod fadera Amount, więc `focus` jest tylko jego celem.
+    func audition(_ individual: G2Individual, focus: G2MutatorBox? = nil, registerUndo: Bool = true,
+                  fromAmount: Bool = false, repair: MutatorSlot.Repair? = nil)
+    {
         let slot = selectedSlot
         guard slots.indices.contains(slot) else { return }
         let buffer = G2Patch.mutatorVariation
@@ -2139,7 +2701,10 @@ public final class PatchState {
                                                  genome: mutatorGenome)
 
         let previousFocus = mutatorFocus
+        let previousFader = axisBeforeGesture ?? mutatorSlot.amountFader
         mutatorFocus = focus
+        mutatorSlot.axisSound = fromAmount ? individual : nil
+        mutatorSlot.repair = repair
         // Bufor przejmuje Mutator — fader wariacji przestaje w nim grać.
         variationFaders[slot] = nil
         slots[slot].apply(keepingHeldModules(individual), variation: buffer)
@@ -2148,7 +2713,7 @@ public final class PatchState {
         if registerUndo {
             undoManager.registerUndo(withTarget: self) { target in
                 target.restoreAudition(previousSound, variation: previousVariation, slot: slot,
-                                       focus: previousFocus)
+                                       focus: previousFocus, fader: previousFader)
             }
             undoManager.setActionName("Mutator")
         }
@@ -2156,19 +2721,26 @@ public final class PatchState {
         sendMutatorBuffer(slot: slot, variation: buffer)
     }
 
-    private func restoreAudition(_ sound: G2Individual, variation: Int, slot: Int, focus: G2MutatorBox?) {
+    private func restoreAudition(_ sound: G2Individual, variation: Int, slot: Int, focus: G2MutatorBox?,
+                                 fader: MutatorSlot.AmountFader)
+    {
         guard slots.indices.contains(slot) else { return }
+        // The sound is read with the genome of the shown slot, so the undone one comes first.
+        if selectedSlot != slot { selectedSlot = slot }
         let buffer = G2Patch.mutatorVariation
         let redoSound = G2Mutator.individual(from: slots[slot], variation: buffer,
                                              genome: mutatorGenome)
         let redoVariation = slots[slot].description.variation
-        let redoFocus = mutatorFocus
+        let redoFocus = mutatorSlots[slot].focus
+        let redoFader = mutatorSlots[slot].amountFader
         slots[slot].apply(sound, variation: buffer)
         slots[slot].setActiveVariation(variation)
-        mutatorFocus = focus
-        treePlayingNode = nil
+        mutatorSlots[slot].focus = focus
+        mutatorSlots[slot].amountFader = fader
+        mutatorSlots[slot].treePlayingNode = nil
         undoManager.registerUndo(withTarget: self) { target in
-            target.restoreAudition(redoSound, variation: redoVariation, slot: slot, focus: redoFocus)
+            target.restoreAudition(redoSound, variation: redoVariation, slot: slot, focus: redoFocus,
+                                   fader: redoFader)
         }
         undoManager.setActionName("Mutator")
         sendMutatorBuffer(slot: slot, variation: variation)
@@ -2202,7 +2774,11 @@ public final class PatchState {
     /// Dźwięk z kratki albo z drzewa w drodze do patcha: moduły wyłączone z mutacji
     /// ręcznie zostają takie, jakie grają teraz — kratka mogła je zapamiętać sprzed zmiany.
     private func keepingHeldModules(_ individual: G2Individual) -> G2Individual {
-        G2Mutator.keepingHeldModules(individual, from: currentIndividual(), genome: mutatorGenome)
+        let genome = mutatorGenome
+        // Bez takich parametrów nie ma czego podmieniać — i nie budujemy osobnika
+        // z patcha, bo kratki rysują się przy każdym ruchu gałki.
+        guard genome.genes.contains(where: { $0.moduleHeld || $0.variationLocked }) else { return individual }
+        return G2Mutator.keepingHeldModules(individual, from: currentIndividual(), genome: genome)
     }
 
     // MARK: Przenoszenie między kratkami
@@ -2210,7 +2786,12 @@ public final class PatchState {
     /// Przeciągnięcie kratki na kratkę. W magazynie tymczasowym dźwięk się
     /// PRZENOSI, wszędzie indziej KOPIUJE — jak Muta Background dialog (EndDrag).
     public func mutatorDrag(from source: G2MutatorBox, to destination: G2MutatorBox) {
-        guard source != destination, let individual = mutatorIndividual(at: source) else { return }
+        guard source != destination else { return }
+        if mutatorDrawsAmount(source) {
+            mutatorStoreHeardSound(in: destination)
+            return
+        }
+        guard let individual = mutatorIndividual(at: source) else { return }
         if destination.kind == .variations {
             guard destination.index < 8 else { return }
             beginMutatorEdit("Copy To Variation")
@@ -2228,9 +2809,13 @@ public final class PatchState {
 
     /// Kratka → pierwsza wolna kratka magazynu (klawisz `S`).
     public func mutatorStore(_ source: G2MutatorBox) {
+        if mutatorDrawsAmount(source) {
+            mutatorAxisStore()
+            return
+        }
         guard let individual = mutatorIndividual(at: source),
               let free = mutatorStorage.firstIndex(where: { $0 == nil }) else { return }
-        beginMutatorEdit("Store Sound")
+        beginMutatorEdit("Save Sound")
         mutatorStorage[free] = individual
     }
 
@@ -2280,6 +2865,27 @@ public final class PatchState {
         registerVariationsUndo(before, slot: slot, variations: [variation])
         undoManager.setActionName("Copy To Variation")
         onVariationDump?(slot, slots[slot], [variation])
+    }
+
+    /// What the click being handled does next gets a ⌘Z of its own. Something has to follow, or that step is empty.
+    public func startNewUndoStep() {
+        guard undoManager.groupsByEvent, undoManager.groupingLevel == 1 else { return }
+        undoManager.endUndoGrouping()
+        undoManager.beginUndoGrouping()
+    }
+
+    /// Other values in several variations at once; `patch` is the slot with nothing else changed. One ⌘Z. The device
+    /// gets each variation as one message.
+    public func replaceVariations(_ variations: [Int], with patch: G2Patch, slot: Int, actionName: String) {
+        guard slots.indices.contains(slot), !variations.isEmpty else { return }
+        let before = slots[slot]
+        var new = patch
+        new.syncParametersToActiveVariation()
+        guard new != before else { return }
+        slots[slot] = new
+        registerVariationsUndo(before, slot: slot, variations: variations)
+        undoManager.setActionName(actionName)
+        onVariationDump?(slot, new, variations)
     }
 
     /// Cofnięcie zapisu do wariacji: patch wraca ze zdjęcia, a urządzenie dostaje dawne
@@ -2342,9 +2948,12 @@ public final class PatchState {
         let storage = mutatorStorage
         let focus = mutatorFocus
         let parentCount = mutatorParentCount
+        let fader = axisBeforeGesture ?? mutatorSlot.amountFader
+        let slot = selectedSlot
         undoManager.registerUndo(withTarget: self) { target in
+            if target.selectedSlot != slot { target.selectedSlot = slot }
             target.restoreMutatorBoxes(parents: parents, storage: storage,
-                                       focus: focus, parentCount: parentCount, name: name)
+                                       focus: focus, parentCount: parentCount, fader: fader, name: name)
         }
         undoManager.setActionName(name)
         // Kratki poznają moduły dodane od ich powstania; po zapisie undo, więc
@@ -2354,28 +2963,44 @@ public final class PatchState {
     }
 
     private func restoreMutatorBoxes(parents: [G2Individual?], storage: [G2Individual?],
-                                     focus: G2MutatorBox?, parentCount: Int, name: String)
+                                     focus: G2MutatorBox?, parentCount: Int,
+                                     fader: MutatorSlot.AmountFader, name: String)
     {
         beginMutatorEdit(name)
         mutatorParents = parents
         mutatorStorage = storage
         mutatorFocus = focus
         mutatorParentCount = parentCount
+        mutatorSlot.amountFader = fader
     }
 
-    /// Wczytanie innego patcha unieważnia hodowlę — dotyczyła tamtych modułów.
+    /// Counts the patches each slot has held, for what a window remembers about the modules of one.
+    @ObservationIgnored public private(set) var patchGenerations = Array(repeating: 0, count: PatchState.slotTotal)
+
+    /// A whole performance was replaced: every slot's breeding belonged to other modules.
     public func clearMutations() {
-        mutatorParents = Array(repeating: nil, count: G2Mutator.parentBoxCount)
-        mutatorStorage = Array(repeating: nil, count: G2Mutator.storageCount)
-        mutatorFocus = nil
-        treePlayingNode = nil
-        mutatorTree = G2MutatorTree()
-        compareBox = nil
-        mutatorCompareAgainstFather = false
-        mutatorParentCount = 1
-        mutatorAxis = nil
-        mutatorAxisAmount = 0
+        patchGenerations = patchGenerations.map { $0 + 1 }
+        mutatorSlots.forEach { $0.clear() }
         cachedGenome = nil
+    }
+
+    /// One patch was replaced: only its slot's Mutator goes, the others keep theirs.
+    private func clearMutations(slot: Int) {
+        if patchGenerations.indices.contains(slot) { patchGenerations[slot] += 1 }
+        guard mutatorSlots.indices.contains(slot) else { return }
+        mutatorSlots[slot].clear()
+        cachedGenome = nil
+    }
+
+    /// A patch read back from the synth with the same modules is the same patch, so its Mutator
+    /// stays; other modules mean another patch was loaded on the synth.
+    private func clearMutations(slot: Int, ifReplacing old: G2Patch, with new: G2Patch) {
+        let layout = { (patch: G2Patch) in
+            [PatchArea.voice, PatchArea.fx].map { area in
+                Set(patch.modules(in: area).map { [$0.id, Int($0.typeID)] })
+            }
+        }
+        if layout(old) != layout(new) { clearMutations(slot: slot) }
     }
 
     // MARK: - Strony parametrów (gałki panelu)
@@ -2698,7 +3323,7 @@ public final class PatchState {
     /// przypisanie potrafi zwolnić dwie inne, więc odtwarzanie po jednym byłoby
     /// łatwe do pomylenia. Po przywróceniu wysyłamy do urządzenia tylko to, co się
     /// faktycznie różni.
-    private func registerKnobUndo(_ before: [G2KnobAssignment?], slot: Int, actionName: String) {
+    func registerKnobUndo(_ before: [G2KnobAssignment?], slot: Int, actionName: String) {
         undoManager.registerUndo(withTarget: self) { target in
             target.restoreKnobAssignments(before, slot: slot, actionName: actionName)
         }
@@ -2715,7 +3340,7 @@ public final class PatchState {
         }
     }
 
-    private func publishKnobChanges(from previous: [G2KnobAssignment?], slot: Int) {
+    func publishKnobChanges(from previous: [G2KnobAssignment?], slot: Int) {
         guard slots.indices.contains(slot) else { return }
         let current = slots[slot].knobAssignments
         for index in 0 ..< min(previous.count, current.count) where previous[index] != current[index] {
@@ -2825,13 +3450,6 @@ public final class PatchState {
         guard slots[slot].midiControllerAssignments != before else { return }
         registerMidiControllerUndo(before, slot: slot, actionName: "Clear MIDI Controllers")
         publishMidiControllerChanges(from: before, slot: slot)
-    }
-
-    /// Numer CC przypisany do parametru — `nil`, gdy żaden.
-    public func midiController(location: UInt8, moduleID: Int, paramIndex: Int) -> Int? {
-        guard slots.indices.contains(selectedSlot) else { return nil }
-        return slots[selectedSlot].midiController(for: location, moduleID: moduleID,
-                                                  paramIndex: paramIndex)
     }
 
     /// „MIDI Controller ▸ Assign" z menu pod prawym przyciskiem nad parametrem.
@@ -2958,7 +3576,53 @@ public final class PatchState {
         var patch = slots[slot]
         patch.recomputeUprates()
         if patch != slots[slot] { slots[slot] = patch }
+        if changesStructureAtOnce { return }
         onLiveStructureChange?(slot, slots[slot])
+    }
+
+    /// Set while `asOneStructureChange` runs: nothing goes to the device until its end.
+    private(set) var changesStructureAtOnce = false
+
+    /// Modules, cables and values changed together: one change for the device instead of a dozen steps in between, new
+    /// modules with their final values, and one ⌘Z. Then `pattern`, the first module of a chain of sequencers, starts
+    /// again, also after ⌘Z and ⇧⌘Z.
+    func asOneStructureChange(_ actionName: String, slot: Int, area: PatchArea, pattern: Int? = nil, _ change: () -> Void) {
+        // A change made of smaller ones: the outer one sends it.
+        if changesStructureAtOnce { return change() }
+        let before = slots[slot]
+        undoManager.disableUndoRegistration()
+        changesStructureAtOnce = true
+        change()
+        changesStructureAtOnce = false
+        undoManager.enableUndoRegistration()
+        guard slots[slot] != before else { return }
+        undoManager.beginUndoGrouping()
+        undoManager.registerUndo(withTarget: self) { target in
+            target.restorePatch(before, slot: slot, pattern: pattern.map { (area, $0) })
+        }
+        undoManager.setActionName(actionName)
+        undoManager.endUndoGrouping()
+        structureChanged(slot: slot)
+        sendChangedValues(since: before, slot: slot)
+        if let pattern { restartRunningClock(of: pattern, slot: slot, area: area) }
+    }
+
+    /// Values of the modules that stay: a structure change carries only those of new modules.
+    private func sendChangedValues(since old: G2Patch, slot: Int) {
+        for area in PatchArea.allCases {
+            let before = Dictionary(old.modules(in: area).map { ($0.id, $0) }) { first, _ in first }
+            for module in slots[slot].modules(in: area) {
+                guard let was = before[module.id], was.typeID == module.typeID,
+                      was.parameterVariations != module.parameterVariations else { continue }
+                for variation in 0 ..< min(G2Patch.initVariation, was.parameterVariations.count, module.parameterVariations.count) {
+                    for (index, values) in zip(was.parameterVariations[variation], module.parameterVariations[variation]).enumerated()
+                        where values.0 != values.1
+                    {
+                        onLiveParameterChange?(slot, area, module.id, index, values.1, variation)
+                    }
+                }
+            }
+        }
     }
 
     private func structureChanged() {
@@ -3076,11 +3740,6 @@ public final class PatchState {
         }
     }
 
-    /// Ile martwych kabli ma obszar — menu wyszarza pozycję, gdy nie ma czego kasować.
-    public func unusedCableCount(area: PatchArea) -> Int {
-        slots[selectedSlot].unusedCables(in: area).count
-    }
-
     /// „Disconnect Cables ▸" z menu modułu — kable zaznaczonych modułów, jeden krok undo.
     public func disconnectCables(ofModules moduleIDs: Set<Int>, scope: CableDisconnectScope,
                                  area: PatchArea)
@@ -3090,21 +3749,9 @@ public final class PatchState {
         }
     }
 
-    /// Ile kabli zdjęłoby „Disconnect Cables ▸" — menu wyszarza pusty wariant.
-    public func cableCount(ofModules moduleIDs: Set<Int>, scope: CableDisconnectScope,
-                           area: PatchArea) -> Int
-    {
-        slots[selectedSlot].cables(of: moduleIDs, scope: scope, in: area).count
-    }
-
     /// „Disconnect All Cables" z menu tła — cały patch, Voice i FX.
     public func disconnectAllCables() {
         mutateCables("Disconnect All Cables") { $0.disconnectAllCables() }
-    }
-
-    /// Ile kabli ma cały patch — menu tła wyszarza „Disconnect All Cables" przy zerze.
-    public var totalCableCount: Int {
-        slots[selectedSlot].voiceCables.count + slots[selectedSlot].fxCables.count
     }
 
     /// Wspólna oprawa operacji na kablach: zdjęcie stanu na undo + zgłoszenie zmiany.
@@ -3153,7 +3800,10 @@ public final class PatchState {
     /// Moduły bez jednego kabla — do wyszarzenia pozycji menu i do samego kasowania.
     public func unusedModuleIDs(area: PatchArea) -> Set<Int> {
         guard slots.indices.contains(selectedSlot) else { return [] }
-        let patch = slots[selectedSlot]
+        return Self.unusedModuleIDs(of: slots[selectedSlot], area: area)
+    }
+
+    public static func unusedModuleIDs(of patch: G2Patch, area: PatchArea) -> Set<Int> {
         var connected: Set<Int> = []
         for cable in patch.cables(in: area) {
             connected.insert(cable.fromModule)
@@ -3254,17 +3904,20 @@ public final class PatchState {
     /// inny — przy czterech pasach albo oknach slotów to codzienność. Do 2026-09-11
     /// zdjęcie lądowało w slocie z focusem, czyli ⌘Z po zmianie slotu podmieniało
     /// cudzy patch.
-    private func restorePatch(_ snapshot: G2Patch, slot: Int) {
+    /// `pattern`: sequencers in series that have to start again → `asOneStructureChange`.
+    private func restorePatch(_ snapshot: G2Patch, slot: Int, pattern: (area: PatchArea, first: Int)? = nil) {
         guard slots.indices.contains(slot) else { return }
         let current = slots[slot]
         let changes = G2AssignmentChanges.split(current, snapshot)
         publishAssignmentChanges(changes.beforeStructure, slot: slot)
         slots[slot] = snapshot
         undoManager.registerUndo(withTarget: self) { [current] target in
-            target.restorePatch(current, slot: slot)
+            target.restorePatch(current, slot: slot, pattern: pattern)
         }
         structureChanged(slot: slot)
+        sendChangedValues(since: current, slot: slot)
         publishAssignmentChanges(changes.afterStructure, slot: slot)
+        if let pattern { restartRunningClock(of: pattern.first, slot: slot, area: pattern.area) }
     }
 
     /// Gałki, CC, morfy i ustawienia patcha, które zmieniły się razem ze strukturą — po ⌘Z / ⇧⌘Z
@@ -3289,38 +3942,32 @@ public final class PatchState {
         return knobs.contains { $0 / G2KnobPages.knobsPerPage == page } ? page : nil
     }
 
-    /// Podmienia CAŁY patch w slocie jako **jeden** krok Undo o własnej nazwie — tego
-    /// potrzebują mosty z zewnątrz (wtyczka DAW, Claude). Cofnięcie idzie tą samą drogą co
-    /// operacje strukturalne kanwy, więc ⌘Z i ⇧⌘Z zachowują się tak, jakby patch zbudowała
-    /// ręka użytkownika, a Nord dostaje zmianę przez `onLiveStructureChange`.
-    public func replaceSlot(slot: Int, patch: G2Patch, actionName: String) {
-        guard slots.indices.contains(slot) else { return }
-        let before = slots[slot]
-        var incoming = patch
-        incoming.ensureRuntimeVariations()
-        slots[slot] = incoming
-        slots[slot].syncParametersToActiveVariation()
-        undoManager.registerUndo(withTarget: self) { target in
-            target.restorePatch(before, slot: slot)
-        }
-        undoManager.setActionName(actionName)
-        structureChanged(slot: slot)
-    }
-
-    /// Patch z pliku do slotu: jeden krok Undo, bez wysyłki różnicy modułów. Różnica wobec zupełnie innego
-    /// patcha to setki komend strukturalnych i zamrażała Norda (#192) — cały slot do Norda wysyła wołający
-    /// (`DeviceConnection.sendWholeSlot`), cofnięcie i ponowienie idą `onSlotRestore`.
+    /// Cały patch do slotu (przeglądarka plików, mosty z zewnątrz): jeden krok Undo, bez wysyłki
+    /// różnicy modułów. Różnica wobec zupełnie innego patcha to setki komend strukturalnych i
+    /// zamrażała Norda (#192) — cały slot do Norda wysyła wołający (`DeviceConnection.sendWholeSlot`),
+    /// cofnięcie i ponowienie idą `onSlotRestore`.
     public func replaceSlotWholeFromFile(slot: Int, patch: G2Patch, fileData: Data?, actionName: String) {
         guard slots.indices.contains(slot) else { return }
         let before = slotContents(slot)
         var incoming = patch
         incoming.ensureRuntimeVariations()
+        clearMutations(slot: slot)
         slots[slot] = incoming
+        slotsAwaitingDevice.insert(slot)
         slots[slot].syncParametersToActiveVariation()
         slotFileData[slot] = fileData
         registerSlotRestore(before, slot: slot, actionName: actionName)
     }
 
+
+    /// A song's settings have just gone to the G2. A window that mirrors the device shows them,
+    /// also when it took the device's older content while they were on their way (#209).
+    func followSentPerformance(_ settings: G2PerformanceSettings, name: String) {
+        guard mirrorsDevice else { return }
+        if performance != settings { performance = settings }
+        hasPerformanceSettings = true
+        if performanceName != name { performanceName = name }
+    }
 
     /// Ustawienia performance'u z wtyczki DAW (piosenka przywraca zegar, zakresy klawiszy, Hold…)
     /// w jednym kroku Undo. Od tej chwili edytor ma ustawienia, które zapisze do `.prf2`.
@@ -3356,6 +4003,22 @@ public final class PatchState {
         structureChanged(slot: slot)
     }
 
+    /// Dlaczego moduł nie wejdzie do obszaru.
+    public enum ModuleRefusal: Equatable {
+        /// Fx-In działa tylko w obszarze FX.
+        case onlyInFX
+        /// Razem byłoby w obszarze więcej niż `G2Patch.maxModulesPerArea` modułów.
+        case areaFull
+    }
+
+    /// `nil` = moduły tych typów można dodać do obszaru w slocie z focusem (Fx-In w grupie
+    /// jest pomijany, samo Fx-In w Voice to odmowa).
+    public func refusal(ofModules typeIDs: [Int], in area: PatchArea) -> ModuleRefusal? {
+        let allowed = typeIDs.filter { G2Patch.allows(typeID: $0, in: area) }
+        if allowed.isEmpty, !typeIDs.isEmpty { return .onlyInFX }
+        return patch.freeModuleIDs(allowed.count, in: area) == nil ? .areaFull : nil
+    }
+
     /// Dodaje nowy moduł do patcha z domyślnymi parametrami i zwraca jego numer.
     /// Gdy column/row == nil → auto-pozycja (kolumna 0, za ostatnim modułem).
     ///
@@ -3363,20 +4026,16 @@ public final class PatchState {
     /// w pliku i komendy do urządzenia wskazują moduł numerem, a etykietę użytkownik może
     /// zmienić na dowolną, także powtarzającą się. Kto po dodaniu musi coś z modułem zrobić
     /// (połączyć, ustawić), bierze numer stąd, zamiast szukać „nowego" modułu w patchu.
-    /// `nil`, gdy typ modułu jest nieznany albo slot nie istnieje — wtedy nic nie dodano.
+    /// `nil`, gdy typ modułu jest nieznany, slot nie istnieje albo obszar go nie przyjmie
+    /// (`refusal(ofModules:in:)`) — wtedy nic nie dodano.
     @discardableResult
     public func addModule(typeID: Int, area: PatchArea, column: Int? = nil, row: Int? = nil) -> Int? {
         guard let def = ModuleDatabase.module(id: typeID) else { return nil }
         let slot = selectedSlot
-        guard slots.indices.contains(slot) else { return nil }
+        guard slots.indices.contains(slot), G2Patch.allows(typeID: typeID, in: area),
+              let newID = slots[slot].freeModuleIDs(1, in: area)?.first
+        else { return nil }
         let snapshot = slots[slot]
-
-        // Unikalny ID — najmniejsza wolna liczba całkowita ≥ 1
-        let usedIDs = Set((slots[slot].voiceModules + slots[slot].fxModules).map(\.id))
-        var newID = 1
-        while usedIDs.contains(newID) {
-            newID += 1
-        }
 
         // Pozycja: jawna (drag & drop) lub auto (kolumna 0, za ostatnim modułem)
         let mods = slots[slot].modules(in: area)
@@ -3422,30 +4081,29 @@ public final class PatchState {
     /// Z `column`/`row` (⌘V jak u Clavii: klik w kanwę) lewy górny róg wklejonej grupy ląduje
     /// tam, a kolumna rozsuwa się jak przy upuszczeniu; bez nich moduły wracają na swoje
     /// pozycje ze schowka.
+    /// Fx-In wklejany do Voice jest pomijany. Gdy reszta nie mieści się w obszarze, nie wchodzi
+    /// żaden moduł, jak w oryginalnym edytorze.
     /// Zwraca zestaw nowo dodanych ID modułów (żeby canvas mógł je zaznaczyć).
     @discardableResult
     public func pasteModules(_ content: G2ClipboardContent, area: PatchArea,
-                             column: Int? = nil, row: Int? = nil) -> Set<Int>
+                             column: Int? = nil, row: Int? = nil,
+                             actionName: String = "Paste Modules") -> Set<Int>
     {
         let slot = selectedSlot
         guard slots.indices.contains(slot) else { return [] }
+        let incoming = content.modules.filter { G2Patch.allows(typeID: $0.typeID, in: area) }
+        guard !incoming.isEmpty, let newIDs = slots[slot].freeModuleIDs(incoming.count, in: area) else { return [] }
         let snapshot = slots[slot]
-        var usedIDs = Set((slots[slot].voiceModules + slots[slot].fxModules).map(\.id))
 
         // Remapuj originalID → newID
         var idMap: [Int: Int] = [:]
-        for clip in content.modules {
-            var newID = 1
-            while usedIDs.contains(newID) {
-                newID += 1
-            }
+        for (clip, newID) in zip(incoming, newIDs) {
             idMap[clip.originalID] = newID
-            usedIDs.insert(newID)
         }
 
         // Dodaj moduły z nowymi ID
         var pasted: [G2Module] = []
-        for clip in content.modules {
+        for clip in incoming {
             guard let newID = idMap[clip.originalID],
                   let def = ModuleDatabase.module(id: clip.typeID) else { continue }
             var mod = G2Module(id: newID, typeID: clip.typeID, area: area)
@@ -3494,10 +4152,32 @@ public final class PatchState {
         undoManager.registerUndo(withTarget: self) { [snapshot] target in
             target.restorePatch(snapshot, slot: slot)
         }
-        undoManager.setActionName("Paste Modules")
+        undoManager.setActionName(actionName)
         structureChanged(slot: slot)
 
         return Set(idMap.values)
+    }
+
+    /// Kopia modułów razem z kablami między nimi, jako jeden krok Undo; schowek zostaje nietknięty.
+    /// `offset` = przesunięcie kopii względem oryginałów (⌥ + przeciąganie). Bez niego (⌘D)
+    /// kopia staje tuż pod oryginałami, a to, co tam stoi, zjeżdża niżej.
+    /// Zwraca numery kopii — zostają zaznaczone.
+    @discardableResult
+    public func duplicateModules(_ ids: Set<Int>, area: PatchArea,
+                                 offset: (columns: Int, rows: Int)? = nil) -> Set<Int>
+    {
+        guard slots.indices.contains(selectedSlot) else { return [] }
+        let patch = slots[selectedSlot]
+        let originals = patch.modules(in: area).filter { ids.contains($0.id) }
+        guard let left = originals.map(\.column).min(), let top = originals.map(\.row).min(),
+              let bottom = originals.map({ $0.row + (ModuleDatabase.module(id: $0.typeID)?.height ?? 2) }).max(),
+              let content = G2ClipboardContent.make(modules: originals, cables: patch.cables(in: area), ids: ids,
+                                                    labels: patch.moduleLabels(in: area))
+        else { return [] }
+        return pasteModules(content, area: area,
+                            column: left + (offset?.columns ?? 0),
+                            row: offset.map { top + $0.rows } ?? bottom,
+                            actionName: originals.count == 1 ? "Duplicate Module" : "Duplicate Modules")
     }
 
     /// Wstawia cały patch z pliku (Building Block) do slotu z focusem jako jeden krok Undo,
@@ -3593,10 +4273,73 @@ public final class PatchState {
     /// Focus przenosimy na ten slot, czego oryginał nie robi: tam nowy patch dostaje własne
     /// okno i sam staje przed oczami. W jednym oknie nie ma innego sposobu, żeby pokazać, co
     /// wybór z menu zrobił.
+    /// Patch z innego Norda, razem z niezapisanymi zmianami. Pliku tu nie ma, więc slot jest
+    /// od razu „niezapisany" i edytor zapyta o niego przy zamykaniu. Wysyłka należy do wywołującego.
+    /// `fileData` — bajty pliku źródła: niosą do Norda także to, czego `G2Patch` nie modeluje.
+    public func receivePatch(_ patch: G2Patch, fileData: Data?, intoSlot slot: Int) {
+        guard slots.indices.contains(slot) else { return }
+        let before = slotContents(slot)
+        clearMutations(slot: slot)
+        slots[slot] = patch
+        slotsAwaitingDevice.insert(slot)
+        comparedVariations[slot] = nil
+        slotFileURLs[slot] = nil
+        slotFileData[slot] = fileData
+        savedSlots[slot] = emptyPatch()
+        if hasPerformanceSettings, performance.slots.indices.contains(slot) {
+            performance.slots[slot].name = patch.name
+        }
+        if !isLoaded { fileName = patch.name }
+        mirrorsDevice = false
+        selectedSlot = slot
+        errorMessage = nil
+        endParameterGesture()
+        focusFirstAssignedParameterPage()
+        registerSlotRestore(before, slot: slot, actionName: "Patch from Another G2")
+    }
+
+    /// Cały performance z innego Norda: cztery sloty, nazwa i ustawienia (zakresy klawiszy,
+    /// grające sloty, zegar, gałki globalne). Jak `receivePatch`: bez pliku, więc „niezapisany",
+    /// a ⌘Z oddaje całą poprzednią zawartość.
+    public func receivePerformance(from source: PatchState) {
+        guard source.hasPerformanceSettings, source.slots.count == Self.slotTotal else { return }
+        let before = documentContents()
+        endParameterGesture()
+        clearMutations()
+        comparedVariations = [:]
+        resetPerformanceSettings()
+        slots = source.slots
+        slotsAwaitingDevice.formUnion(slots.indices)
+        performance = source.performance
+        hasPerformanceSettings = true
+        performanceName = source.performanceName
+        fileName = performanceName.isEmpty ? Self.emptyPerformanceName : performanceName
+        forgetFiles()
+        slotFileData = source.slotFileData
+        // Performance odczytany z Norda nie ma pliku. Składamy go, bo dopiero z nim cały
+        // performance jedzie jedną komendą, razem z Hold i zakresami klawiszy (#192).
+        performanceFileData = source.performanceFileData
+            ?? (try? PatchParser.saveAll(originalData: PatchParser.emptyPerformanceFile,
+                                         patches: slots, performance: performance))
+        savedSlots = Array(repeating: emptyPatch(), count: Self.slotTotal)
+        mirrorsDevice = false
+        selectedSlot = source.selectedSlot
+        errorMessage = nil
+        focusFirstAssignedParameterPage()
+        registerDocumentRestore(before, actionName: "Performance from Another G2")
+    }
+
+    /// Bajty pliku, z którego pochodzi slot — do wysłania razem z patchem na innego Norda.
+    public func fileData(ofSlot slot: Int) -> Data? {
+        slotFileData.indices.contains(slot) ? slotFileData[slot] : nil
+    }
+
     public func newPatch(inSlot slot: Int) {
         guard slots.indices.contains(slot) else { return }
         let before = slotContents(slot)
+        clearMutations(slot: slot)
         slots[slot] = emptyPatch()
+        slotsAwaitingDevice.insert(slot)
         slotFileURLs[slot] = nil
         slotFileData[slot] = nil
         markSlotSaved(slot)
@@ -3624,7 +4367,9 @@ public final class PatchState {
     /// Krok undo (prośba użytkownika 2026-11-25): ⌘Z przywraca całą poprzednią zawartość.
     public func newPerformance() {
         let before = documentContents()
+        clearMutations()
         slots = Array(repeating: emptyPatch(), count: Self.slotTotal)
+        slotsAwaitingDevice.formUnion(slots.indices)
         selectedSlot = 0
         fileName = Self.emptyPerformanceName
         mirrorsDevice = false
@@ -3737,7 +4482,7 @@ public final class PatchState {
     }
 
     /// The slots that played, followed the keyboard and had the focus on the G2 — remembered
-    /// with a slot load, so that ⌘Z can switch off a slot the load had switched on.
+    /// with a slot load, so that ⌘Z can give back what the load had changed.
     public struct SlotPlayState: Equatable, Sendable {
         public let playing: [Bool]
         public let keyboard: [Bool]
@@ -3759,7 +4504,8 @@ public final class PatchState {
 
     /// Cofnięta albo ponowiona podmiana slotu — Nord ma dostać z powrotem cały slot, bo różnica
     /// może obejmować wszystko naraz. Most do urządzenia podłącza `RootView`.
-    /// `giveBack` — the undone load had switched this slot on: what played before comes back.
+    /// `giveBack` — the undone load had changed the playing slots or the keyboard: those
+    /// from before come back.
     public var onSlotRestore: ((_ slot: Int, _ giveBack: SlotPlayState?) -> Void)?
 
     private func slotContents(_ slot: Int) -> SlotContents {
@@ -3794,18 +4540,24 @@ public final class PatchState {
 
     private func restoreSlot(_ contents: SlotContents, slot: Int) {
         endParameterGesture()
-        clearMutations()
+        clearMutations(slot: slot)
         slots[slot] = contents.patch
+        slotsAwaitingDevice.insert(slot)
         slotFileURLs[slot] = contents.fileURL
         slotFileData[slot] = contents.fileData
         savedSlots[slot] = contents.saved
         if let name = contents.performanceSlotName, performance.slots.indices.contains(slot) {
             performance.slots[slot].name = name
         }
-        // A slot that was silent before the load goes silent again, with the focus back where
-        // it was — a focus left on it would switch it on once more.
-        let giveBack = contents.playState.flatMap { before in
-            before.playing.indices.contains(slot) && !before.playing[slot] ? before : nil
+        // What a load had switched on or given the keyboard to goes back, with the focus where
+        // it was — a focus left on a silent slot would switch it on once more.
+        let giveBack = contents.playState.flatMap { before -> SlotPlayState? in
+            guard before.playing.indices.contains(slot) else { return nil }
+            let loaded = DeviceConnection.slotSelectionAfterPatchUpload(
+                playing: before.playing, keyboard: before.keyboard, target: slot, emptySlots: [],
+                loadedKeyboard: .stored
+            )
+            return loaded != (before.playing, before.keyboard) ? before : nil
         }
         selectedSlot = giveBack?.focus ?? slot
         onSlotRestore?(slot, giveBack)
@@ -3825,11 +4577,17 @@ public final class PatchState {
         var performanceName: String
         var fileName: String
         var selectedSlot: Int
+        /// Tryb Norda z tamtej chwili. Z samej zawartości go nie widać: Nord podaje
+        /// ustawienia performance'u także w trybie Patch.
+        var devicePerformanceMode: Bool?
     }
 
-    /// Cofnięta albo ponowiona podmiana całej zawartości — Nord ma dostać cztery sloty
-    /// i ustawienia performance'u. Most do urządzenia podłącza `RootView`.
-    public var onDocumentRestore: (() -> Void)?
+    /// Cofnięta albo ponowiona podmiana całej zawartości — Nord ma dostać cztery sloty,
+    /// ustawienia performance'u i tryb (`nil` = nieznany). Most do urządzenia podłącza `RootView`.
+    public var onDocumentRestore: ((_ performanceMode: Bool?) -> Void)?
+
+    /// Tryb Norda teraz; `nil` bez Norda. Podłącza `RootView`.
+    public var devicePerformanceMode: (() -> Bool?)?
 
     private func documentContents() -> DocumentContents {
         DocumentContents(
@@ -3837,7 +4595,8 @@ public final class PatchState {
             performanceFileURL: performanceFileURL, performanceFileData: performanceFileData,
             savedPerformance: savedPerformance, performance: performance,
             hasPerformanceSettings: hasPerformanceSettings, performanceName: performanceName,
-            fileName: fileName, selectedSlot: selectedSlot
+            fileName: fileName, selectedSlot: selectedSlot,
+            devicePerformanceMode: devicePerformanceMode?()
         )
     }
 
@@ -3855,6 +4614,7 @@ public final class PatchState {
         comparedVariations = [:]
         errorMessage = nil
         slots = contents.slots
+        slotsAwaitingDevice.formUnion(slots.indices)
         slotFileURLs = contents.slotFileURLs
         slotFileData = contents.slotFileData
         savedSlots = contents.savedSlots
@@ -3866,7 +4626,7 @@ public final class PatchState {
         performanceFileData = contents.performanceFileData
         performanceFileURL = contents.performanceFileURL
         selectedSlot = contents.selectedSlot
-        onDocumentRestore?()
+        onDocumentRestore?(contents.devicePerformanceMode)
     }
 
     // MARK: - Wczytanie z Norda na prośbę użytkownika
@@ -3988,15 +4748,17 @@ public final class PatchState {
     public func applyDeviceParameter(slot: Int, area: PatchArea, moduleID: Int,
                                      paramIndex: Int, value: Int, variation: Int)
     {
-        guard slots.indices.contains(slot) else { return }
+        guard slots.indices.contains(slot), !slotsAwaitingDevice.contains(slot) else { return }
         if !_suppressingAllTouches {
             setTouch(DeviceParameterTouch(slot: slot, area: area, moduleID: moduleID,
                                           paramIndex: paramIndex,
                                           serial: touchSerial(slot: slot) + 1))
         }
-        followingDevice(slot: slot) {
-            slots[slot].setParameter(moduleID: moduleID, paramIndex: paramIndex,
-                                     value: value, in: area, variation: variation)
+        turningKnob(of: [moduleID], slot: slot, area: area) {
+            followingDevice(slot: slot) {
+                slots[slot].setParameter(moduleID: moduleID, paramIndex: paramIndex,
+                                         value: value, in: area, variation: variation)
+            }
         }
         storeInFocusedBox(slot: slot, variation: variation) {
             $0[G2Individual.Key(area: area, moduleID: moduleID, paramIndex: paramIndex)]
@@ -4011,8 +4773,10 @@ public final class PatchState {
         else { return }
         let clamped = max(0, min(127, value))
         for other in 0 ..< G2Patch.initVariation where other != variation {
-            slots[slot].setParameter(moduleID: moduleID, paramIndex: paramIndex,
-                                     value: clamped, in: area, variation: other)
+            turningKnob(of: [moduleID], slot: slot, area: area) {
+                slots[slot].setParameter(moduleID: moduleID, paramIndex: paramIndex,
+                                         value: clamped, in: area, variation: other)
+            }
             onLiveParameterChange?(slot, area, moduleID, paramIndex, clamped, other)
         }
     }
@@ -4027,7 +4791,7 @@ public final class PatchState {
     public func applyDeviceSetting(slot: Int, moduleID: Int, paramIndex: Int,
                                    value: Int, variation: Int)
     {
-        guard slots.indices.contains(slot),
+        guard slots.indices.contains(slot), !slotsAwaitingDevice.contains(slot),
               slots[slot].variationSettings.indices.contains(variation) else { return }
         let clamped = max(0, min(127, value))
         let key = G2Individual.Key.setting(module: moduleID, param: paramIndex)
@@ -4035,7 +4799,7 @@ public final class PatchState {
             storeInFocusedBox(slot: slot, variation: variation) { $0[key] = Double(clamped) }
             followingDevice(slot: slot) {
                 if paramIndex < G2Morph.count {
-                    slots[slot].setMorphDial(paramIndex, in: variation, value: clamped)
+                    turningKnob { slots[slot].setMorphDial(paramIndex, in: variation, value: clamped) }
                 } else if paramIndex < G2Morph.count * 2 {
                     slots[slot].setMorphMode(paramIndex - G2Morph.count, in: variation, value: clamped)
                 }
@@ -4047,7 +4811,7 @@ public final class PatchState {
         }) else { return }
         storeInFocusedBox(slot: slot, variation: variation) { $0[key] = Double(clamped) }
         followingDevice(slot: slot) {
-            slots[slot].variationSettings[variation][keyPath: setting.keyPath] = clamped
+            turningKnob { slots[slot].variationSettings[variation][keyPath: setting.keyPath] = clamped }
         }
     }
 
@@ -4066,7 +4830,9 @@ public final class PatchState {
         var before = slotContents(slot)
         if let remembered = playStateBeforeBankLoad { before.playState = remembered }
         let changed = patch != slots[slot]
+        clearMutations(slot: slot, ifReplacing: slots[slot], with: patch)
         slots[slot] = patch
+        slotsAwaitingDevice.remove(slot)
         slotFileURLs[slot] = nil
         slotFileData[slot] = nil
         markSlotSaved(slot)
@@ -4086,12 +4852,18 @@ public final class PatchState {
     /// Na ekranie ląduje wtedy zawartość Norda, a nie plik: żadnego pliku do zapisania.
     /// Trzymanie starych plików znaczyłoby, że Save wpisuje do pliku użytkownika patche,
     /// które przyszły z urządzenia.
+    ///
+    /// `force` — zmiana trybu z edytora (przycisk Perf): użytkownik sam prosi o zawartość
+    /// Norda, więc wchodzi zawsze i można ją cofnąć.
     public func replaceSlotsFromDevice(patches: [G2Patch], performanceName: String = "",
-                                       performance: G2PerformanceSettings? = nil)
+                                       performance: G2PerformanceSettings? = nil, force: Bool = false)
     {
-        guard mirrorsDevice, !patches.isEmpty else { return }
+        guard force || mirrorsDevice, !patches.isEmpty else { return }
         let before = documentContents()
         let changed = fourSlots(patches) != slots
+        for (slot, patch) in fourSlots(patches).enumerated() where slots.indices.contains(slot) {
+            clearMutations(slot: slot, ifReplacing: slots[slot], with: patch)
+        }
         slots = fourSlots(patches)
         fileName = "Nord G2"
         withoutParameterPageEcho {
@@ -4101,18 +4873,20 @@ public final class PatchState {
         }
         self.performanceName = performanceName
         forgetFiles()
-        settleDeviceReplacement(changed: changed) {
+        mirrorsDevice = true
+        settleDeviceReplacement(changed: changed, requested: force) {
             registerDocumentRestore(before, actionName: "Load from G2")
         }
     }
 
     /// Wariacja przełączona na froncie Norda — gałki mają pokazać wartości tej wariacji.
     public func applyDeviceVariation(slot: Int, variation: Int) {
-        guard slots.indices.contains(slot), slots[slot].activeVariation != variation else { return }
+        guard slots.indices.contains(slot), !slotsAwaitingDevice.contains(slot),
+              slots[slot].activeVariation != variation else { return }
         followingDevice(slot: slot) { slots[slot].setActiveVariation(variation) }
     }
 
-    /// File ▸ Open Patch, Open Recent, biblioteka plików i most Claude'a. `.pch2` wchodzi do
+    /// File ▸ Open Patch, Open Recent, biblioteka plików i polecenia z zewnątrz. `.pch2` wchodzi do
     /// slotu z focusem — jak u Clavii przy Nordzie w trybie Patch
     /// (`CreateDownloadPatchFromFile(slot z focusem)`), a sloty są u nas zawsze. `.prf2`
     /// zastępuje wszystkie cztery sloty.
@@ -4138,10 +4912,13 @@ public final class PatchState {
     private func loadAsOnlyPatch(url: URL) {
         let before = documentContents()
         guard readPatch(url: url, intoSlot: 0) else { return }
+        // B–D are emptied below, their Mutators with them.
+        clearMutations()
         let patch = slots[0]
         let data = slotFileData[0]
         resetPerformanceSettings()
         slots = fourSlots([patch])
+        slotsAwaitingDevice.formUnion(slots.indices)
         forgetFiles()
         slotFileURLs[0] = url
         slotFileData[0] = data
@@ -4183,9 +4960,11 @@ public final class PatchState {
                 patch.upgradeLegacyModules()
                 patch.fillMissingParameters()
                 patch.recomputeUprates()
+                patch.removeOverlaps()
                 variationLockMemory.restore(into: &patch, key: VariationLockMemory.key(for: url, slot: index))
                 return patch
             })
+            slotsAwaitingDevice.formUnion(slots.indices)
             selectedSlot = 0
             comparedVariations = [:]
             fileName = url.lastPathComponent
@@ -4267,7 +5046,7 @@ public final class PatchState {
             errorMessage = "Open To takes a single patch (.pch2).\nSelected: \(url.lastPathComponent)"
             return false
         }
-        clearMutations()
+        clearMutations(slot: slot)
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -4279,6 +5058,8 @@ public final class PatchState {
             // Pliki z bety 0.1 mają uprate 0 tam, gdzie oryginał ma 1 (bug-history #141).
             // Poprawiamy po cichu, zanim slot zostanie oznaczony jako zapisany.
             patch.recomputeUprates()
+            // Plik z zachodzącymi modułami (np. zbudowany poza edytorem) rozsuwamy po cichu.
+            patch.removeOverlaps()
             variationLockMemory.restore(into: &patch, key: VariationLockMemory.key(for: url))
             // `.pch2` nie niesie nazwy patcha — u oryginału slot nazywa się jak plik. To samo
             // robi już wysyłka do Norda (`performUpload`), a w `.prf2` nazwę trzyma sekcja 0x11.
@@ -4287,6 +5068,7 @@ public final class PatchState {
                 patch.name = PluginBrowser.nameFromFile(url)
             }
             slots[slot] = patch
+            slotsAwaitingDevice.insert(slot)
             comparedVariations[slot] = nil
             slotFileData[slot] = data
             slotFileURLs[slot] = url
@@ -4414,13 +5196,17 @@ public final class PatchState {
         registerSlotRestore(before, slot: target, actionName: "Init Patch \(slot)")
     }
 
-    /// Nazwa proponowana w oknie zapisu slotu.
+    /// Nazwa proponowana w oknie zapisu slotu: pełna nazwa jego pliku, bo nazwa patcha jest
+    /// skrócona do 16 znaków. Nazwa patcha zmieniona od otwarcia albo zapisu ma pierwszeństwo.
     public var suggestedFileName: String {
         suggestedFileName(slot: selectedSlot)
     }
 
     public func suggestedFileName(slot: Int) -> String {
         let name = slots.indices.contains(slot) ? slots[slot].name : ""
+        if canSave(slot: slot), let url = slotFileURLs[slot], name == savedSlots[slot].name {
+            return url.deletingPathExtension().lastPathComponent
+        }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? Self.emptyPatchName : trimmed
     }

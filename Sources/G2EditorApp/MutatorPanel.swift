@@ -290,10 +290,11 @@ struct MutatorPanel: View {
 
     private var quickLocks: some View {
         VStack(spacing: 3) {
-            Text("Quick Locks during One Parent operations")
+            Text(quickLocksSummary)
                 .font(.system(size: MutatorMetrics.labelFont, weight: .regular))
                 .fontWidth(.condensed)
                 .foregroundStyle(UIColor.panelText)
+                .fixedSize()
             HStack(spacing: Self.gap) {
                 ForEach(G2MutatorCategory.displayOrder, id: \.self) { category in
                     VStack(spacing: 2) {
@@ -306,6 +307,19 @@ struct MutatorPanel: View {
         .frame(width: Self.gridWidth)
     }
 
+    /// Podpis mówi wprost, co teraz zablokowane — z samego niebieskiego przycisku nie było
+    /// wiadomo, czy znaczy „zablokowane”, czy „wolno” (uwaga Kuby 2026-12-31).
+    private var quickLocksSummary: String {
+        let locks = state.mutatorLocks
+        let names = { (match: (G2MutatorCategory) -> Bool) in
+            G2MutatorCategory.displayOrder.filter(match).map(\.title).joined(separator: ", ")
+        }
+        if locks.solo != 0 { return "Solo: Mutate and Randomize change only \(names(locks.isSolo))" }
+        let locked = names(locks.isLocked)
+        return locked.isEmpty ? "Quick Locks: nothing is locked for Mutate and Randomize"
+            : "Locked for Mutate and Randomize: \(locked)"
+    }
+
     private func lockButton(_ category: G2MutatorCategory) -> some View {
         let lit = state.mutatorLocks.isLocked(category)
         return moduleButton(
@@ -315,7 +329,7 @@ struct MutatorPanel: View {
         ) {
             state.mutatorLocks.toggleLock(category)
         }
-        .help("Lit = \(category.help) — left unchanged by Mutate and Randomize")
+        .help("Blue = locked: Mutate and Randomize do not change it, nor does Amount with the Random or Mutate target. \(category.help)")
     }
 
     private func soloButton(_ category: G2MutatorCategory) -> some View {
@@ -323,42 +337,34 @@ struct MutatorPanel: View {
         return moduleButton("Solo", width: 30, active: on) {
             state.mutatorLocks.toggleSolo(category)
         }
-        .help("Evolve only \(category.title) — everything else is left alone")
+        .help("Blue = change only \(category.title), everything else is locked. Several Solos add up")
     }
 
     // MARK: - Kratka
 
     private func box(_ ref: G2MutatorBox) -> some View {
-        MutatorBoxView(
-            points: chromosome(of: ref),
-            palette: palette(of: ref),
-            focused: state.mutatorLit(ref),
-            compare: state.mutatorCompare == ref,
-            variationCompared: ref.kind == .variations
-                && state.comparedVariation(slot: state.selectedSlot) == ref.index,
-            size: Self.box
-        )
-        .onTapGesture(count: 2) { state.mutatorMutate(from: ref) }
-        .onTapGesture {
-            if NSEvent.modifierFlags.contains(.command) {
-                state.mutatorSetCompare(ref)
-            } else if NSEvent.modifierFlags.contains(.shift), ref.kind == .variations {
-                // Jak Shift-klik w belce: różnice z grającym brzmieniem na kanwie.
-                state.toggleCompare(with: ref.index, slot: state.selectedSlot)
-            } else {
-                state.mutatorSetFocus(ref)
+        MutatorSoundBox(state: state, ref: ref, size: Self.box)
+            .onTapGesture(count: 2) { state.mutatorMutate(from: ref) }
+            .onTapGesture {
+                if NSEvent.modifierFlags.contains(.command) {
+                    state.mutatorSetCompare(ref)
+                } else if NSEvent.modifierFlags.contains(.shift), ref.kind == .variations {
+                    // Jak Shift-klik w belce: różnice z grającym brzmieniem na kanwie.
+                    state.toggleCompare(with: ref.index, slot: state.selectedSlot)
+                } else {
+                    state.mutatorSetFocus(ref)
+                }
             }
-        }
-        .onDrag {
-            dragSource = ref
-            MutatorTreeView.dragging = nil
-            return NSItemProvider(object: "\(ref.kind.rawValue):\(ref.index)" as NSString)
-        }
-        .onDrop(of: [.text], isTargeted: nil) { providers in
-            drop(providers, on: ref)
-        }
-        .contextMenu { boxMenu(ref) }
-        .help(helpText(for: ref))
+            .onDrag {
+                dragSource = ref
+                MutatorTreeView.dragging = nil
+                return NSItemProvider(object: "\(ref.kind.rawValue):\(ref.index)" as NSString)
+            }
+            .onDrop(of: [.text], isTargeted: nil) { providers in
+                drop(providers, on: ref)
+            }
+            .contextMenu { boxMenu(ref) }
+            .help(helpText(for: ref))
     }
 
     @ViewBuilder
@@ -371,11 +377,12 @@ struct MutatorPanel: View {
             Button("Copy to Mother") { state.mutatorCopyToParent(ref, mother: true) }
             Button("Copy to Father") { state.mutatorCopyToParent(ref, mother: false) }
             Button("Save to Temporary Storage") { state.mutatorStore(ref) }
+                .disabled(state.mutatorFreeStorage == nil)
         }
         Divider()
-        // Brzmienie „pomiędzy” spod fadera wariacji — tylko gdy fader właśnie gra.
-        Button("Store Fader Sound Here") { state.mutatorStoreFaderSound(in: ref) }
-            .disabled(state.activeVariationFader(slot: state.selectedSlot) == nil)
+        // To, co słychać: spod fadera Amount, spod fadera wariacji albo z innej kratki.
+        Button("Save Sound Here") { state.mutatorStoreHeardSound(in: ref) }
+            .disabled(!state.mutatorCanStoreHeardSound(in: ref))
     }
 
     private func helpText(for ref: G2MutatorBox) -> String {
@@ -416,22 +423,6 @@ struct MutatorPanel: View {
         return true
     }
 
-    private func chromosome(of ref: G2MutatorBox) -> [G2Mutator.ChromosomePoint] {
-        let genome = state.mutatorGenome
-        if ref.kind == .variations {
-            guard ref.index < 8 else { return [] }
-            return G2Mutator.chromosome(of: state.patch, variation: ref.index, genome: genome)
-        }
-        guard let individual = state.mutatorIndividual(at: ref) else { return [] }
-        return G2Mutator.chromosome(of: individual, genome: genome)
-    }
-
-    /// All banks share the module display palette. Position and headings identify each
-    /// tile group, while a separate fill identifies keyboard focus.
-    private func palette(of _: G2MutatorBox) -> MutatorColor.Palette {
-        .module
-    }
-
     // MARK: - Klawiatura
 
     /// Skróty z rozdziału „Patch Mutator Shortcuts Overview" instrukcji.
@@ -468,8 +459,14 @@ struct MutatorPanel: View {
             state.mutatorSetFocus(box == 0 ? .mother : box == 7 ? .father : .child(box - 1))
             return
         }
+        // Pod faderem Amount kratka z focusem to tylko cel — klawisze biorą to, co słychać.
+        let playing = state.mutatorAmountPlaying
         let focus = state.mutatorFocus
         switch command {
+        case ShortcutCommand.mutatorToMother where playing: state.mutatorStoreHeardSound(in: .mother)
+        case ShortcutCommand.mutatorToFather where playing: state.mutatorStoreHeardSound(in: .father)
+        case ShortcutCommand.mutatorMutateFocused where playing: state.mutatorMutateHeardSound()
+        case ShortcutCommand.mutatorStore where playing: state.mutatorAxisStore()
         case ShortcutCommand.mutatorToMother: if let focus { state.mutatorCopyToParent(focus, mother: true) }
         case ShortcutCommand.mutatorToFather: if let focus { state.mutatorCopyToParent(focus, mother: false) }
         case ShortcutCommand.mutatorMutateFocused: state.mutatorMutate(from: focus)
@@ -557,6 +554,43 @@ enum MutatorColor {
 
 // MARK: - Kratka z chromosomem
 
+/// A box of the window with the sound of `ref`. A view of its own, so that a step of the
+/// Amount fader redraws the lit box and not the whole window.
+private struct MutatorSoundBox: RestingPatchView {
+    let state: PatchState
+    let ref: G2MutatorBox
+    let size: CGFloat
+
+    var content: some View {
+        // All banks share the module display palette. Position and headings identify each
+        // tile group, while a separate fill identifies keyboard focus.
+        MutatorBoxView(
+            points: chromosome,
+            palette: .module,
+            focused: state.mutatorLit(ref),
+            compare: state.mutatorCompare == ref,
+            variationCompared: ref.kind == .variations
+                && state.comparedVariation(slot: state.selectedSlot) == ref.index,
+            unsaved: state.mutatorDrawsAmount(ref),
+            size: size
+        )
+    }
+
+    private var chromosome: [G2Mutator.ChromosomePoint] {
+        let genome = state.mutatorGenome
+        if ref.kind == .variations {
+            guard ref.index < 8 else { return [] }
+            if !state.mutatorDrawsAmount(ref) {
+                return G2Mutator.chromosome(of: state.patch, variation: ref.index, genome: genome)
+            }
+        }
+        // Rysunek tego, co zabrzmi — inaczej kratka magazynu i ta sama wariacja po „v"
+        // rysowały się różnie, choć grały tak samo (moduły wyłączone z mutacji).
+        guard let individual = state.mutatorSoundingIndividual(at: ref) else { return [] }
+        return G2Mutator.chromosome(of: individual, genome: genome)
+    }
+}
+
 /// Jedna kratka. Krzywa jest skalowana tak, żeby zmieściła się w 90% kratki i była
 /// wyśrodkowana — `DrawChromosome` liczy to samo z prostokąta ramki.
 struct MutatorBoxView: View {
@@ -569,6 +603,8 @@ struct MutatorBoxView: View {
     /// Wariacja porównywana Shift-klikiem (różnice na kanwie) — turkusowa ramka, kolor
     /// porównania z belki.
     var variationCompared = false
+    /// Draws the sound of the Amount fader, which no box holds yet: dashed frame.
+    var unsaved = false
     let size: CGFloat
 
     /// Poniżej tej wielkości kratka rysuje chromosom cieńszą kreską.
@@ -584,6 +620,10 @@ struct MutatorBoxView: View {
                 if variationCompared {
                     RoundedRectangle(cornerRadius: MutatorMetrics.tileCornerRadius)
                         .strokeBorder(UIColor.variationCompare, lineWidth: 2.5)
+                }
+                if unsaved {
+                    RoundedRectangle(cornerRadius: MutatorMetrics.tileCornerRadius)
+                        .strokeBorder(palette.line, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -725,7 +765,7 @@ private enum MutatorSettingsTab: String, CaseIterable {
         switch self {
         case .generate: ["Only audible", "Pool & Diversity", "Profile & Groups"]
         case .shape: ["Amount axis", "Family → Variations"]
-        case .protect: ["Anchors"]
+        case .protect: ["Anchors", "Repair sound"]
         case .session: ["Compare", "Tree", "Advanced"]
         }
     }
@@ -738,10 +778,11 @@ private struct MutatorSettingsPanel: View {
     let state: PatchState
     @Bindable var panels: PanelController
     @AppStorage("g2_mutator_settings_tab") private var tab = MutatorSettingsTab.generate
+    @AppStorage("g2_mutator_timbre_open") private var timbreOpen = false
 
     /// Sekcje, które już działają; reszta zostaje wyszarzonym nagłówkiem.
     private static let liveSections: Set<String> = [
-        "Only audible", "Pool & Diversity", "Profile & Groups", "Anchors", "Amount axis",
+        "Only audible", "Pool & Diversity", "Profile & Groups", "Anchors", "Repair sound", "Amount axis",
         "Family → Variations", "Compare", "Tree",
     ]
 
@@ -773,6 +814,8 @@ private struct MutatorSettingsPanel: View {
                     poolSection
                 } else if section == "Anchors" {
                     anchorsSection
+                } else if section == "Repair sound" {
+                    repairSection
                 } else if section == "Amount axis" {
                     axisSection
                 } else if section == "Family → Variations" {
@@ -882,14 +925,14 @@ extension MutatorSettingsPanel {
         return "Picks the 6 most different of \(settings.poolSize) candidates."
     }
 
-    /// „Profile & Groups": profile w dwóch rzędach po trzy i suwak „ile ruszać" na grupę.
+    /// „Profile & Groups": profile w dwóch rzędach i suwak „ile ruszać" na grupę.
     /// Profil świeci, gdy suwaki stoją dokładnie tak jak w nim.
     private var groupsSection: some View {
         let weights = panels.mutatorPanelSettings.groupWeights
         let profiles = G2MutatorProfile.allCases
         return VStack(alignment: .leading, spacing: 6) {
             sectionTitle("Profile & Groups")
-            ForEach([Array(profiles.prefix(3)), Array(profiles.dropFirst(3))], id: \.self) { row in
+            ForEach([Array(profiles.prefix(4)), Array(profiles.dropFirst(4))], id: \.self) { row in
                 buttonRow(row) { profile, width in
                     Button { panels.mutatorPanelSettings.groupWeights = profile.weights } label: {
                         Text(profile.rawValue).lineLimit(1).minimumScaleFactor(0.72)
@@ -901,31 +944,103 @@ extension MutatorSettingsPanel {
             }
             ForEach(G2MutatorGroup.allCases, id: \.self) { group in
                 HStack(spacing: 6) {
-                    Text(group.rawValue)
-                        .font(.system(size: MutatorMetrics.labelFont))
-                        .fontWidth(.condensed)
-                        .foregroundStyle(UIColor.panelText)
-                        .frame(width: 44, alignment: .leading)
-                    MutatorWeightSlider(value: weights[group]) {
+                    if group == .timbre { timbreArrow }
+                    settingsSlider(group.rawValue, value: weights[group], width: group == .timbre ? 34 : 44,
+                                   help: "How much Mutate and Randomize move \(group.rawValue.lowercased()) parameters")
+                    {
                         panels.mutatorPanelSettings.groupWeights[group] = $0
                     }
-                    .help("How much Mutate and Randomize move \(group.rawValue.lowercased()) parameters")
-                    MutatorPercentageDisplay(text: "\(Int((weights[group] * 100).rounded()))%", width: 40)
+                }
+                if group == .timbre, timbreOpen {
+                    ForEach(G2MutatorTimbrePart.allCases, id: \.self) { part in
+                        settingsSlider(part.rawValue, value: weights[part], width: 34,
+                                       help: "How much of the Timbre move goes to \(part.help)")
+                        {
+                            panels.mutatorPanelSettings.groupWeights[part] = $0
+                        }
+                        .padding(.leading, 10)
+                    }
+                    // A part is a share of Timbre: with Timbre at 0% it does nothing, so it must not look on.
+                    .saturation(weights[.timbre] > 0 ? 1 : 0)
+                    .opacity(weights[.timbre] > 0 ? 1 : 0.35)
+                    .allowsHitTesting(weights[.timbre] > 0)
                 }
             }
-            Text("Mutate and Randomize only. Quick Locks still win.")
-                .font(.system(size: MutatorMetrics.labelFont))
-                .fontWidth(.condensed)
-                .foregroundStyle(UIColor.panelText)
-                .fixedSize(horizontal: false, vertical: true)
+            anchorNote(weights.movesNothing
+                ? "All at 0%: Mutate and Randomize change nothing yet."
+                : "Mutate and Randomize only. Quick Locks still win.")
         }
     }
 
-    /// „Anchors": cztery poprawki dziecka po wylosowaniu — gałki, strój, głośność, tempo.
+    /// Podpis, suwak i procenty w jednym rzędzie panelu.
+    private func settingsSlider(_ title: String, value: Double, width: CGFloat, help: String,
+                                onEnded: @escaping () -> Void = {},
+                                onChange: @escaping (Double) -> Void) -> some View
+    {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: MutatorMetrics.labelFont))
+                .fontWidth(.condensed)
+                .foregroundStyle(UIColor.panelText)
+                .lineLimit(1)
+                .frame(width: width, alignment: .leading)
+            MutatorWeightSlider(value: value, onChange: onChange, onEnded: onEnded)
+                .help(help)
+            MutatorPercentageDisplay(text: "\(Int((value * 100).rounded()))%", width: 40)
+        }
+    }
+
+    /// Rozwija składowe Timbre. Świeci, gdy któraś jest ściągnięta — także po zwinięciu.
+    private var timbreArrow: some View {
+        Button { timbreOpen.toggle() } label: {
+            Image(systemName: timbreOpen ? "chevron.down" : "chevron.right")
+                .font(.system(size: 7, weight: .bold))
+                .foregroundStyle(panels.mutatorPanelSettings.groupWeights.hasTrimmedParts
+                    ? UIColor.buttonActive : UIColor.panelText)
+                .frame(width: 8, height: MutatorMetrics.lcdHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, -4)
+        .help(timbreOpen ? "Hide the parts of Timbre" : "Set Filter, Waves, Dirt and Mixer apart. Blue = some part is below 100%")
+        .accessibilityLabel("Parts of Timbre")
+    }
+
+    /// „Repair sound": suwaki na dźwięku, który gra; wynik zapisują te same przyciski co pod Amount.
+    private var repairSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle("Repair sound")
+            anchorNote("Changes the sound you hear right away.")
+            ForEach(G2SoundRepair.Kind.allCases, id: \.self) { kind in
+                VStack(alignment: .leading, spacing: 1) {
+                    settingsSlider(kind.rawValue, value: state.mutatorRepairAmount(kind), width: 48,
+                                   help: Self.repairHelp(kind),
+                                   onEnded: { state.mutatorRepairEndGesture() },
+                                   onChange: { state.mutatorRepairSetAmount(kind, $0) })
+                    anchorNote(Self.repairHelp(kind)).opacity(0.7)
+                }
+            }
+            buttonRow(["Save", "Save temporary"]) { title, width in axisButton(title, width: width, canLatch: false) }
+            anchorNote("Save overwrites the dashed box, Save temporary keeps it.")
+        }
+    }
+
+    private static func repairHelp(_ kind: G2SoundRepair.Kind) -> String {
+        switch kind {
+        case .denoise: "Turns down noise sources, strong FM and feedback."
+        case .soften: "Less distortion and resonance, darker filter."
+        case .tune: "Fixes clearly detuned oscillators, keeps light detune."
+        case .dry: "Less reverb and echo."
+        case .calm: "Less movement from LFOs and slow random changes."
+        }
+    }
+
+    /// „Anchors": pięć poprawek dziecka po wylosowaniu — gałki, strój, głośność, tempo, szum.
     private var anchorsSection: some View {
         let anchors = panels.mutatorPanelSettings.anchors
         return VStack(alignment: .leading, spacing: 6) {
             sectionTitle("Anchors")
+            anchorNote("Guards the next mutations, compared with Mother. The sound you hear does not change.")
             anchorRow("Knobs") {
                 anchorSwitch(anchors.knobAssigned, help: "Lit = parameters assigned to knobs stay as in Mother") {
                     panels.mutatorPanelSettings.anchors.knobAssigned.toggle()
@@ -950,7 +1065,9 @@ extension MutatorSettingsPanel {
                     }
                     .buttonStyle(PanelButtonStyle(width: width, height: MutatorMetrics.buttonHeight,
                                                   active: anchors.loudness == window))
-                    .help(window.map { "Mixer levels together change by at most \(Int(($0 * 100).rounded()))%" }
+                    .help(window.map { $0 == 0 ? "Mixer levels stay as in Mother"
+                            : "Mixer levels together change by at most \(Int(($0 * 100).rounded()))%"
+                    }
                         ?? "Mixer levels may change freely")
                 }
             }
@@ -960,7 +1077,11 @@ extension MutatorSettingsPanel {
                 }
                 anchorNote("Synced rates: no triplets or dotted notes.")
             }
-            anchorNote("All four buttons, measured from Mother.")
+            settingsSlider("Clean", value: anchors.clean, width: 48,
+                           help: "100% = no knob moves towards more noise, FM, feedback, distortion or resonance than in Mother")
+            {
+                panels.mutatorPanelSettings.anchors.clean = $0
+            }
         }
     }
 
@@ -983,9 +1104,9 @@ extension MutatorSettingsPanel {
     private var axisSection: some View {
         let smooth = panels.mutatorPanelSettings.smoothAxis
         let target = panels.mutatorPanelSettings.axisTarget
-        let amount = state.mutatorAxisAmount
+        let amount = state.mutatorAxisShownAmount
         let canMove = state.mutatorAxisHasTarget
-        let moved = amount > 0 && state.mutatorAxis != nil
+        let canLatch = state.mutatorAmountPlaying && (amount ?? 0) > 0
         return VStack(alignment: .leading, spacing: 6) {
             sectionTitle("Amount axis")
             anchorRow("Target") {
@@ -1010,51 +1131,79 @@ extension MutatorSettingsPanel {
                 }
             }
             anchorRow("Amount") {
-                MutatorWeightSlider(value: amount, steps: 100) {
+                MutatorWeightSlider(value: amount ?? 0, steps: 100) {
                     state.mutatorAxisSetAmount($0)
                 } onEnded: {
                     state.mutatorAxisEndGesture()
                 }
                 .help("0% = Mother, 100% = the target")
-                MutatorPercentageDisplay(text: "\(Int((amount * 100).rounded()))%", width: 40)
+                MutatorPercentageDisplay(text: amount.map { "\(Int(($0 * 100).rounded()))%" } ?? "–", width: 40)
+                amountPreview
             }
             .opacity(canMove ? 1 : 0.45)
             .allowsHitTesting(canMove)
-            buttonRow(["New target", "Latch", "Store"]) { title, width in
-                let enabled = title == "New target" ? target != .focus && canMove : moved
-                Button {
-                    switch title {
-                    case "New target": state.mutatorAxisNewTarget()
-                    case "Latch": state.mutatorAxisLatch()
-                    default: state.mutatorAxisStore()
-                    }
-                } label: {
-                    Text(title).lineLimit(1).minimumScaleFactor(0.72)
-                }
-                .buttonStyle(PanelButtonStyle(width: width, height: MutatorMetrics.buttonHeight,
-                                              active: false))
-                .disabled(!enabled)
-                .opacity(enabled ? 1 : 0.45)
-                .help(Self.axisHelp[title] ?? "")
+            // The way first, saving under it: „Save” changes the lit box, „Save temporary” never does.
+            ForEach([["New target", "Latch", "Next Gen"], ["Save", "Save temporary"]], id: \.self) { row in
+                buttonRow(row) { title, width in axisButton(title, width: width, canLatch: canLatch) }
             }
             anchorNote(axisSummary)
         }
     }
 
+    private func axisButton(_ title: String, width: CGFloat, canLatch: Bool) -> some View {
+        let enabled = switch title {
+        case "New target": panels.mutatorPanelSettings.axisTarget != .focus && state.mutatorAxisHasTarget
+        case "Latch": canLatch
+        case "Next Gen": state.mutatorCanGoNext
+        case "Save temporary": state.mutatorFreeStorage != nil
+        default: state.mutatorCanStoreInPlace
+        }
+        return Button {
+            switch title {
+            case "New target": state.mutatorAxisNewTarget()
+            case "Latch": state.mutatorAxisLatch()
+            case "Next Gen": state.mutatorNextGeneration()
+            case "Save temporary": state.mutatorAxisStore()
+            default: state.mutatorStoreInPlace()
+            }
+        } label: {
+            Text(title).lineLimit(1).minimumScaleFactor(0.72)
+        }
+        .buttonStyle(PanelButtonStyle(width: width, height: MutatorMetrics.buttonHeight, active: false))
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+        .help(Self.axisHelp[title] ?? "")
+    }
+
+    /// What the fader plays, also when Mother or no box is lit.
+    private var amountPreview: some View {
+        let sound = state.mutatorAmountSound
+        return MutatorBoxView(points: sound.map { G2Mutator.chromosome(of: $0, genome: state.mutatorGenome) } ?? [],
+                              palette: .module, focused: false, unsaved: sound != nil, size: Self.previewSize)
+            .help("What the fader plays, not saved yet")
+    }
+
+    private static let previewSize: CGFloat = 36
+
     private static let axisHelp = [
         "New target": "Roll a new target; the fader stays where it is",
         "Latch": "Make this sound the new Mother; the fader goes back to 0%",
-        "Store": "Save this sound to the first free Temporary Storage box",
+        "Save": "Save what you hear in the dashed box, over its own sound",
+        "Save temporary": "Save what you hear to the first free Temporary Storage box; the dashed box keeps its own sound",
+        "Next Gen": "Next generation: make this sound the new Mother and breed six new children from it; the fader goes back to 0%",
     ]
 
     private var axisSummary: String {
         let target = panels.mutatorPanelSettings.axisTarget
         if target == .focus, !state.mutatorAxisHasTarget { return "Click a sound to slide from Mother towards it." }
+        if state.mutatorFreeStorage == nil {
+            return "Temporary Storage is full: clear a row (x), or right-click a box ▸ Save Sound Here."
+        }
         switch panels.mutatorPanelSettings.smoothAxis {
         case .all: return "Knobs only: every step is gradual, but no new waveforms or filter types."
         case .switches: return "Two-state buttons stay as in Mother; selectors may still jump."
         case .selectors: return "Selectors stay as in Mother; two-state buttons may still jump."
-        default: return "0% is always Mother. Moving the fader never rolls new values."
+        default: return "0% is always Mother. Save overwrites the dashed box, Save temporary keeps it."
         }
     }
 

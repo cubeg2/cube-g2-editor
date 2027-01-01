@@ -33,7 +33,7 @@ final class SequencePresetsTests: XCTestCase {
             XCTAssertEqual(intervals, intervals.sorted(), "\(scale.title) ascends")
             XCTAssertEqual(Set(intervals).count, intervals.count, "\(scale.title) has no repeated note")
             XCTAssertTrue(intervals.allSatisfy { (0 ... 11).contains($0) }, "\(scale.title) stays inside the octave")
-            XCTAssertGreaterThanOrEqual(intervals.count, 5, "\(scale.title)")
+            XCTAssertGreaterThanOrEqual(intervals.count, scale.group == .fewNotes ? 2 : 5, "\(scale.title)")
         }
         XCTAssertEqual(Set(MusicalScale.allCases.map(\.title)).count, MusicalScale.allCases.count, "titles are unique")
         XCTAssertGreaterThan(MusicalScale.allCases.count, 25)

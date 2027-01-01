@@ -258,7 +258,7 @@ final class CableCommandStateTests: XCTestCase {
     }
 
     func testUnusedCableCountReportsTheDeadChain() {
-        XCTAssertEqual(makeState().unusedCableCount(area: .voice), 1)
+        XCTAssertEqual(makeState().patch.unusedCables(in: .voice).count, 1)
     }
 
     // MARK: - Disconnect Cables ▸ (kable zaznaczenia) i Disconnect All Cables
@@ -326,7 +326,7 @@ final class CableCommandStateTests: XCTestCase {
         let state = makeState()
         state.slots = [groupPatch()]
         let before = state.patch.voiceCables
-        XCTAssertEqual(state.cableCount(ofModules: [2, 3], scope: .all, area: .voice), 3)
+        XCTAssertEqual(state.patch.cables(of: [2, 3], scope: .all, in: .voice).count, 3)
 
         undoStep(on: state) { state.disconnectCables(ofModules: [2, 3], scope: .all, area: .voice) }
         XCTAssertTrue(state.patch.voiceCables.isEmpty)
@@ -342,10 +342,10 @@ final class CableCommandStateTests: XCTestCase {
                     color: .red, area: .fx, sourceIsOutput: true),
         ]
         let before = state.patch
-        XCTAssertEqual(state.totalCableCount, 3)
+        XCTAssertEqual(state.patch.voiceCables.count + state.patch.fxCables.count, 3)
 
         undoStep(on: state) { state.disconnectAllCables() }
-        XCTAssertEqual(state.totalCableCount, 0)
+        XCTAssertEqual(state.patch.voiceCables.count + state.patch.fxCables.count, 0)
         state.undoManager.undo()
 
         XCTAssertEqual(state.patch.voiceCables, before.voiceCables)
