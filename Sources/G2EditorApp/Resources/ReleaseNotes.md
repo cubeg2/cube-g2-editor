@@ -35,7 +35,7 @@ Here is everything new in 1.0.1:
 
 **The first start may take a moment.** The editor draws pictures of all the modules and makes a list of the patches in your folder; the more patches, the longer it takes. It does this once, and from then on it starts and works much faster.
 
-📄 **Shortcuts & Tricks:** a free four-page PDF with keyboard shortcuts and tips. [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
+📄 **Shortcuts & Tricks:** a free PDF with keyboard shortcuts and tips. [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
 
 **You asked for it:**
 - **Several G2s at once.** Choose the G2 you edit in the top bar, or give each its own window. Copy modules between them, and send a patch or a whole performance from one G2 to another. I only have one G2, so if you have two, please tell me how it works.
@@ -106,7 +106,7 @@ Here is everything new in 1.0.1:
 ## 0.1.12 — November 26, 2026
 **Big performance update, Sequence Editor upgrades and more.**
 
-📄 **Shortcuts & Tricks:** a free four-page PDF with keyboard shortcuts and tips. [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
+📄 **Shortcuts & Tricks:** a free PDF with keyboard shortcuts and tips. [Join the Cube G2 Discord](https://discord.gg/2kUhfYRa2t) to download it.
 
 **Faster and smoother:**
 - **Knobs follow the mouse on large patches.** The lag, and knobs that kept turning after you let go, are gone.
