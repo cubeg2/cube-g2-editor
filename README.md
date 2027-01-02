@@ -1,7 +1,13 @@
-# Cube G2 Editor
+# Cube G2 Editor: Nord Modular G2 editor for Mac
 
 A modern, free and open-source patch editor for the **Clavia Nord Modular G2**,
-made for macOS on Apple silicon.
+made for macOS on Apple silicon (M1 and newer).
+
+**[Website](https://cubeg2.github.io)** ·
+**[Download](https://github.com/cubeg2/cube-g2-editor/releases/latest)** ·
+**[Discord](https://discord.gg/2kUhfYRa2t)**
+
+[![Cube G2 Editor on a Mac: a Nord Modular G2 performance with modules and cables, the Patch Mutator, DSP Load, Parameter Pages and the on-screen keyboard](https://cubeg2.github.io/assets/editor-main.jpg)](https://cubeg2.github.io)
 
 Cube G2 Editor keeps the familiar layout and workflow of the original G2 editor,
 so patches look and behave the way G2 players know them, and runs natively on
@@ -28,8 +34,9 @@ Requirements:
 
 - macOS 15 Sequoia or later
 - A Mac with Apple silicon (M1 or newer). Intel Macs are not supported.
-- Nord Modular G2 with OS 1.62, connected over USB. The G2X and G2 Engine have
-  not been tested yet.
+- Nord Modular G2 with OS 1.62, connected over USB. Works with the G2
+  keyboard and the G2 Engine. The G2X should work too, but I don't have one to test
+  it, especially its two global wheels.
 
 ## Installing
 
