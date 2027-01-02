@@ -35,8 +35,8 @@ Requirements:
 - macOS 15 Sequoia or later
 - A Mac with Apple silicon (M1 or newer). Intel Macs are not supported.
 - Nord Modular G2 with OS 1.62, connected over USB. Works with the G2
-  keyboard and the G2 Engine. The G2X should work too, but I don't have one to test
-  it, especially its two global wheels.
+  keyboard, the G2X and the G2 Engine. I don't have a G2X myself, so its two extra
+  global wheels are not tested.
 
 ## Installing
 
