@@ -26,9 +26,11 @@ extension PatchCanvasView {
     /// `true` = strzałka obsłużona, zdarzenie nie idzie dalej.
     func handleArrowKey(_ direction: ArrowDirection, modifiers: NSEvent.ModifierFlags) -> Bool {
         if modifiers.contains(.shift) {
+            showsKeyFocus = true
             return moveModuleFocus(direction)
         }
         guard let focus = focusedParam else { return false }
+        showsKeyFocus = true
         // ⌘↑ / ⌘↓: the same value in all selected modules of the type, like ⌘ + drag.
         if modifiers.contains(.command) {
             guard selectedModuleIDs.contains(focus.moduleID), direction == .up || direction == .down
@@ -88,6 +90,7 @@ extension PatchCanvasView {
         guard let position = refs.firstIndex(of: focus.paramIndex), refs.count > 1 else { return false }
         let next = (position + (forward ? 1 : refs.count - 1)) % refs.count
         focusedParam = ParameterFocus(moduleID: focus.moduleID, paramIndex: refs[next])
+        focusOnDevice(focus.moduleID)
         return true
     }
 
@@ -140,26 +143,36 @@ extension PatchCanvasView {
         focusedParam = firstRef.map { ParameterFocus(moduleID: module.id, paramIndex: $0) }
     }
 
+    /// The G2 puts the same module in focus, with the focused control when it is one of this module.
+    func focusOnDevice(_ moduleID: Int) {
+        let paramIndex = focusedParam.flatMap { $0.moduleID == moduleID ? $0.paramIndex : nil } ?? 0
+        commands.parameterFocused?(moduleID, paramIndex)
+    }
+
     // MARK: - Obwódka kontrolki z focusem
 
-    /// Cienka ramka wokół kontrolki, której dotyczą strzałki. Montowana tylko wtedy,
-    /// gdy focus w ogóle jest.
+    /// Ramka wokół gałki, która się właśnie kręci (na Nordzie albo myszą), i wokół
+    /// kontrolki, której dotyczą strzałki, dopóki są w użyciu. Poza tym ramki nie ma (Kuba, 2027-01-02).
     @ViewBuilder
     var parameterFocusOverlay: some View {
-        if !isPreviewMode, let focus = focusedParam {
-            // „Maszerujące mrówki”: przerywana ramka, która powoli obiega gałkę — cienka
-            // jednolita zlewała się z modułem (Kuba, 2026-11-05). Obok focusu ramkę mają
-            // wszystkie gałki ruszone na Nordzie w ostatnich sekundach: kręcone naraz
-            // nie przerzucają jednej ramki tam i z powrotem.
-            let rects = Set(deviceTouchedAt.keys).union([focus]).compactMap { focusRect($0) }
-            MarchingAnts(rects: rects.map { $0.insetBy(dx: -1.5, dy: -1.5) }, cornerRadius: 2, color: .accentColor,
-                         lineWidth: 1.2, dash: [3, 3], speed: 6, zoom: zoom)
-                .allowsHitTesting(false)
+        if !isPreviewMode, case let focuses = framedParameters, !focuses.isEmpty {
+            // Gałki kręcone na Nordzie naraz mają ramki wszystkie, zamiast przerzucać jedną tam i z powrotem.
+            CanvasFrames(.knob, around: focuses.compactMap { focusRect($0) }, cornerRadius: 2, zoom: zoom)
         }
     }
 
-    /// Jak długo gałka ruszona na Nordzie trzyma ramkę obok focusu.
-    static let deviceTouchHold: TimeInterval = 3
+    private var framedParameters: Set<ParameterFocus> {
+        var focuses = Set(deviceTouchedAt.keys)
+        if let dragTarget {
+            focuses.insert(ParameterFocus(moduleID: dragTarget.moduleID, paramIndex: dragTarget.paramIndex))
+        }
+        if showsKeyFocus, let focusedParam { focuses.insert(focusedParam) }
+        return focuses
+    }
+
+    /// Jak długo gałka trzyma ramkę po ostatnim ruchu na Nordzie. Krócej ramka mrugałaby przy
+    /// powolnym kręceniu, bo Nord zgłasza dopiero zmianę wartości.
+    static let deviceTouchHold: TimeInterval = 0.4
 
     /// Gałka kręcona na Nordzie: focus (strzałki) idzie za ostatnią, a ramkę dostaje
     /// każda ruszona w ostatnich `deviceTouchHold` sekundach.
@@ -179,15 +192,18 @@ extension PatchCanvasView {
         deviceTouchedAt[focus] = now
         forgetOldDeviceTouches()
         focusedParam = focus
-        activeModuleID = touch.moduleID
+        showsKeyFocus = false
+        // Not through `activeModuleID`: the G2 already knows what is turned on it.
+        selection.activeID = touch.moduleID
+        commands.moduleClicked?(touch.moduleID)
     }
 
-    /// Dopóki jakaś gałka ma ramkę po ruchu na Nordzie, co pół sekundy zdejmuje te przeterminowane.
+    /// Dopóki jakaś gałka ma ramkę po ruchu na Nordzie, co chwilę zdejmuje te przeterminowane.
     private func forgetOldDeviceTouches() {
         guard deviceTouchCleanup == nil else { return }
         deviceTouchCleanup = Task { @MainActor in
             while !deviceTouchedAt.isEmpty {
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: .milliseconds(100))
                 let now = Date()
                 let recent = deviceTouchedAt.filter { now.timeIntervalSince($0.value) < Self.deviceTouchHold }
                 if recent.count != deviceTouchedAt.count { deviceTouchedAt = recent }

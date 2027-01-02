@@ -63,20 +63,8 @@ struct VoiceAllocationSection: RestingPatchView {
 
     // MARK: - Dane
 
-    /// Slot gra, gdy jest włączony w performance (z Norda, a bez niego — z pliku) i ma
-    /// jakiekolwiek moduły. Pusty slot Nord też obsadza, ale nic nie kosztuje.
-    private func isPlaying(_ slot: Int) -> Bool {
-        let patch = state.slots[slot]
-        guard !patch.modules(in: .voice).isEmpty || !patch.modules(in: .fx).isEmpty else { return false }
-        if let performance = device.devicePerformance, performance.slots.indices.contains(slot) {
-            return performance.slots[slot].enabled
-        }
-        let slots = state.performance.slots
-        return slots.indices.contains(slot) ? slots[slot].enabled : true
-    }
-
     private var requests: [DSPVoiceAllocation.Request] {
-        state.slots.indices.map { DSPVoiceAllocation.Request(patch: state.slots[$0], playing: isPlaying($0)) }
+        VoiceRequests.all(state: state, device: device)
     }
 
     // MARK: - Procesory
@@ -236,6 +224,37 @@ struct VoiceAllocationSection: RestingPatchView {
     private func slotColor(_ slot: Int) -> Color {
         [Color(red: 0.11, green: 0.62, blue: 0.46), Color(red: 0.50, green: 0.47, blue: 0.87),
          Color(red: 0.85, green: 0.35, blue: 0.19), Color(red: 0.83, green: 0.33, blue: 0.49)][slot]
+    }
+}
+
+/// What the four slots ask the DSPs for.
+@MainActor
+enum VoiceRequests {
+    static func all(state: PatchState, device: DeviceConnection) -> [DSPVoiceAllocation.Request] {
+        state.slots.indices.map {
+            DSPVoiceAllocation.Request(patch: state.slots[$0], playing: isPlaying($0, state: state, device: device))
+        }
+    }
+
+    /// Slot gra, gdy jest włączony w performance (z Norda, a bez niego — z pliku) i ma
+    /// jakiekolwiek moduły. Pusty slot Nord też obsadza, ale nic nie kosztuje.
+    private static func isPlaying(_ slot: Int, state: PatchState, device: DeviceConnection) -> Bool {
+        let patch = state.slots[slot]
+        guard !patch.modules(in: .voice).isEmpty || !patch.modules(in: .fx).isEmpty else { return false }
+        if let performance = device.devicePerformance, performance.slots.indices.contains(slot) {
+            return performance.slots[slot].enabled
+        }
+        let slots = state.performance.slots
+        return slots.indices.contains(slot) ? slots[slot].enabled : true
+    }
+
+    /// The most voices that fit, for ⌘-click on Voices. The slot itself counts as playing: a muted one will play later.
+    static func most(forSlot slot: Int, state: PatchState, device: DeviceConnection) -> Int {
+        var requests = all(state: state, device: device)
+        guard requests.indices.contains(slot) else { return 1 }
+        requests[slot].voices = max(requests[slot].voices, 1)
+        let hasExpansion = UserDefaults.standard.bool(forKey: ExpansionBoard.storageKey)
+        return DSPVoiceAllocation.mostVoices(ofSlot: slot, requests: requests, dspCount: hasExpansion ? 8 : 4)
     }
 }
 

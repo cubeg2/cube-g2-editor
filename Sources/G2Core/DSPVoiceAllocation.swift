@@ -94,6 +94,25 @@ public struct DSPVoiceAllocation: Sendable, Equatable {
             && lhs.dsps == rhs.dsps
     }
 
+    /// The most voices this slot can have without taking any from the other slots that play; never below 1.
+    public static func mostVoices(ofSlot slot: Int, requests: [Request], dspCount: Int) -> Int {
+        guard requests.indices.contains(slot), requests[slot].voices > 0 else { return 1 }
+        func allocation(_ voices: Int) -> DSPVoiceAllocation {
+            var asked = requests
+            asked[slot].voices = voices
+            return DSPVoiceAllocation(requests: asked, dspCount: dspCount)
+        }
+        let others = requests.indices.filter { $0 != slot }
+        let alone = allocation(1).voices
+        var voices = 32
+        while voices > 1 {
+            let given = allocation(voices).voices
+            if given[slot] == voices, others.allSatisfy({ given[$0] >= alone[$0] }) { return voices }
+            voices = min(voices - 1, max(given[slot], 1))
+        }
+        return 1
+    }
+
     public init(requests: [Request], dspCount: Int) {
         var allocator = Allocator(requests: requests, dspCount: dspCount)
         let dsps = allocator.run()

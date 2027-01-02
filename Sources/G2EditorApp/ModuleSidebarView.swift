@@ -725,10 +725,7 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
     static var anyDragging = false
 
     var typeID: Int = 0
-    var shortName: String = ""
     var longName: String = ""
-    var pageColor: NSColor = .gray
-    var moduleHeight: Int = 1
     var zoom: CGFloat = 1.0
     var onDoubleClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
@@ -908,14 +905,15 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         hideHoverPanel() // zamknij podgląd hover przed startem draga
         onStartDrag?()
 
-        // Pobierz pełny obraz modułu (z cache lub rysuj)
-        let preview = ModulePreviewCache.shared.images[typeID] ?? buildPreviewImage()
-        // Pasek z obciążeniem siedzi POD obrazkiem, więc okno jest o niego wyższe —
+        // Ten sam widok co nad kanwą, więc ramka i reszta wyglądu (Settings ▸ Display ▸ Frames ▸ Dragged)
+        // nie zmieniają się, gdy moduł zjeżdża z panelu (uwaga Kuby, 2027-01-02).
+        let preview = buildDraggedModuleView()
+        // Pasek z obciążeniem siedzi POD modułem, więc okno jest o niego wyższe —
         // a kursor i tak trzyma się lewego górnego rogu samego modułu.
-        let loadStrip = buildLoadStripView(width: preview.size.width)
+        let loadStrip = buildLoadStripView(width: preview.frame.width)
         dragPreviewSize = NSSize(
-            width: preview.size.width,
-            height: preview.size.height + (loadStrip?.frame.height ?? 0)
+            width: preview.frame.width,
+            height: preview.frame.height + (loadStrip?.frame.height ?? 0)
         )
 
         // --- Pływające okno z podglądem modułu ---
@@ -931,16 +929,14 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         panel.backgroundColor = .clear
         panel.ignoresMouseEvents = true
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-        panel.hasShadow = true
+        // Cień okna obrysowywał moduł na czarno, a nad kanwą cienia nie ma.
+        panel.hasShadow = false
 
-        // Obrazek na górze, pasek pod nim (NSView nie jest flipped → y=0 u dołu).
+        // Moduł na górze, pasek pod nim (NSView nie jest flipped → y=0 u dołu).
         let content = NSView(frame: NSRect(origin: .zero, size: dragPreviewSize))
         let stripH = loadStrip?.frame.height ?? 0
-        let iv = NSImageView(frame: NSRect(x: 0, y: stripH,
-                                           width: preview.size.width, height: preview.size.height))
-        iv.image = preview
-        iv.imageScaling = .scaleNone
-        content.addSubview(iv)
+        preview.setFrameOrigin(NSPoint(x: 0, y: stripH))
+        content.addSubview(preview)
         if let loadStrip { content.addSubview(loadStrip) }
         panel.contentView = content
 
@@ -965,19 +961,25 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         beginDraggingSession(with: [draggingItem], event: event, source: self)
     }
 
+    private func buildDraggedModuleView() -> NSView {
+        let zoom = ModulePreviewCache.previewZoom
+        guard let module = ModuleDatabase.module(id: typeID) else { return NSView() }
+        let hosting = NSHostingView(rootView: DragGhostView(module: module, zoom: zoom))
+        hosting.frame = NSRect(origin: .zero, size: DragGhostView.size(of: module, zoom: zoom))
+        return hosting
+    }
+
     /// Pasek z obciążeniem PO dorzuceniu tego modułu — pod podglądem w palecie.
     ///
-    /// Szerokość równa szerokości ciała modułu w podglądzie (bez marginesu canvasu),
-    /// więc skala bierze się z podziału tej szerokości przez naturalną szerokość paska.
+    /// Tło ma szerokość modułu, a skala bierze się z podziału tej szerokości (bez marginesów)
+    /// przez naturalną szerokość paska.
     /// `nil`, gdy przełącznik w menu jest wyłączony.
     ///
-    /// NSHostingView działa tu, bo panel jest oknem — inaczej niż przy rysowaniu obrazu
-    /// drag image, gdzie trzeba było zejść do AppKit (patrz `buildPreviewImage`).
+    /// NSHostingView działa tu, bo panel jest oknem.
     private func buildLoadStripView(width fullWidth: CGFloat) -> NSView? {
         guard let load = patchLoadPreview?(typeID) else { return nil }
-        let z: CGFloat = 2.0
-        let bodyWidth = PatchLayout.moduleWidth * z
-        let scale = PatchLoadMetrics.previewScale(fittingWidth: bodyWidth)
+        // Margines po bokach — bez niego napisy dotykały krawędzi tła.
+        let scale = PatchLoadMetrics.previewScale(fittingWidth: fullWidth - 16)
         // Odstęp nad i pod miernikami — bez niego liczby siedzą na krawędzi tła.
         let height = PatchLoadMetrics.previewHeight * scale + 8
 
@@ -990,81 +992,6 @@ private final class ImmediateDragNSView: NSView, NSDraggingSource {
         let hosting = NSHostingView(rootView: root)
         hosting.frame = NSRect(x: 0, y: 0, width: fullWidth, height: height)
         return hosting
-    }
-
-    /// OS drag image — rysowany przez AppKit (ImageRenderer/NSHostingView nie działają
-    /// poza hierarchy okna). Wygląd identyczny jak na canvasie: ciemne tło, szary panel,
-    /// kolorowy nagłówek z nazwą, ramka 3D.
-    private func buildPreviewImage() -> NSImage {
-        // Zawsze zoom=2.0 — spójne z ModulePreviewCache, niezależne od aktualnego canvasZoom.
-        // Wcześniej używało `zoom` (= canvasZoom) co dawało mały obraz przy zoomie < 2.0.
-        let z: CGFloat = 2.0
-        let pad = PatchLayout.padding * z
-        let modW = PatchLayout.moduleWidth * z
-        let modH = CGFloat(moduleHeight) * PatchLayout.ySpan * z
-        let headerH = PatchLayout.headerH * z
-        let sz = NSSize(width: modW + 2 * pad, height: modH + 2 * pad)
-
-        let image = NSImage(size: sz)
-        // lockFocusFlipped(true) = y=0 u góry (jak SwiftUI/Canvas)
-        image.lockFocusFlipped(true)
-
-        // 1. Tło canvasu — ciemny szary
-        NSColor(calibratedRed: 0.16, green: 0.16, blue: 0.16, alpha: 1).setFill()
-        NSRect(origin: .zero, size: sz).fill()
-
-        // 2. Ciało modułu — szary panel
-        let modRect = NSRect(x: pad, y: pad, width: modW, height: modH)
-        NSColor(calibratedRed: 0.741, green: 0.741, blue: 0.741, alpha: 1).setFill()
-        modRect.fill()
-
-        // 3. Pasek nagłówka — kolor kategorii, na górze modułu
-        let hRect = NSRect(x: pad, y: pad, width: modW, height: headerH)
-        pageColor.setFill()
-        hRect.fill()
-
-        // Cienka jasna linia na górze nagłówka (highlight)
-        NSColor.white.withAlphaComponent(0.35).setFill()
-        NSRect(x: pad, y: pad, width: modW, height: 0.5 * z).fill()
-
-        // 4. Nazwa modułu
-        let fontSize = min(headerH * 0.62, 5.5 * z)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: max(4, fontSize), weight: .semibold),
-            .foregroundColor: NSColor.black,
-        ]
-        let nameStr = NSAttributedString(string: shortName, attributes: attrs)
-        nameStr.draw(at: NSPoint(x: pad + 3 * z,
-                                 y: pad + (headerH - fontSize) * 0.5))
-
-        // 5. Ramka 3D — lw proporcjonalne do zoom
-        let lw = max(0.5, 0.7 * z)
-        let half = lw / 2
-        let x1 = modRect.minX + half, y1 = modRect.minY + half
-        let x2 = modRect.maxX - half, y2 = modRect.maxY - half
-
-        // Górna + lewa (jasna)
-        NSColor.white.withAlphaComponent(0.55).setStroke()
-        let hl = NSBezierPath()
-        hl.lineWidth = lw
-        hl.move(to: NSPoint(x: x1, y: y1))
-        hl.line(to: NSPoint(x: x2, y: y1)) // góra
-        hl.move(to: NSPoint(x: x1, y: y1))
-        hl.line(to: NSPoint(x: x1, y: y2)) // lewa
-        hl.stroke()
-
-        // Dolna + prawa (cień)
-        NSColor.black.withAlphaComponent(0.35).setStroke()
-        let sh = NSBezierPath()
-        sh.lineWidth = lw
-        sh.move(to: NSPoint(x: x1, y: y2))
-        sh.line(to: NSPoint(x: x2, y: y2)) // dół
-        sh.move(to: NSPoint(x: x2, y: y1))
-        sh.line(to: NSPoint(x: x2, y: y2)) // prawa
-        sh.stroke()
-
-        image.unlockFocus()
-        return image
     }
 
     func draggingSession(_: NSDraggingSession,
@@ -1148,10 +1075,7 @@ private struct ImmediateDragOverlay: NSViewRepresentable {
     // gdy prop się zmieni, co gwarantuje aktualny zoom w NSView podczas draga.
     let zoom: CGFloat
     let typeID: Int
-    let shortName: String
     let longName: String
-    let pageColor: NSColor
-    let moduleHeight: Int
     /// Gdy true — hover pokazuje NSPanel z podglądem modułu (tylko tryb compact).
     var showHoverPreview: Bool = false
     let onDoubleClick: () -> Void
@@ -1172,10 +1096,7 @@ private struct ImmediateDragOverlay: NSViewRepresentable {
     @discardableResult
     private func apply(to v: ImmediateDragNSView) -> ImmediateDragNSView {
         v.typeID = typeID
-        v.shortName = shortName
         v.longName = longName
-        v.pageColor = pageColor
-        v.moduleHeight = moduleHeight
         v.zoom = zoom
         v.showHoverPreview = showHoverPreview
         v.onDoubleClick = onDoubleClick
@@ -1247,10 +1168,7 @@ struct SidebarModuleRow: View {
             ImmediateDragOverlay(
                 zoom: zoom,
                 typeID: def.id,
-                shortName: def.shortName,
                 longName: def.longName,
-                pageColor: NSColor(categoryColor),
-                moduleHeight: def.height,
                 showHoverPreview: true,
                 onDoubleClick: onAdd,
                 onHover: { h in
@@ -1424,10 +1342,7 @@ struct VisualModuleRow: View {
             ImmediateDragOverlay(
                 zoom: zoom,
                 typeID: def.id,
-                shortName: def.shortName,
                 longName: def.longName,
-                pageColor: NSColor(categoryColor),
-                moduleHeight: def.height,
                 onDoubleClick: onAdd,
                 onHover: { h in withAnimation(.easeInOut(duration: 0.1)) { hovered = h } },
                 onStartDrag: {},

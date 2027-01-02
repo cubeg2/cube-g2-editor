@@ -92,6 +92,7 @@ public extension ShortcutCommand {
     static let savePerformance = Self("file.savePerformance", .file, "Save Performance")
     static let savePerformanceAs = Self("file.savePerformanceAs", .file, "Save Performance As")
 
+    static let pasteParams = Self("edit.pasteParams", .edit, "Paste Params", KeyStroke("e", .command))
     static let duplicateModules = Self("edit.duplicate", .edit, "Duplicate Modules", KeyStroke("d", .command))
     static let findInPatch = Self("edit.findInPatch", .edit, "Find in Patch", KeyStroke("f", .command))
     static let saveSelectionAsBlock = Self("edit.saveSelectionAsBlock", .edit, "Save Selection as Block")
@@ -205,7 +206,7 @@ public extension ShortcutCommand {
     static let all: [ShortcutCommand] = [
         [newPatch, openPatch, insertPatchFile, save, saveAs, newPerformance, loadPerformance,
          savePerformance, savePerformanceAs],
-        [duplicateModules, findInPatch, saveSelectionAsBlock],
+        [pasteParams, duplicateModules, findInPatch, saveSelectionAsBlock],
         [zoomIn, zoomOut, actualSize, zoomToFit, modulesPanel, patchesPanel, extendedToolbar,
          octaveButtons, raisedButtons, layoutSingleBar, layoutWindows, showAllCables, hideAllCables],
         [patchSettings, patchNotes, deleteUnusedModules, sequenceEditor, sendToSlot],

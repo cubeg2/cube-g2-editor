@@ -126,7 +126,16 @@ public final class PatchState {
     /// klawiatury, cztery sloty). `hasPerformanceSettings` mówi, czy plik faktycznie
     /// tę sekcję miał — bez tego zapis wpisałby wartości domyślne do pliku,
     /// którego sekcji nie udało się rozczytać.
-    public var performance = G2PerformanceSettings()
+    public var performance = G2PerformanceSettings() {
+        didSet {
+            let used = performance.globalKnobPagesUsed
+            if globalKnobPagesUsed != used { globalKnobPagesUsed = used }
+        }
+    }
+
+    /// For the Global Assign menus: the canvas builds them with every redraw and must not wake
+    /// with every change of the performance.
+    public private(set) var globalKnobPagesUsed = G2PerformanceSettings().globalKnobPagesUsed
     public private(set) var hasPerformanceSettings = false
 
     /// Nazwa performance'u — **to samo pole, które Nord pokazuje na wyświetlaczu**.
@@ -1185,7 +1194,8 @@ public final class PatchState {
         return G2VoiceMode.index(voices: description.voices, monopoly: description.monopoly)
     }
 
-    public func setVoiceMode(index: Int, slot: Int? = nil) {
+    /// `undoable: false` — a correction of the change just made; ⌘Z then takes back both at once.
+    public func setVoiceMode(index: Int, slot: Int? = nil, undoable: Bool = true) {
         let target = slot ?? selectedSlot
         guard slots.indices.contains(target),
               (G2VoiceMode.minIndex ... G2VoiceMode.maxIndex).contains(index) else { return }
@@ -1196,6 +1206,7 @@ public final class PatchState {
         slots[target].description.voices = fields.voices
         slots[target].description.monopoly = fields.monopoly
         onPatchDescriptionChange?(target, slots[target].description)
+        guard undoable else { return }
         undoManager.registerUndo(withTarget: self) { [old] state in
             state.setVoiceMode(index: old, slot: target)
         }
@@ -3063,6 +3074,9 @@ public final class PatchState {
     /// Zmiana strony parametrów zrobiona W EDYTORZE — `global` mówi, czy dotyczy stron
     /// performance'u (`0x1E`), czy stron slotu (`0x2D`).
     public var onParameterPageChange: ((_ slot: Int, _ page: Int, _ global: Bool) -> Void)?
+    /// A module or its control clicked in the editor — the G2 puts it in focus (`0x2F`).
+    public var onParameterFocusChange: ((_ slot: Int, _ area: PatchArea, _ moduleID: Int,
+                                         _ paramIndex: Int) -> Void)?
     /// Przełącznik `Global Pages` przestawiony w edytorze.
     public var onGlobalParameterPagesChange: ((Bool) -> Void)?
 
@@ -3284,7 +3298,7 @@ public final class PatchState {
     }
 
     /// „Assign ▸ Page X ▸ Multi Column" z menu nad tłem modułu: wszystkie parametry
-    /// modułu lądują na kolejnych gałkach, zaczynając od wskazanej strony i wchodząc
+    /// modułu (`ModuleKnobOrder`: najważniejsze pierwsze, przyciski pod swoimi gałkami) lądują na kolejnych gałkach, zaczynając od wskazanej strony i wchodząc
     /// na następne, gdy jedna nie starcza (instrukcja, str. 91).
     ///
     /// Zwraca liczbę faktycznie przypiętych parametrów.
@@ -3299,7 +3313,7 @@ public final class PatchState {
         let location = area.rawValue
         var assigned = 0
         var candidatePage = page
-        for paramIndex in module.parameters.indices {
+        for paramIndex in ModuleKnobOrder.parameters(ofModuleType: module.typeID, count: module.parameters.count) {
             var placed = false
             while candidatePage < G2KnobPages.pageCount, !placed {
                 let index = global
@@ -3776,6 +3790,8 @@ public final class PatchState {
         let existingIDs = moduleIDs.intersection(Set(slots[slot].modules(in: area).map(\.id)))
         guard !existingIDs.isEmpty else { return }
         let snapshot = slots[slot]
+        // A chain of cables that went through them is joined again, as in the original editor.
+        slots[slot].disconnectCables(of: existingIDs, scope: .all, in: area)
         slots[slot].deleteModules(moduleIDs: existingIDs, in: area)
         let changes = G2AssignmentChanges.split(snapshot, slots[slot])
         publishAssignmentChanges(changes.beforeStructure, slot: slot)
@@ -3839,11 +3855,18 @@ public final class PatchState {
         var nextIndex: [Int: Int] = [:]
         var pasted = 0
         let variation = slots[slot].activeVariation
+        let targets = slots[slot].modules(in: area).filter { moduleIDs.contains($0.id) }
+        // The same modules in another variation: each one gets its own values back,
+        // also when only some of the copied modules are selected.
+        let areTheCopiedOnes = targets.allSatisfy { module in
+            sourcesByType[module.typeID]?.contains { $0.originalID == module.id } ?? false
+        }
 
-        for module in slots[slot].modules(in: area) where moduleIDs.contains(module.id) {
+        for module in targets {
             guard let sources = sourcesByType[module.typeID], !sources.isEmpty else { continue }
             let cursor = nextIndex[module.typeID, default: 0]
-            let source = sources[cursor % sources.count]
+            let own = areTheCopiedOnes ? sources.first { $0.originalID == module.id } : nil
+            let source = own ?? sources[cursor % sources.count]
             nextIndex[module.typeID] = cursor + 1
 
             for index in module.parameters.indices where source.parameters.indices.contains(index) {
@@ -4000,6 +4023,31 @@ public final class PatchState {
             target.renameModule(moduleID: moduleID, label: old, area: area, slot: slot)
         }
         undoManager.setActionName("Rename Module")
+        structureChanged(slot: slot)
+    }
+
+    /// The name on a button of a mixer, switch or constant; `position` counts the buttons of a switch.
+    /// Names sit in section 0x5B, so they go to the G2 as a change of the structure, like names of morphs.
+    public func setButtonName(_ name: String, moduleID: Int, paramIndex: Int, position: Int, area: PatchArea,
+                              slot: Int? = nil)
+    {
+        let slot = slot ?? selectedSlot
+        guard slots.indices.contains(slot),
+              let module = slots[slot].modules(in: area).first(where: { $0.id == moduleID }),
+              var names = slots[slot].buttonNames(of: module, in: area) else { return }
+        // Undo writes the names printed on the panel: without an entry the G2 would keep the new one.
+        let before = names
+        names.setName(name, parameter: paramIndex, position: position)
+        guard names != before else { return }
+        setLabelContent(names.content, before: before.content, moduleID: moduleID, area: area, slot: slot)
+    }
+
+    private func setLabelContent(_ content: [UInt8], before: [UInt8], moduleID: Int, area: PatchArea, slot: Int) {
+        slots[slot].setLabelContent(content, moduleID: moduleID, in: area)
+        undoManager.registerUndo(withTarget: self) { target in
+            target.setLabelContent(before, before: content, moduleID: moduleID, area: area, slot: slot)
+        }
+        undoManager.setActionName("Edit Name")
         structureChanged(slot: slot)
     }
 

@@ -825,20 +825,24 @@ public struct G2Patch: Equatable {
     @discardableResult
     public mutating func replaceModule(moduleID: Int, with targetTypeID: Int, in area: PatchArea) -> Bool {
         guard Self.allows(typeID: targetTypeID, in: area) else { return false }
-        if area == .voice {
-            return Self.replaceModule(
+        let oldTypeID = modules(in: area).first { $0.id == moduleID }?.typeID
+        let replaced = if area == .voice {
+            Self.replaceModule(
                 moduleID: moduleID,
                 targetTypeID: targetTypeID,
                 modules: &voiceModules,
                 cables: &voiceCables
             )
+        } else {
+            Self.replaceModule(
+                moduleID: moduleID,
+                targetTypeID: targetTypeID,
+                modules: &fxModules,
+                cables: &fxCables
+            )
         }
-        return Self.replaceModule(
-            moduleID: moduleID,
-            targetTypeID: targetTypeID,
-            modules: &fxModules,
-            cables: &fxCables
-        )
+        if replaced, let oldTypeID { carryButtonNames(moduleID: moduleID, from: oldTypeID, in: area) }
+        return replaced
     }
 
     private static func replaceModule(

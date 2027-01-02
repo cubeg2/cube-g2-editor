@@ -56,6 +56,14 @@ struct CanvasPane: View {
     let onModuleAdded: (Int) -> Void
 
     var body: some View {
+        canvas
+            // One clicked module per patch, as on the G2: a click in FX takes the frame from Voice.
+            .onChange(of: selections.selection(for: area).activeID) { _, id in
+                if id != nil { selections.selection(for: area == .voice ? .fx : .voice).activeID = nil }
+            }
+    }
+
+    private var canvas: some View {
         PatchCanvasView(
             patch: state.patch(inSlot: slot),
             area: area,
@@ -75,7 +83,10 @@ struct CanvasPane: View {
             slot: slot,
             comparedVariation: state.canvasComparedVariation(slot: slot),
             bufferName: state.activeVariationFader(slot: slot) != nil ? "Fader" : "Mutator",
-            onCanvasPress: { state.hideVariationFaderChanges(slot: slot) },
+            onCanvasPress: {
+                state.hideVariationFaderChanges(slot: slot)
+                selections.selection(for: area == .voice ? .fx : .voice).clear()
+            },
             selection: selections.selection(for: area),
             deviceTouch: (slot == 0 ? state.deviceParameterTouch0 :
                 slot == 1 ? state.deviceParameterTouch1 :
@@ -83,7 +94,6 @@ struct CanvasPane: View {
                 state.deviceParameterTouch3)
                 .flatMap { $0.area == area ? $0 : nil },
             minSize: minSize,
-            ownsShortcuts: viewState.ownsShortcuts(area),
             onParameterChange: { moduleID, paramIndex, value in
                 let moduleIDs = changedModules(with: moduleID)
                 state.turningKnob(of: moduleIDs, slot: slot, area: area) {
@@ -297,9 +307,13 @@ struct CanvasPane: View {
             globalKnobIndexFor: { moduleID, paramIndex in
                 state.performance.globalKnobIndex(slot: slot, location: location, moduleID: moduleID, paramIndex: paramIndex)
             },
+            globalKnobPagesUsed: { state.globalKnobPagesUsed },
             assignAllModuleParameters: { moduleID, page, global in
                 state.assignAllParameters(ofModule: moduleID, area: area,
                                           toPage: page, global: global)
+            },
+            renameButton: { moduleID, paramIndex, position, name in
+                state.setButtonName(name, moduleID: moduleID, paramIndex: paramIndex, position: position, area: area)
             },
             assignMidiController: { moduleID, paramIndex, cc in
                 state.assignMidiController(cc: cc, location: location,
@@ -350,6 +364,9 @@ struct CanvasPane: View {
                 guard let module = state.patch(inSlot: slot).modules(in: area).first(where: { $0.id == moduleID }),
                       SequencerLayout.isSequencer(typeID: module.typeID) else { return }
                 panels.sequencerClicked(.init(slot: slot, area: area, moduleID: moduleID))
+            },
+            parameterFocused: { moduleID, paramIndex in
+                state.onParameterFocusChange?(slot, area, moduleID, paramIndex)
             }
         )
     }

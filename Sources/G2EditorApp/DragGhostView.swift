@@ -13,8 +13,6 @@ struct DragGhostView: View {
     @AppStorage(DragGhostStyle.storageKey) private var style = DragGhostStyle.picture.rawValue
     @AppStorage(DragGhostLook.opacityKey) private var opacity = DragGhostLook.defaultOpacity
     @AppStorage(DragGhostLook.darkenKey) private var darken = DragGhostLook.defaultDarken
-    @AppStorage(DragGhostLook.frameWidthKey) private var frameWidth = DragGhostLook.defaultFrameWidth
-    @AppStorage(DragGhostFrameColor.storageKey) private var frameColor = DragGhostFrameColor.defaultColor.rawValue
 
     static func size(of module: ModuleDef, zoom: CGFloat) -> CGSize {
         CGSize(width: PatchLayout.moduleWidth * zoom,
@@ -60,8 +58,9 @@ struct DragGhostView: View {
     private func frame(aroundPicture: Bool) -> some View {
         if !aroundPicture {
             Rectangle().stroke(Color.white.opacity(0.6), lineWidth: 1)
-        } else if frameWidth > 0 {
-            Rectangle().strokeBorder((DragGhostFrameColor(rawValue: frameColor) ?? .defaultColor).color, lineWidth: frameWidth)
+        } else {
+            CanvasFrames(.dragged, around: [CGRect(origin: .zero, size: Self.size(of: module, zoom: zoom))],
+                         cornerRadius: 0, isInside: true, zoom: 1)
         }
     }
 
@@ -126,41 +125,5 @@ struct DragGhostSwatch: View {
         .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(0.25), lineWidth: 1))
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-}
-
-extension DragGhostFrameColor {
-    var color: Color {
-        switch self {
-        case .white: .white
-        case .red: Color(red: 0.93, green: 0.13, blue: 0.11)
-        case .black: .black
-        }
-    }
-}
-
-/// Kropki z kolorami ramki; wybrana ma obwódkę w kolorze akcentu.
-struct DragGhostFrameDots: View {
-    @Binding var selection: String
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ForEach(DragGhostFrameColor.allCases, id: \.self) { choice in
-                Button { selection = choice.rawValue } label: {
-                    Circle()
-                        .fill(choice.color)
-                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.5))
-                        .frame(width: 12, height: 12)
-                        .padding(3)
-                        .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 1.5)
-                            .opacity(selection == choice.rawValue ? 1 : 0))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("\(choice.title) frame")
-                .accessibilityLabel("\(choice.title) frame")
-                .accessibilityAddTraits(selection == choice.rawValue ? .isSelected : [])
-            }
-        }
     }
 }

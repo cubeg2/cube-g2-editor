@@ -203,7 +203,7 @@ struct CanvasColorCards: View {
     }
 }
 
-private extension CanvasPaint {
+extension CanvasPaint {
     /// Kolor z próbnika systemu; krycie zostaje, bo ma własny suwak.
     mutating func setColor(_ color: Color) {
         guard let rgb = NSColor(color).usingColorSpace(.sRGB) else { return }
@@ -218,7 +218,7 @@ private extension CanvasPaint {
 
 /// Próbka koloru; klik otwiera systemowy próbnik. Własna, bo `ColorPicker` ma jasną
 /// oprawę, która na ciemnej stronie świeciła mocniej niż sam kolor.
-private struct ColorSwatch: View {
+struct ColorSwatch: View {
     let name: String
     let color: Color
     let onChange: (Color) -> Void
@@ -243,7 +243,7 @@ private struct ColorSwatch: View {
 
 /// Systemowe okno z kolorami, wspólne dla wszystkich próbek.
 @MainActor
-private final class ColorPanel: NSObject {
+final class ColorPanel: NSObject {
     static let shared = ColorPanel()
 
     private var onChange: ((Color) -> Void)?

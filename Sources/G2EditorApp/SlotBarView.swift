@@ -49,6 +49,8 @@ struct SlotBarView: View {
     /// the name, press Esc").
     @State private var editedName: String = ""
     @FocusState private var nameFocused: Bool
+    /// The number ⌘-click on Voices has just set, until the G2 answers how many voices it gave.
+    @State private var fittedVoices: Int?
     /// Tryb głosów w trakcie przeciągania okienka Voices — `nil`, gdy mysz puszczona.
     @State private var draggedVoiceMode: Int?
     /// "Oct" between Variations and Morph Groups — Settings ▸ Display, hidden by default.
@@ -235,6 +237,7 @@ struct SlotBarView: View {
                                                    }
                                                    draggedVoiceMode = nil
                                                })
+                             .simultaneousGesture(TapGesture().modifiers(.command).onEnded { fitVoices() })
                              .topBarCaptionAbove("Voices:")
             TopBarStepper(
                 canIncrement: index < G2VoiceMode.maxIndex,
@@ -244,9 +247,32 @@ struct SlotBarView: View {
             )
         }
         .help(assignedVoices(asked: index).map {
-            "The G2 plays this patch with \($0) of \(index) voices — the rest don't fit on its DSPs (see DSP Load)"
+            "The G2 plays this patch with \($0) of \(index) voices — the rest don't fit on its DSPs (see DSP Load). "
+                + "⌘-click the number to set the voices that fit."
         } ?? helpTip("Voice mode — Legato, Mono, or the number of voices",
-                     "Drag the number up or down to change it"))
+                     "Drag the number up or down to change it, ⌘-click it for as many voices as fit"))
+        .onChange(of: device.assignedVoices) { _, _ in correctFittedVoices() }
+    }
+
+    /// ⌘-click on the number: as many voices as fit on the DSPs (Kuba's idea, 2027-01-02). What the G2 itself gave
+    /// comes first, the estimate of DSP Load otherwise.
+    private func fitVoices() {
+        focusing {
+            let index = state.voiceModeIndex(slot: slot)
+            let given = assignedVoices(asked: index).flatMap { $0 > 0 ? $0 : nil }
+            let most = given ?? VoiceRequests.most(forSlot: slot, state: state, device: device)
+            guard most > 1 || index > 1, most != index else { return }
+            state.setVoiceMode(index: most, slot: slot)
+            fittedVoices = most
+        }
+    }
+
+    /// The G2 answers a moment later. If it gave fewer voices than the estimate promised, take its number.
+    private func correctFittedVoices() {
+        guard let fitted = fittedVoices else { return }
+        fittedVoices = nil
+        guard state.voiceModeIndex(slot: slot) == fitted, let given = assignedVoices(asked: fitted), given > 0 else { return }
+        state.setVoiceMode(index: given, slot: slot, undoable: false)
     }
 
     /// Ile głosów Nord dał temu slotowi, gdy to MNIEJ niż zamówione — jak „4 (6)" w pasku

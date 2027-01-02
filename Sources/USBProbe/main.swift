@@ -20,6 +20,7 @@
 //   swift run USBProbe --paramtest-slot D       # czy ParamDump zmienia stan urządzenia
 //   swift run USBProbe --deletetest-slot D      # DeleteModule/DeleteCable krok po kroku
 //   swift run USBProbe --livetest-slot D        # SetParam bez ACK — skutek real-time
+//   swift run USBProbe --focustest-slot A       # puts modules in focus on the G2 and asks it which one it has
 //   swift run USBProbe --unfocusedtest-slot B   # SetParam to a slot that is not selected (focus on another one)
 //   swift run USBProbe --fadetest-slot D        # fader wariacji: ile zmian/s Nord przyjmuje (ucho)
 //   swift run USBProbe --listen 20              # podsłuch: co Nord nadaje SAM (gałka, slot, VU)
@@ -580,6 +581,9 @@ let liveTestSlot = slotArgument("--livetest-slot")
 /// setting) for a slot that is not the selected one? `--focus B` = the same with the slot selected, for comparison;
 /// `--many` = up to 60 modules per area. Reads the slot back and restores it. Playing slots are left alone.
 let unfocusedTestSlot = slotArgument("--unfocusedtest-slot")
+/// `--focustest-slot A` — puts a few modules in focus (`0x2F`), asks the G2 after each which one it has (`0x2E`) and
+/// gives the first focus back. Selects the slot; the patch itself is not touched.
+let focusTestSlot = slotArgument("--focustest-slot")
 let labelTestSlot = slotArgument("--labeltest-slot")
 let morphNameTestSlot = slotArgument("--morphnametest-slot")
 let listenSeconds: Double? = {
@@ -2927,6 +2931,37 @@ do {
         print(restored.voiceModules.contains { $0.id == newID }
             ? "⚠️ Moduł testowy nadal w slocie \(letter)."
             : "✅ Slot \(letter) bez modułu testowego.")
+    } else if let slot = focusTestSlot {
+        /// The area, module and parameter in focus, as the G2 tells it.
+        func focusOnTheG2() async throws -> [UInt8]? {
+            let request: [UInt8] = await [0x01, 0x28 | slot, manager.slotVersion(slot), 0x2E]
+            let capture = try await manager.withPollingPaused {
+                try await manager.diagnoseCommand(name: "focus?", payload: request, listenSeconds: 0.5)
+            }
+            return capture.responses.last { $0.subCommand == G2UsbProtocol.subResponseParameterFocus }
+                .map { Array($0.payload.dropFirst().prefix(3)) }
+        }
+        try await manager.selectSlot(slot)
+        let before = try await focusOnTheG2()
+        print("\n--- MODULE IN FOCUS, slot \(slotLabel(Int(slot))): at first \(before.map(hexString) ?? "no answer") ---")
+        var hits = 0
+        var tries = 0
+        for area in PatchArea.allCases {
+            for module in patches[Int(slot)].modules(in: area).filter({ !$0.parameters.isEmpty }).prefix(5) {
+                let paramIndex = tries % 2 == 0 ? 0 : module.parameters.count - 1
+                try await manager.focusParameter(slot: slot, area: area, moduleID: module.id, paramIndex: paramIndex)
+                let answer = try await focusOnTheG2()
+                let wanted = [area.rawValue, UInt8(module.id), UInt8(paramIndex)]
+                tries += 1
+                hits += answer == wanted ? 1 : 0
+                print("\(answer == wanted ? "✅" : "❌") \(area) \(module.label) id \(module.id) param \(paramIndex)"
+                    + " → \(answer.map(hexString) ?? "no answer")")
+            }
+        }
+        if let before, before.count == 3, let area = PatchArea(rawValue: before[0]) {
+            try await manager.focusParameter(slot: slot, area: area, moduleID: Int(before[1]), paramIndex: Int(before[2]))
+        }
+        print("In focus: \(hits) of \(tries)")
     } else if let slot = unfocusedTestSlot {
         let focus = slotArgument("--focus") ?? (slot == 0 ? 1 : 0)
         let letters = [slot, focus].map { Character(UnicodeScalar(65 + $0)) }

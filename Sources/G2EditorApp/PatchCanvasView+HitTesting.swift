@@ -560,13 +560,17 @@ extension PatchCanvasView {
                     ? d!.paramNames[btn.codeRef] : btn.text
                 // Przycisk Power (param "Active", g2ools ActiveMonitor: 0=Monitor,
                 // 1=Active) ma własne nazwy stanów, inne niż generyczny Off/On.
+                let name = buttonNames(of: module)?.names(of: btn.codeRef)?.first ?? ""
                 let opts: [String]? = fallback == "Active"
                     ? ["Monitor", "Active"]
+                    : !name.isEmpty
+                    // The whole name: a narrow button shows only its beginning.
+                    ? ["\(name): Off", "\(name): On"]
                     : (expandedButtonFlatLabel(btn.text) != btn.text
                         ? [expandedButtonFlatLabel(btn.text)]
                         : ["Off", "On"])
                 return ParamHoverHit(moduleID: module.id, paramIndex: btn.codeRef,
-                                     infoFunc: -1, paramName: fallback,
+                                     infoFunc: -1, paramName: name.isEmpty ? fallback : name,
                                      isKnob: false,
                                      displayOptions: opts,
                                      linkedTextField: nil,
@@ -597,8 +601,12 @@ extension PatchCanvasView {
                 // stąd wcześniejsze dymki „1", „2"… przy poprawnym „Sqr" dla ostatniego
                 // przycisku, który jako jedyny nie miał atrapy w danych.
                 let placeholderLabels = btn.buttonLabels.allSatisfy { Int($0) != nil }
-                let hovLabel: String = if !placeholderLabels,
-                                          btn.buttonLabels.indices.contains(hovIdx)
+                let hovLabel: String = if let names = buttonNames(of: module)?.names(of: btn.codeRef),
+                                          names.indices.contains(hovIdx), !names[hovIdx].isEmpty
+                {
+                    names[hovIdx]
+                } else if !placeholderLabels,
+                          btn.buttonLabels.indices.contains(hovIdx)
                 {
                     btn.buttonLabels[hovIdx]
                 } else if btn.infoFunc > 0 {

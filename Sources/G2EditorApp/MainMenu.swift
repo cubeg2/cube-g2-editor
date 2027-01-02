@@ -1138,7 +1138,7 @@ private struct UndoMenuButton: View {
     }
 }
 
-/// Cut / Copy / Paste / Delete / Select All dla modułów na kanwie.
+/// Cut / Copy / Paste / Paste Params / Delete / Select All dla modułów na kanwie.
 ///
 /// Każda pozycja NAJPIERW podaje polecenie łańcuchowi respondera i dopiero gdy nikt go
 /// nie przyjął, robi swoje. Bez tego ⌘C w polu nazwy patcha przestałoby kopiować tekst:
@@ -1153,34 +1153,42 @@ private struct EditPasteboardCommands: View {
     let selections: CanvasSelectionHub?
 
     var body: some View {
-        Button("Cut") { forward(#selector(NSText.cut(_:))) { cut() } }
+        Button("Cut") { forward(#selector(NSText.cut(_:))) { actions?.cut() } }
             .keyboardShortcut("x", modifiers: [.command])
             .disabled(state?.isLoaded != true)
 
-        Button("Copy") { forward(#selector(NSText.copy(_:))) { copy() } }
+        Button("Copy") { forward(#selector(NSText.copy(_:))) { actions?.copy() } }
             .keyboardShortcut("c", modifiers: [.command])
             .disabled(state?.isLoaded != true)
 
-        Button("Paste") { forward(#selector(NSText.paste(_:))) { paste() } }
+        Button("Paste") { forward(#selector(NSText.paste(_:))) { actions?.paste() } }
             .keyboardShortcut("v", modifiers: [.command])
             .disabled(state?.isLoaded != true)
+
+        // Only the values, onto modules of the same type: another module or another variation.
+        Button("Paste Params") {
+            if let window = NSApp.keyWindow, KeyEventScope.isTyping(in: window) { return }
+            actions?.pasteParams()
+        }
+        .shortcut(.pasteParams)
+        .disabled(state?.isLoaded != true)
 
         // Przy pisaniu nic nie robi — kursor w polu nie ma czego duplikować.
         Button("Duplicate") {
             if let window = NSApp.keyWindow, KeyEventScope.isTyping(in: window) { return }
-            duplicate()
+            actions?.duplicate()
         }
         .shortcut(.duplicateModules)
         .disabled(state?.isLoaded != true)
 
         // Bez skrótu: ⌫ jako skrót menu wyprzedziłby KAŻDE pole tekstowe w oknie
         // i zamiast kasować znak, kasowałby moduły.
-        Button("Delete", role: .destructive) { forward(#selector(NSText.delete(_:))) { delete() } }
+        Button("Delete", role: .destructive) { forward(#selector(NSText.delete(_:))) { actions?.delete() } }
             .disabled(state?.isLoaded != true)
 
         Divider()
 
-        Button("Select All") { forward(#selector(NSText.selectAll(_:))) { selectAll() } }
+        Button("Select All") { forward(#selector(NSText.selectAll(_:))) { actions?.selectAll() } }
             .keyboardShortcut("a", modifiers: [.command])
             .disabled(state?.isLoaded != true)
 
@@ -1220,61 +1228,9 @@ private struct EditPasteboardCommands: View {
         selections?.selection(for: area)
     }
 
-    private func copy() {
-        guard let state, let selection else { return }
-        let area = area
-        guard let content = G2ClipboardContent.make(modules: state.patch.modules(in: area),
-                                                    cables: state.patch.cables(in: area),
-                                                    ids: selection.targets,
-                                                    labels: state.patch.moduleLabels(in: area)) else { return }
-        content.writeToPasteboard()
-    }
-
-    private func cut() {
-        copy()
-        delete()
-    }
-
-    /// Jak ⌘V na kanwie: moduły zawisają przy kursorze, klik w kanwę je kładzie.
-    private func paste() {
-        guard let content = G2ClipboardContent.readFromPasteboard(), !content.modules.isEmpty else { return }
-        if let selection {
-            selection.pendingPaste = content
-        } else if let state, !ModuleRefusalAlert.shown(for: content.modules.map(\.typeID), area: area, state: state) {
-            state.pasteModules(content, area: area)
-        }
-    }
-
-    private func duplicate() {
-        guard let state, let selection else { return }
-        let targets = selection.targets
-        let types = state.patch.modules(in: area).filter { targets.contains($0.id) }.map(\.typeID)
-        if ModuleRefusalAlert.shown(for: types, area: area, state: state) { return }
-        let ids = state.duplicateModules(targets, area: area)
-        guard !ids.isEmpty else { return }
-        selection.clear()
-        selection.moduleIDs = ids
-    }
-
-    private func delete() {
-        guard let state, let selection else { return }
-        // Jak Delete na kanwie (`PatchCanvasView.deleteSelection`): same kable nie ruszają
-        // aktywnego modułu.
-        if !selection.cables.isEmpty {
-            state.disconnectCables(selection.cables, area: area)
-            selection.cables = []
-            guard !selection.moduleIDs.isEmpty else { return }
-        }
-        let targets = selection.targets
-        guard !targets.isEmpty else { return }
-        state.deleteModules(moduleIDs: targets, area: area)
-        selection.clear()
-    }
-
-    private func selectAll() {
-        guard let state, let selection else { return }
-        selection.moduleIDs = Set(state.patch.modules(in: area).map(\.id))
-        selection.activeID = nil
+    private var actions: CanvasEditActions? {
+        guard let state, let selection else { return nil }
+        return CanvasEditActions(state: state, area: area, selection: selection)
     }
 }
 

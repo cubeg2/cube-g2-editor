@@ -64,9 +64,7 @@ public struct SlotHeader: Equatable {
         let assignedMorphs = Set(patch.morphs(in: variation).map(\.morph))
         morphAssigned = (0 ..< G2Morph.count).map { assignedMorphs.contains($0) }
         morphNames = patch.morphNames
-        knobPageUsed = (0 ..< G2KnobPages.pageCount).map { page in
-            (0 ..< G2KnobPages.knobsPerPage).contains { patch.knobAssignment(page: page, slot: $0) != nil }
-        }
+        knobPageUsed = patch.knobPagesUsed
         faderStops = G2VariationFade.stops(of: patch)
         voiceModuleCount = patch.voiceModules.count
         fxModuleCount = patch.fxModules.count

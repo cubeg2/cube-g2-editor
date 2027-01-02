@@ -240,13 +240,19 @@ final class KnobAutoAssignTests: XCTestCase {
         XCTAssertEqual(used, [Page.c1])
     }
 
-    /// „All parameters": OscB ma 11 parametrów — osiem na A1, reszta razem na następnej stronie.
+    /// Every parameter of OscB: the buttons under the knobs take no places, so one page is enough.
+    /// A module with more than eight knobs goes on to the next page of its group.
     func testAllParametersSpillToTheNextPageOfTheGroup() throws {
         let options = G2KnobAutoAssign.Options(depth: .all)
-        let board = try G2KnobAutoAssign.plan(for: patch(), options: options)
-        XCTAssertEqual(knobs(of: ModuleID.osc, in: board).count, try def("OscB").paramNames.count)
-        XCTAssertEqual(pages(of: ModuleID.osc, in: board), [Page.a1, Page.a2])
-        assertNoParameterTwice(board)
+        let osc = try knobs(of: ModuleID.osc, in: G2KnobAutoAssign.plan(for: patch(), options: options))
+        XCTAssertEqual(osc.map(\.param), [0, 1, 3, 8, 6, 7, 5, 9])
+        XCTAssertEqual(Set(osc.map { $0.knob / G2KnobPages.knobsPerPage }), [Page.a1])
+
+        var mixed = try patch()
+        mixed.voiceModules[0] = try module(ModuleID.osc, "MixStereo", label: "Main mix")
+        let mixer = knobs(of: ModuleID.osc, in: G2KnobAutoAssign.plan(for: mixed, options: options))
+        XCTAssertEqual(mixer.count, 13)
+        XCTAssertEqual(Set(mixer.map { $0.knob / G2KnobPages.knobsPerPage }), [Page.a1, Page.a2])
     }
 
     // MARK: - Sekwencery

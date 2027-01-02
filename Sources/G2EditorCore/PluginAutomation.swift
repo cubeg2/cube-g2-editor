@@ -214,7 +214,8 @@ public enum PluginAutomation {
                               maxValue: G2ParameterText.maxValue(moduleTypeID: module.typeID,
                                                                  paramIndex: assignment.paramIndex),
                               text: G2ParameterText.value(paramIndex: assignment.paramIndex, value: value,
-                                                          module: module))
+                                                          module: module,
+                                                          names: patch.buttonNames(of: module, in: area)))
         }
         let variation = patch.activeVariation
         if assignment.moduleID == morphSettingsModule {

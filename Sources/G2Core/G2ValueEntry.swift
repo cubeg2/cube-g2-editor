@@ -16,15 +16,16 @@ public enum G2ValueEntry {
     /// - Liczba z jednostką — najbliższa pozycja w tej samej jednostce („500ms" trafi w „0.5s").
     /// - Sama liczba — w jednostce, którą gałka pokazuje teraz (`current`).
     ///
-    /// `nil`, gdy tekst nie pasuje do niczego.
+    /// Przecinek liczy się jak kropka („0,5"). `nil`, gdy tekst nie pasuje
+    /// do niczego: także z dopiskami („abc12", „1.2.3") i z liczbą poza skalą gałki.
     public static func value(for input: String, current: Int, in range: ClosedRange<Int>,
                              text: (Int) -> String) -> Int?
     {
-        let typed = input.trimmingCharacters(in: .whitespaces)
+        let typed = input.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         if typed.hasPrefix("("), typed.hasSuffix(")"),
            let raw = Int(typed.dropFirst().dropLast().trimmingCharacters(in: .whitespaces))
         {
-            return min(range.upperBound, max(range.lowerBound, raw))
+            return range.contains(raw) ? raw : nil
         }
 
         let texts = range.map { (value: $0, text: text($0)) }
@@ -33,17 +34,55 @@ public enum G2ValueEntry {
             return exact.value
         }
 
-        guard var wanted = Reading(typed) else { return nil }
+        guard var wanted = Reading(typed),
+              wanted.before.isEmpty || texts.contains(where: { Reading($0.text)?.before == wanted.before }),
+              wanted.after.isEmpty || texts.contains(where: { Reading($0.text)?.after.isEmpty == false })
+        else { return nil }
         if wanted.unit == .none, let shown = Reading(text(current)) {
-            wanted = Reading(number: wanted.number * shown.scale, unit: shown.unit, scale: shown.scale)
+            wanted.number *= shown.scale
+            wanted.unit = shown.unit
         }
-        var best: (value: Int, distance: Double)?
-        for candidate in texts {
-            guard let reading = Reading(candidate.text), reading.unit == wanted.unit else { continue }
-            let distance = abs(reading.number - wanted.number)
-            if distance < best?.distance ?? .infinity { best = (candidate.value, distance) }
+        let candidates = texts.compactMap { item -> (value: Int, number: Double)? in
+            guard let reading = Reading(item.text), reading.unit == wanted.unit else { return nil }
+            return (item.value, reading.number)
         }
-        return best?.value
+        guard let nearest = candidates.min(by: { abs($0.number - wanted.number) < abs($1.number - wanted.number) })
+        else { return nil }
+        // Past the end of the scale by more than its last step: not a value of this knob.
+        let numbers = Set(candidates.map(\.number)).sorted()
+        if let low = numbers.first, let high = numbers.last {
+            let lastStep = numbers.count > 1 ? high - numbers[numbers.count - 2] : 0
+            let firstStep = numbers.count > 1 ? numbers[1] - low : 0
+            guard wanted.number <= high + lastStep, wanted.number >= low - firstStep else { return nil }
+        }
+        return nearest.value
+    }
+
+    /// What a knob lets you type: the characters of its own readings, digits, and the units it shows.
+    public struct Filter: Equatable {
+        private let characters: Set<Character>
+        private let maxLength: Int
+
+        /// The typed text without the characters this knob never uses.
+        public func cleaned(_ typed: String) -> String {
+            String(typed.filter { characters.contains(Character($0.lowercased())) }.prefix(maxLength))
+        }
+
+        fileprivate init(texts: [String]) {
+            // The minus is always taken: without it "-5" would quietly become 5.
+            var characters = Set("0123456789()-., ")
+            for text in texts { characters.formUnion(text.lowercased()) }
+            let units = texts.compactMap { Reading($0)?.unit }
+            if units.contains(.time) { characters.formUnion("ms") }
+            if units.contains(.frequency) { characters.formUnion("khz") }
+            self.characters = characters
+            let hasUnits = units.contains(.time) || units.contains(.frequency)
+            maxLength = max(texts.map(\.count).max() ?? 0, hasUnits ? 9 : 5)
+        }
+    }
+
+    public static func filter(in range: ClosedRange<Int>, text: (Int) -> String) -> Filter {
+        Filter(texts: range.map(text))
     }
 
     private static func compact(_ text: String) -> String {
@@ -58,16 +97,13 @@ public enum G2ValueEntry {
     /// Liczba z tekstu w jednostce podstawowej (sekundy, herce) i rodzaj tej jednostki.
     /// Liczy się pierwsza liczba: oscylator pisze „-12  +0" (półtony i odstrojenie).
     private struct Reading {
-        let number: Double
-        let unit: Unit
+        var number: Double
+        var unit: Unit
         /// Mnożnik, którym napis przeszedł na jednostkę podstawową („m" = 0.001).
         let scale: Double
-
-        init(number: Double, unit: Unit, scale: Double) {
-            self.number = number
-            self.unit = unit
-            self.scale = scale
-        }
+        /// What stands around the number, without spaces.
+        let before: String
+        let after: String
 
         init?(_ text: String) {
             // Bez `\d*\.?\d+`: na macOS 27 `range(of:options: .regularExpression)` z tym
@@ -89,7 +125,14 @@ public enum G2ValueEntry {
             case "k", "khz": (.frequency, 1000)
             default: (.other(suffix), 1)
             }
-            self.init(number: number * scale, unit: unit, scale: scale)
+            self.number = number * scale
+            self.unit = unit
+            self.scale = scale
+            before = compact(String(text[..<match.lowerBound]))
+            let rest = text[match.upperBound...]
+            // "1.2.3": the rest belongs to the same broken number.
+            if rest.hasPrefix(".") { return nil }
+            after = compact(String(rest))
         }
     }
 }

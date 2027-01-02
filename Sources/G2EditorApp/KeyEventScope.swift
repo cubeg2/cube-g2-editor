@@ -10,7 +10,9 @@ import AppKit
 
 enum KeyEventScope {
     /// The Add Module window is open (or opening): every key belongs to it → `QuickAddModel`.
-    static var quickAddOpen = false
+    /// Held weakly: if the canvas goes away with the window still open, the keys are free again.
+    weak static var quickAdd: QuickAddModel?
+    static var quickAddOpen: Bool { quickAdd != nil }
 
     /// Czy klawisz należy do czegoś, co ma pierwszeństwo przed skrótami patcha.
     ///

@@ -236,9 +236,11 @@ struct ParameterOverviewPanel: View {
     /// dwie kolumny (`SetSize(0x6e, 13)` w Knob Floater Overview (SetupState)), ale
     /// dopiero pełna seria daje myślnikom `ModuleRunLabel` prawdziwy zasięg.
     private func moduleNameWidth(_ slot: Int, items: [ParameterPagePresentation]) -> CGFloat {
-        let run = CGFloat(ParameterPagePresentation.moduleRunLength(from: slot, in: items))
-        return run * ParameterOverviewMetrics.cellWidth
-            + (run - 1) * ParameterOverviewMetrics.cellSpacing
+        Self.width(ofColumns: ParameterPagePresentation.moduleRunLength(from: slot, in: items))
+    }
+
+    private static func width(ofColumns columns: Int) -> CGFloat {
+        CGFloat(columns) * ParameterOverviewMetrics.cellWidth + CGFloat(columns - 1) * ParameterOverviewMetrics.cellSpacing
     }
 
     private func overviewCell(page: Int, slot: Int,
@@ -247,10 +249,8 @@ struct ParameterOverviewPanel: View {
         let index = G2KnobPages.knobIndex(page: page, slot: slot)
         let item = items[slot]
         let nameWidth = moduleNameWidth(slot, items: items)
-        let moduleName = ParameterPagePresentation.showsModuleName(at: slot, in: items)
-            ? ModuleRunLabel.text(item.moduleName, width: nameWidth,
-                                  size: ParameterOverviewMetrics.labelFont)
-            : ""
+        let moduleName = ParameterPagePresentation.moduleLabel(at: slot, in: items, width: Self.width(ofColumns:),
+                                                               size: ParameterOverviewMetrics.labelFont)
         let displayedParam = showsButtons && item.buttonParamIndex != nil
             ? item.buttonParamIndex : item.knobParamIndex
         let name = displayName(item, paramIndex: displayedParam)
@@ -262,7 +262,8 @@ struct ParameterOverviewPanel: View {
                 .foregroundStyle(UIColor.panelText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(width: nameWidth, height: ParameterOverviewMetrics.moduleNameHeight)
+                .frame(width: nameWidth, height: ParameterOverviewMetrics.moduleNameHeight,
+                       alignment: nameWidth > ParameterOverviewMetrics.cellWidth ? .leading : .center)
                 .frame(width: ParameterOverviewMetrics.displayWidth, alignment: .leading)
 
             ParameterOverviewDisplay(name: name)

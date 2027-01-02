@@ -1,3 +1,35 @@
+## 1.0.1 — January 2, 2027
+**Sorry for another update so soon, guys and girls! I still had a few things to fix and improve.** You can blame xav from electro-music for some of it ;-) Thank you, xav!
+
+Here is everything new in 1.0.1:
+
+**xav's ideas:**
+- **The knobs of the G2 follow the module you click.** Press Patch on the G2, then click a module in the editor: the knobs and displays show that module. Shift + arrow keys take you to the next module.
+- **Knobs in the right order.** When you assign a whole module, the most important knobs come first and each button sits under its own knob: Mute under the level of its channel, and a whole FltNord, with Resonance, on one page. Auto Assign does the same.
+- **Paste Params has a shortcut: ⌘E.** Copy modules with ⌘C, go to another variation and press ⌘E: only the values are copied. It also works between modules of the same type.
+- **Your own names on buttons.** Right-click a Mute button of a mixer, a switch or its knob and choose Edit Name: "Kick" instead of "Ch 1", up to 7 letters. The names saved in a patch are now shown on the modules and in Parameter Pages. A narrow button, as in MixFader, shows the beginning; the tooltip and the G2 show the whole name.
+
+**Also new:**
+- **As many voices as fit.** ⌘-click the number under Voices and the editor sets the most voices your G2 can play with this patch. When the number is orange because you asked for too many, ⌘-click lowers it to what fits.
+- **It's easier to see what you are editing.** The module you clicked has a pulsing white frame, and the knob you turn has an orange one, only while you turn it.
+- **Your own frames.** Settings ▸ Display ▸ Frames: color, width, dashes and pulse for clicked modules, selected modules, knobs and dragged modules.
+- **Assign menus show which pages are taken:** a page that already has something on it says (used).
+- **One selection at a time.** Selecting modules in the Voice area clears the selection in FX, and the other way round: what you see marked is what ⌘C and Delete take.
+- **Hold an arrow to keep going.** The arrows under knobs and faders, the octaves of SeqNote, the DrumSynth presets and the arrows beside lists go on until you release the mouse button. One ⌘Z takes the whole change of a knob or fader back.
+- **Typing a knob value is stricter.** Double-click a knob, or right-click ▸ Enter Value…: the field takes only the characters that knob uses, and a value outside its scale shows "Value not allowed" with the allowed range. You can type 0,5 as well as 0.5.
+- **Color dots in the cable menu.** Right-click a cable ▸ Color shows each color before its name.
+
+**Fixes:**
+- ⌘A selects all modules again. xav was right, it did nothing.
+- Holding the arrow next to Voices no longer silences the G2 at every number on the way: only the last one is sent.
+- The small arrows (Voices, tempo, scale and others) no longer keep going after you release the mouse button.
+- Changing Voices or the category while you hear Init, or a sound from the Patch Mutator or the variation fader, no longer takes the G2 to variation 1, where its knobs stopped moving the ones on the screen.
+- Deleting a module from the middle of a chain of cables, or disconnecting a cable there, no longer cuts the signal of the inputs behind it: the editor joins the chain again.
+- Clicking the small arrows under a knob quickly no longer opens the field for typing a value. A double click on the knob itself still does.
+- The small arrows under a knob stop at the end of its scale, also on knobs with fewer positions, such as Threshold in Compress.
+- The Delete key removes the selected modules and cables, also on keyboards without a forward delete key.
+- In Parameter Overview and Parameter Pages the line next to a module's name ends at its last knob, as on the G2.
+
 ## 1.0 — January 1, 2027
 **Several G2s at once, a new Sequence Editor, dark looks, module descriptions and much more. Cube G2 Editor is no longer a beta.**
 

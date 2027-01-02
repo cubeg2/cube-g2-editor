@@ -364,8 +364,8 @@ public enum DragGhostStyle: String, CaseIterable, Sendable {
     }
 }
 
-/// Krycie, przyciemnienie i ramka przeciąganego modułu (`DragGhostStyle.picture`) — trzy
-/// suwaki w Settings ▸ Display. Zakresy kończą się tam, gdzie moduł przestaje być czytelny.
+/// Krycie i przyciemnienie przeciąganego modułu (`DragGhostStyle.picture`) — dwa
+/// suwaki w Settings ▸ Display; ramka → `CanvasFrame.dragged`. Zakresy kończą się tam, gdzie moduł przestaje być czytelny.
 public enum DragGhostLook {
     public static let opacityKey = "g2_drag_ghost_opacity"
     public static let opacityRange: ClosedRange<Double> = 0.2 ... 1
@@ -374,29 +374,87 @@ public enum DragGhostLook {
     public static let darkenKey = "g2_drag_ghost_darken"
     public static let darkenRange: ClosedRange<Double> = 0 ... 0.7
     public static let defaultDarken = 0.0
-
-    /// Grubość ramki w punktach, niezależnie od zoomu. 0 = bez ramki.
-    public static let frameWidthKey = "g2_drag_ghost_frame_width"
-    public static let frameWidthRange: ClosedRange<Double> = 0 ... 4
-    public static let frameWidthStep = 0.5
-    public static let defaultFrameWidth = 2.0
 }
 
-/// Kolor ramki przeciąganego modułu — trzy kropki w Settings ▸ Display.
-public enum DragGhostFrameColor: String, CaseIterable, Sendable {
-    case white
-    case red
-    case black
-
-    public static let storageKey = "g2_drag_ghost_frame_color"
-    public static let defaultColor = DragGhostFrameColor.red
+/// A frame on the canvas with its own color, width, dashes and pulse (Settings ▸ Display ▸ Frames;
+/// ours, not Clavia's). Widths are canvas points, so the frames grow with the zoom; only the dragged
+/// module keeps screen points.
+public enum CanvasFrame: String, CaseIterable, Sendable {
+    /// The module clicked last.
+    case clicked
+    /// Modules selected together.
+    case selected
+    /// The knob being turned, with the mouse or on the G2.
+    case knob
+    /// The module dragged from the library.
+    case dragged
 
     public var title: String {
         switch self {
-        case .white: "White"
-        case .red: "Red"
-        case .black: "Black"
+        case .clicked: "Clicked"
+        case .selected: "Selected"
+        case .knob: "Knob"
+        case .dragged: "Dragged"
         }
+    }
+
+    /// The dragged module keeps the keys it had before the other frames got settings.
+    public var colorKey: String {
+        self == .dragged ? "g2_drag_ghost_frame_color" : "g2_frame_\(rawValue)_color"
+    }
+
+    public var widthKey: String {
+        self == .dragged ? "g2_drag_ghost_frame_width" : "g2_frame_\(rawValue)_width"
+    }
+
+    public var dashedKey: String { "g2_frame_\(rawValue)_dashed" }
+    public var pulsesKey: String { "g2_frame_\(rawValue)_pulses" }
+
+    /// `nil`: the color comes from the look of the canvas.
+    public var defaultColor: CanvasPaint? {
+        switch self {
+        case .clicked: CanvasPaint(red: 0xFF, green: 0xFF, blue: 0xFF)
+        case .selected: nil
+        case .knob: CanvasPaint(red: 0xFF, green: 0x8C, blue: 0x00)
+        case .dragged: CanvasPaint(red: 0xED, green: 0x21, blue: 0x1C)
+        }
+    }
+
+    public var defaultWidth: Double {
+        switch self {
+        case .clicked: 1.5
+        case .selected: 0.8
+        case .knob, .dragged: 2
+        }
+    }
+
+    public var isDashedByDefault: Bool { self == .selected }
+    public var pulsesByDefault: Bool { self == .clicked }
+
+    /// 0 = no frame. Selected modules and the turned knob must stay visible.
+    public var widthRange: ClosedRange<Double> {
+        switch self {
+        case .clicked, .dragged: 0 ... 4
+        case .selected: 0.4 ... 3
+        case .knob: 0.5 ... 4
+        }
+    }
+
+    public var widthStep: Double { self == .selected ? 0.2 : 0.5 }
+
+    /// The stored color, or the default when nothing readable is stored.
+    public func color(stored text: String) -> CanvasPaint? {
+        switch text {
+        // Until 2027-01-02 the dragged module had three named colors.
+        case "white": CanvasPaint(red: 0xFF, green: 0xFF, blue: 0xFF)
+        case "black": CanvasPaint(red: 0, green: 0, blue: 0)
+        default: CanvasPaint(text) ?? defaultColor
+        }
+    }
+
+    /// Dashes grow with the width, so that a thick frame does not turn into dots.
+    public static func dash(width: Double) -> [Double] {
+        [max(3, 2.5 * width), max(2, 2 * width)]
     }
 }
 

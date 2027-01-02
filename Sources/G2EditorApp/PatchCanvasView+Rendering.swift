@@ -160,7 +160,8 @@ extension PatchCanvasView {
             },
             knobStyle: knobStyle,
             panelShading: panelShading,
-            theme: theme.identity
+            theme: theme.identity,
+            buttonNames: buttonNames(of: module)
         )
     }
 
@@ -196,11 +197,11 @@ extension PatchCanvasView {
 
     // MARK: - Selection helpers
 
-    /// Ramki zaznaczonych modułów (pt kanwy); w trakcie przeciągania jadą za myszą.
-    func selectionFrameRects() -> [CGRect] {
+    /// Prostokąty modułów, które mają dostać ramkę (pt kanwy); w trakcie przeciągania jadą za myszą.
+    func frameRects(of ids: Set<Int>) -> [CGRect] {
         let ro = rowOffset
         let mods = modules
-        return mods.filter { selectedModuleIDs.contains($0.id) }.map { module in
+        return mods.filter { ids.contains($0.id) }.map { module in
             var rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
             if let drag = moduleDrag,
@@ -208,7 +209,7 @@ extension PatchCanvasView {
             {
                 rect = rect.offsetBy(dx: drag.dragOffset.width, dy: drag.dragOffset.height)
             }
-            return rect.insetBy(dx: -1.0, dy: -1.0)
+            return rect
         }
     }
 
@@ -217,8 +218,9 @@ extension PatchCanvasView {
         let rect = CGRect(x: min(start.x, current.x), y: min(start.y, current.y),
                           width: abs(current.x - start.x), height: abs(current.y - start.y))
         guard rect.width > 1 || rect.height > 1 else { return }
-        ctx.fill(Path(rect), with: .color(theme.selectionFrame.opacity(0.05)))
-        ctx.stroke(Path(rect), with: .color(theme.selectionFrame.opacity(0.75)),
+        let color = theme.selectionColor
+        ctx.fill(Path(rect), with: .color(color.opacity(0.05)))
+        ctx.stroke(Path(rect), with: .color(color.opacity(0.75)),
                    style: StrokeStyle(lineWidth: 0.5, dash: [3, 2]))
     }
 
@@ -1424,6 +1426,7 @@ extension PatchCanvasView {
         // ── ButtonText ─────────────────────────────────────────────────────────
         // Gdy codeRef wskazuje na parametr "Active" → ikona power zamiast tekstu.
         // Gdy text=="" → step-button (checkbox) bez etykiety.
+        let ownNames = buttonNames(of: module)
         for btn in ui.buttonsText {
             let value = btn.codeRef < module.parameters.count
                 ? module.parameters[btn.codeRef] : 0
@@ -1536,6 +1539,10 @@ extension PatchCanvasView {
             PanelFace.raised(ctx, btnRect, cornerRadius: corner,
                              fill: bg, border: .black.opacity(borderOpacity), shaded: panelShading, theme: theme)
 
+            if let name = ownNames?.names(of: btn.codeRef)?.first {
+                drawButtonName(ctx, name, in: btnRect, color: effectiveOn ? theme.buttonText : inactiveText)
+                continue
+            }
             ctx.draw(
                 Text(btn.text)
                     .font(.system(size: UIFont.buttonLabel, weight: .bold))
@@ -1584,8 +1591,11 @@ extension PatchCanvasView {
                 // zawsze fałszywy. Usunięta 2026-08-28.
                 let vectorInfoFuncs: Set = [58, 83, 84, 106, 136, 155, 156, 164, 165]
 
-                if i < btn.buttonLabels.count,
-                   !(vectorInfoFuncs.contains(btn.infoFunc) && Int(btn.buttonLabels[i]) != nil)
+                if let names = ownNames?.names(of: btn.codeRef), names.indices.contains(i) {
+                    drawButtonName(ctx, names[i], in: br, color: iconColor)
+
+                } else if i < btn.buttonLabels.count,
+                          !(vectorInfoFuncs.contains(btn.infoFunc) && Int(btn.buttonLabels[i]) != nil)
                 {
                     // ── Etykiety tekstowe — priorytet nad ikonami wektorowymi ─
                     // (gdy .txt dostarcza Text:"BR,HP,BP,LP" itp., używamy tekstu).

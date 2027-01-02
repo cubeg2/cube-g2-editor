@@ -90,26 +90,25 @@ struct ParameterPagesPanel: View {
     }
 
     /// Nazwa modułu zajmuje **całą serię** gałek tego modułu. Oryginał rozciąga ją
-    /// najwyżej na dwie kolumny (`SetSize(0x37|0x6e, 13)`); u nas idzie do końca serii,
-    /// bo dopiero wtedy myślniki `ModuleRunLabel` pokazują jej prawdziwy zasięg.
+    /// najwyżej na dwie kolumny (`SetSize(0x37|0x6e, 13)`); u nas długa nazwa może zająć też
+    /// wolne pola za nią, a myślniki kończą się nad ostatnią gałką (`moduleLabel`).
     private func moduleNameWidth(_ slot: Int, items: [ParameterPagePresentation]) -> CGFloat {
-        let run = CGFloat(ParameterPagePresentation.moduleRunLength(from: slot, in: items))
-        return run * ParameterPageMetrics.slotWidth
-            + (run - 1) * ParameterPageMetrics.slotSpacing
+        Self.width(ofColumns: ParameterPagePresentation.moduleRunLength(from: slot, in: items))
+    }
+
+    private static func width(ofColumns columns: Int) -> CGFloat {
+        CGFloat(columns) * ParameterPageMetrics.slotWidth + CGFloat(columns - 1) * ParameterPageMetrics.slotSpacing
     }
 
     private func knobSlot(_ slot: Int, items: [ParameterPagePresentation]) -> some View {
         let index = G2KnobPages.knobIndex(page: state.focusedParameterPage, slot: slot)
         let item = items[slot]
         let nameWidth = moduleNameWidth(slot, items: items)
-        let moduleName = ParameterPagePresentation.showsModuleName(at: slot, in: items)
-            ? ModuleRunLabel.text(item.moduleName, width: nameWidth,
-                                  size: ParameterPageMetrics.labelFont)
-            : ""
+        let moduleName = ParameterPagePresentation.moduleLabel(at: slot, in: items, width: Self.width(ofColumns:),
+                                                               size: ParameterPageMetrics.labelFont)
 
         return ZStack(alignment: .topLeading) {
-            // Wewnętrzna ramka obejmuje całą serię gałek modułu i centruje w niej
-            // nazwę; zewnętrzna rezerwuje w layoucie tylko własną kolumnę, więc
+            // Wewnętrzna ramka obejmuje całą serię gałek modułu; zewnętrzna rezerwuje w layoucie tylko własną kolumnę, więc
             // nadmiar wchodzi na puste pola sąsiadów.
             Text(moduleName)
                 .font(.system(size: ParameterPageMetrics.labelFont, weight: .semibold))
@@ -117,7 +116,8 @@ struct ParameterPagesPanel: View {
                 .foregroundStyle(UIColor.panelText)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(width: nameWidth, height: ParameterPageMetrics.moduleNameHeight)
+                .frame(width: nameWidth, height: ParameterPageMetrics.moduleNameHeight,
+                       alignment: nameWidth > ParameterPageMetrics.slotWidth ? .leading : .center)
                 .frame(width: ParameterPageMetrics.slotWidth, alignment: .leading)
 
             ParameterPageDisplay(name: item.parameterName, value: item.valueText)
@@ -340,11 +340,21 @@ struct ParameterPagePresentation {
         return row[slot - 1].moduleRef != ref
     }
 
-    /// Na ile kolumn rozciąga się nazwa modułu i jej myślniki: własna seria gałek
-    /// tego modułu plus następujące po niej wolne pola, do miejsca, gdzie zaczyna się
-    /// kolejna nazwa (także tego samego modułu, po przerwie). Oryginał sięga tak samo
-    /// (nazwa wchodzi na sąsiada, który własnej nie pisze), tylko zatrzymuje się
-    /// po drugiej kolumnie.
+    /// The name of a module with its dashes: they end above its last knob, as on the G2 (Kuba, 2027-01-02).
+    @MainActor
+    static func moduleLabel(at slot: Int, in row: [ParameterPagePresentation], width: (_ columns: Int) -> CGFloat,
+                            size: CGFloat) -> String
+    {
+        guard showsModuleName(at: slot, in: row) else { return "" }
+        var knobs = 1
+        while row.indices.contains(slot + knobs), row[slot + knobs].moduleRef == row[slot].moduleRef {
+            knobs += 1
+        }
+        return ModuleRunLabel.text(row[slot].moduleName, width: width(knobs), size: size)
+    }
+
+    /// How many columns a long name may take: the knobs of the module and the free places after them, up to the next
+    /// name (also of the same module, after a gap).
     static func moduleRunLength(from slot: Int, in row: [ParameterPagePresentation]) -> Int {
         guard row.indices.contains(slot), row[slot].moduleRef != nil else { return 1 }
         var length = 1
@@ -393,7 +403,6 @@ enum ParameterPagePresentationResolver {
         }
 
         let definition = ModuleDatabase.module(id: module.typeID)
-        let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID)
         let baseName = module.label.isEmpty
             ? (definition?.shortName ?? "Module \(module.id)") : module.label
         let moduleName = state.showsGlobalParameterPages
@@ -402,8 +411,9 @@ enum ParameterPagePresentationResolver {
                                      definition: definition)
         let knobValue = module.parameters.indices.contains(assignment.paramIndex)
             ? module.parameters[assignment.paramIndex] : nil
+        let names = patch.buttonNames(of: module, in: area)
         let knobValueText = knobValue.map {
-            formattedValue(paramIndex: assignment.paramIndex, value: $0, module: module, ui: ui)
+            G2ParameterText.value(paramIndex: assignment.paramIndex, value: $0, module: module, names: names)
         } ?? ""
         let ref = ParameterPageModuleRef(slot: assignment.slot, location: assignment.location,
                                          moduleID: module.id)
@@ -428,7 +438,7 @@ enum ParameterPagePresentationResolver {
 
         let buttonValue = module.parameters[buttonParam]
         let button = buttonDetails(paramIndex: buttonParam, value: buttonValue,
-                                   moduleTypeID: module.typeID, definition: definition, ui: ui)
+                                   moduleTypeID: module.typeID, definition: definition, names: names)
         item.buttonParamIndex = buttonParam
         item.buttonName = parameterName(at: buttonParam, moduleTypeID: module.typeID,
                                         definition: definition)
@@ -559,17 +569,13 @@ enum ParameterPagePresentationResolver {
         G2ParameterText.name(moduleTypeID: moduleTypeID, paramIndex: index)
     }
 
-    private static func formattedValue(paramIndex: Int, value: Int, module: G2Module,
-                                       ui _: ModuleUIDef?) -> String
-    {
-        G2ParameterText.value(paramIndex: paramIndex, value: value, module: module)
-    }
-
     private static func buttonDetails(paramIndex: Int, value: Int, moduleTypeID: Int,
-                                      definition: ModuleDef?, ui _: ModuleUIDef?)
+                                      definition: ModuleDef?, names: G2ButtonNames?)
         -> (text: String, valueCount: Int)
     {
-        if let options = G2ParameterText.buttonOptions(moduleTypeID: moduleTypeID, paramIndex: paramIndex) {
+        if let options = G2ParameterText.buttonOptions(moduleTypeID: moduleTypeID, paramIndex: paramIndex,
+                                                       names: names)
+        {
             return (options.text(for: value), options.count)
         }
         return (parameterName(at: paramIndex, moduleTypeID: moduleTypeID, definition: definition), 2)

@@ -37,7 +37,7 @@ struct ColorPresetsMenu: View {
         let looks = mine.filter { $0.settings != nil }
         HStack(spacing: 6) {
             Text("Preset")
-            TopBarButton(content: .icon("chevron.left")) { step(-1, in: ready + mine, from: current) }
+            TopBarButton(content: .icon("chevron.left"), repeats: true) { step(-1, in: ready + mine, from: current) }
                 .help("Previous preset")
             Menu(current?.name ?? "Custom") {
                 ForEach(ready) { item($0, current: current) }
@@ -68,7 +68,7 @@ struct ColorPresetsMenu: View {
             .controlSize(.small)
             .frame(width: 130)
             .help("Ready-made colors, your own ones and your whole looks. Colors fit both dark looks.")
-            TopBarButton(content: .icon("chevron.right")) { step(1, in: ready + mine, from: current) }
+            TopBarButton(content: .icon("chevron.right"), repeats: true) { step(1, in: ready + mine, from: current) }
                 .help("Next preset")
             TopBarButton(content: .text("Save…")) {
                 name = current.flatMap { mine.contains($0) ? $0.name : nil } ?? ""

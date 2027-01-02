@@ -118,16 +118,18 @@ struct KeyboardPanel: View {
 
     private func scrollButton(_ symbol: String, by semitones: Int, hint: String) -> some View {
         let target = lowestNote + semitones
-        return Button {
+        let isEnabled = target >= 0 && target <= Self.highestStart
+        return RepeatPressButton(interval: PressRepeat.listInterval, action: {
+            guard isEnabled else { return }
             lowestNote = Self.clampedStart(target)
             // Przycisk oktawy przesuwa też litery — inaczej widok jedzie, a litery grają
             // dalej starą oktawę.
             if abs(semitones) == 12 { typing.shiftOctave(semitones) }
-        } label: {
-            Image(systemName: symbol).font(.system(size: 9))
-        }
-        .buttonStyle(.borderless)
-        .disabled(target < 0 || target > Self.highestStart)
+        }, label: {
+            Image(systemName: symbol)
+                .font(.system(size: 9))
+                .foregroundStyle(isEnabled ? .secondary : .tertiary)
+        })
         .help(hint)
     }
 

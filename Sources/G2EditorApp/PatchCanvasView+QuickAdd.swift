@@ -63,7 +63,7 @@ final class QuickAddModel {
         self.onAdd = onAdd
         self.onCancel = onCancel
         results = search()
-        KeyEventScope.quickAddOpen = true
+        KeyEventScope.quickAdd = self
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
         }
@@ -73,7 +73,7 @@ final class QuickAddModel {
     func close() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
-        KeyEventScope.quickAddOpen = false
+        KeyEventScope.quickAdd = nil
     }
 
     func add(_ typeID: Int?) {

@@ -18,6 +18,7 @@ extension PatchCanvasView {
                     && rubberBandStart == nil && stepPaint == nil && controlPressStart == nil
                 {
                     onCanvasPress?()
+                    showsKeyFocus = false
                     let shiftHeld = NSEvent.modifierFlags.contains(.shift)
                     if let conn = findConnector(at: startLP) {
                         let optionHeld = NSEvent.modifierFlags.contains(.option)
@@ -44,6 +45,9 @@ extension PatchCanvasView {
                             // Domyślnie → zawsze nowy kabel (też gdy Option ale brak kabli)
                             connectorDrag = ConnectorDragState(source: conn, tipPt: curLP)
                         }
+                    } else if isArrow(at: startLP) {
+                        // A hand that moves while holding an arrow does not turn the knob beside it.
+                        controlPressStart = startLP
                     } else if let hit = findKnob(at: startLP) {
                         // Option na gałce = zmiana ZAKRESU MORFU z focusem, nie wartości
                         // parametru (oryginał: `gLockMode == 2`) → [[Docs/ui/morphs]].
@@ -279,7 +283,7 @@ extension PatchCanvasView {
                 // Trafienie liczy się z punktu wciśnięcia, więc sprawdzamy je raz — przy
                 // samym mouseDown. Wcześniej przy KAŻDYM ruchu myszy (np. kręcąc gałką)
                 // przeszukiwaliśmy od nowa wszystkie moduły, choć wynik nie mógł się zmienić.
-                guard g.translation == .zero, incDecHold == nil,
+                guard g.isPressStart, incDecHold == nil,
                       selection.pendingPaste == nil else { return }
                 let lp = CGPoint(x: g.startLocation.x / zoom, y: g.startLocation.y / zoom)
                 guard let hit = findIncDecButton(at: lp) else { return }
@@ -296,7 +300,7 @@ extension PatchCanvasView {
             }
     }
 
-    private func findIncDecButton(at point: CGPoint) -> IncDecHoldState? {
+    func findIncDecButton(at point: CGPoint) -> IncDecHoldState? {
         let ro = rowOffset
         let mods = modules
         for module in mods {
@@ -339,8 +343,8 @@ extension PatchCanvasView {
         return hit.codeRef < module.parameters.count ? module.parameters[hit.codeRef] : 0
     }
 
-    /// Opóźnienie startowe 350ms (żeby zwykły klik nie dorzucił drugiego kroku), potem
-    /// powtarzanie co 90ms aż do puszczenia (stopIncDecRepeat, wołane z onEnded gestury).
+    /// Opóźnienie startowe (żeby zwykły klik nie dorzucił drugiego kroku), potem powtarzanie aż do
+    /// puszczenia (stopIncDecRepeat z onEnded gestury albo sama mysz, `PressRepeat`).
     ///
     /// `PatchCanvasView` to `struct` — `self` złapane przez `Task` jest ZAMROŻONĄ kopią
     /// z momentu wciśnięcia (wartość `patch` się nie zmienia wraz z odświeżeniami widoku).
@@ -350,15 +354,16 @@ extension PatchCanvasView {
     private func startIncDecRepeat(_ hit: IncDecHoldState, from startValue: Int) {
         incDecRepeatTask?.cancel()
         incDecRepeatTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(for: .seconds(PressRepeat.delay))
             var value = startValue
-            while !Task.isCancelled {
+            while !Task.isCancelled, PressRepeat.isMouseDown() {
                 value = hit.isUp
                     ? min(hit.range.upperBound, value + 1)
                     : max(hit.range.lowerBound, value - 1)
                 onParameterChange?(hit.moduleID, hit.codeRef, value)
-                try? await Task.sleep(nanoseconds: 90_000_000)
+                try? await Task.sleep(for: .seconds(PressRepeat.valueInterval))
             }
+            if !Task.isCancelled { stopIncDecRepeat() }
         }
     }
 
@@ -376,7 +381,7 @@ extension PatchCanvasView {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
             .onChanged { g in
                 // Jak w `incDecPressGesture`: szukamy przycisku tylko przy mouseDown.
-                guard g.translation == .zero, pushHold == nil,
+                guard g.isPressStart, pushHold == nil,
                       selection.pendingPaste == nil else { return }
                 let lp = CGPoint(x: g.startLocation.x / zoom, y: g.startLocation.y / zoom)
                 guard let hit = findPushButton(at: lp) else { return }

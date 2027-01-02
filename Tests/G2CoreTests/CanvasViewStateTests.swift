@@ -41,17 +41,4 @@ final class CanvasViewStateTests: XCTestCase {
         state.showAllCables()
         XCTAssertTrue(state.effectiveHiddenCableColors.isEmpty)
     }
-
-    /// Przy widocznych obu obszarach klawisze kanwy ma dokładnie jeden z nich — ten pod kursorem.
-    func testOnlyTheSelectedAreaOwnsShortcutsInSplitView() {
-        let state = CanvasViewState()
-        XCTAssertTrue(state.ownsShortcuts(.voice))
-
-        state.toggleArea(.fx)
-        XCTAssertTrue(state.isSplit)
-        for area in [PatchArea.voice, .fx] {
-            state.selectedArea = area
-            XCTAssertEqual([PatchArea.voice, .fx].filter(state.ownsShortcuts), [area])
-        }
-    }
 }

@@ -1,6 +1,7 @@
 // MarchingAnts.swift
-// Dashed frames whose dashes run along the outline: the selected modules and the control with the
-// keyboard focus. Core Animation moves the dashes, so nothing in the app redraws while they run.
+// Dashed frames whose dashes run along the outline (the selected modules, the control being turned)
+// and the solid frame of the clicked module, which can pulse. Core Animation moves them, so nothing in
+// the app redraws while they run.
 // → [[Docs/ui/canvas-performance]]
 
 import AppKit
@@ -12,9 +13,12 @@ struct MarchingAnts: NSViewRepresentable {
     var cornerRadius: CGFloat = 0
     let color: Color
     let lineWidth: CGFloat
-    let dash: [CGFloat]
+    /// Empty: a solid frame that stands still.
+    var dash: [CGFloat] = []
     /// Points per second along the outline.
-    let speed: CGFloat
+    var speed: CGFloat = 1
+    /// The frame fades out and back in.
+    var pulses = false
     let zoom: CGFloat
 
     func makeNSView(context _: Context) -> MarchingAntsView { MarchingAntsView() }
@@ -67,6 +71,14 @@ final class MarchingAntsView: NSView {
             frame.contentsScale = scale
             frame.strokeColor = color
             frame.lineWidth = ants.lineWidth * zoom
+            if ants.pulses != (frame.animation(forKey: Self.pulseKey) != nil) {
+                if ants.pulses {
+                    frame.add(Self.pulse(), forKey: Self.pulseKey)
+                } else {
+                    frame.removeAnimation(forKey: Self.pulseKey)
+                }
+            }
+            guard !ants.dash.isEmpty else { continue }
             if frame.lineDashPattern != pattern || frame.animation(forKey: Self.key) == nil {
                 frame.lineDashPattern = pattern
                 frame.add(Self.march(period: period, speed: ants.speed, zoom: zoom), forKey: Self.key)
@@ -75,6 +87,20 @@ final class MarchingAntsView: NSView {
     }
 
     private static let key = "march"
+    private static let pulseKey = "pulse"
+
+    private static func pulse() -> CABasicAnimation {
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1
+        pulse.toValue = 0.25
+        pulse.duration = 0.7
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        pulse.isRemovedOnCompletion = false
+        pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        return pulse
+    }
 
     /// One pattern length per turn, so the loop has no seam. A negative phase runs with the outline, clockwise.
     private static func march(period: CGFloat, speed: CGFloat, zoom: CGFloat) -> CABasicAnimation {

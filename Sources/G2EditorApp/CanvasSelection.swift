@@ -18,16 +18,26 @@ import Observation
 @Observable
 final class CanvasSelection {
     /// Moduły objęte zaznaczeniem (gumka, ⇧-klik).
-    var moduleIDs: Set<Int> = []
+    var moduleIDs: Set<Int> = [] {
+        didSet { if !moduleIDs.isEmpty { other?.clear() } }
+    }
+
     /// Ostatnio kliknięty moduł — rysowany inaczej niż reszta zaznaczenia i cel poleceń,
     /// gdy zaznaczenia nie ma wcale.
     var activeID: Int?
     /// Kable zaznaczone ⇧-klikiem — Delete odpina je jak „Disconnect". Porównywane przez
     /// `connectsSameAs`, bo kabel nie ma własnego numeru.
-    var cables: [G2Cable] = []
+    var cables: [G2Cable] = [] {
+        didSet { if !cables.isEmpty { other?.clear() } }
+    }
+
     /// Moduły po ⌘V czekające na klik w kanwę — wiszą obrysami przy kursorze, klik je kładzie,
     /// Esc odkłada (jak u Clavii: wklejenie to przeciąganie zaczęte z klawiatury).
     var pendingPaste: G2ClipboardContent?
+
+    /// The other half of the window. Copy and Delete work in one area, so only one has a selection: what is marked is
+    /// what they take (Kuba, 2027-01-02).
+    @ObservationIgnored fileprivate weak var other: CanvasSelection?
 
     /// Goes up with every press of the Add Module key; the canvas opens the window at the pointer.
     var quickAddRequests = 0
@@ -44,9 +54,9 @@ final class CanvasSelection {
     }
 
     func clear() {
-        moduleIDs = []
-        activeID = nil
-        cables = []
+        if !moduleIDs.isEmpty { moduleIDs = [] }
+        if activeID != nil { activeID = nil }
+        if !cables.isEmpty { cables = [] }
     }
 
     /// ⇧-klik na kablu: dołącza go do zaznaczenia albo z niego wyjmuje.
@@ -67,6 +77,11 @@ final class CanvasSelection {
 final class CanvasSelectionHub {
     let voice = CanvasSelection()
     let fx = CanvasSelection()
+
+    init() {
+        voice.other = fx
+        fx.other = voice
+    }
 
     func selection(for area: PatchArea) -> CanvasSelection {
         area == .voice ? voice : fx

@@ -134,7 +134,8 @@ public enum PluginPages {
               module.parameters.indices.contains(param) else { return nil }
         let value = module.parameters[param]
         let name = G2ParameterText.name(moduleTypeID: module.typeID, paramIndex: param)
-        let text = G2ParameterText.buttonOptions(moduleTypeID: module.typeID, paramIndex: param)?.text(for: value)
+        let text = G2ParameterText.buttonOptions(moduleTypeID: module.typeID, paramIndex: param,
+                                                 names: state.slots[slot].buttonNames(of: module, in: area))?.text(for: value)
             ?? name
         return Button(name: name, text: text, active: value != 0)
     }

@@ -24,6 +24,24 @@ extension CableColor {
         case .white: Color(red: 0.90, green: 0.90, blue: 0.90)
         }
     }
+
+    /// The same dot before a name in a menu, as high as its capital letters. A menu takes only a ready `NSImage`
+    /// → `ModuleColorPalette.swatchImage`.
+    var menuDot: NSImage {
+        let fill = NSColor(swatch)
+        let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+            let dot = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
+            fill.setFill()
+            dot.fill()
+            // Keeps yellow and white apart from a light menu.
+            NSColor.black.withAlphaComponent(0.45).setStroke()
+            dot.lineWidth = 1
+            dot.stroke()
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
 }
 
 enum TopBarMetrics {
@@ -110,14 +128,20 @@ struct TopBarButton: View {
     var outline: Color?
     /// Colour of the symbol alone while the button is off (orange for the random tools, red for Clear).
     var iconTint: Color?
+    /// Arrows that step through a list: holding one keeps stepping.
+    var repeats = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            face
+        if repeats {
+            RepeatPressButton(interval: PressRepeat.listInterval, action: { if isEnabled { action() } }, label: { face })
+        } else {
+            Button(action: action) {
+                face
+            }
+            .buttonStyle(.plain)
+            .disabled(!isEnabled)
         }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
     }
 
     private var face: some View {
@@ -317,10 +341,30 @@ extension View {
     }
 }
 
+/// Holding an arrow: how soon it starts repeating and how fast it goes.
+enum PressRepeat {
+    static let delay: TimeInterval = 0.4
+    /// Values: a knob goes through its 128 positions in about ten seconds.
+    static let valueInterval: TimeInterval = 0.08
+    /// Lists (presets, search results, octaves): slow enough to stop on the right one.
+    static let listInterval: TimeInterval = 0.2
+
+    /// Whether the mouse button is still down, asked of the mouse itself: SwiftUI sometimes drops `onEnded` (#286).
+    static var isMouseDown: () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }
+}
+
 /// Przycisk z auto-powtarzaniem przy przytrzymaniu myszki.
 /// Pierwsze kliknięcie odpala akcję natychmiast; po 400 ms zaczyna powtarzać
 /// co 80 ms aż do zwolnienia przycisku myszy.
-private struct RepeatPressButton<Label: View>: View {
+///
+/// SwiftUI sometimes drops `onEnded` when the view changes under the pointer, and the arrow then
+/// went on by itself until the editor was restarted (Kuba, 2027-01-02). So each repeat also asks
+/// the mouse itself whether its button is still down.
+struct RepeatPressButton<Label: View>: View {
+    var interval = PressRepeat.valueInterval
+    /// Around the whole press, for a single undo step.
+    var onPress: () -> Void = {}
+    var onRelease: () -> Void = {}
     let action: () -> Void
     @ViewBuilder let label: () -> Label
 
@@ -344,23 +388,29 @@ private struct RepeatPressButton<Label: View>: View {
                     .onChanged { _ in
                         guard !pressing else { return }
                         pressing = true
+                        onPress()
                         action()
-                        scheduleRepeat(after: 0.4)
+                        scheduleRepeat(after: PressRepeat.delay)
                     }
-                    .onEnded { _ in
-                        pressing = false
-                        timer?.invalidate()
-                        timer = nil
-                    }
+                    .onEnded { _ in release() }
             )
+            .onDisappear { release() }
+    }
+
+    private func release() {
+        if pressing { onRelease() }
+        pressing = false
+        timer?.invalidate()
+        timer = nil
     }
 
     private func scheduleRepeat(after delay: TimeInterval) {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
             guard pressing else { return }
+            guard PressRepeat.isMouseDown() else { return release() }
             latest.run()
-            scheduleRepeat(after: 0.08)
+            scheduleRepeat(after: interval)
         }
     }
 }

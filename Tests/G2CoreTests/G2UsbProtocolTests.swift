@@ -601,6 +601,17 @@ final class G2UsbProtocolTests: XCTestCase {
                        [0x01, 0x2C, 0x41, 0x1E, 0x0E])
     }
 
+    /// Param Focus Dump (WriteStream): 0x2F, a zero, the area, the module, the parameter. No answer comes,
+    /// so the header is `COMMAND_WRITE_NO_RESP | COMMAND_SLOT` as in BVerhue's `S_SEL_PARAM`.
+    func testParameterFocusPayloadCarriesAreaModuleAndParameter() {
+        XCTAssertEqual(G2UsbProtocol.parameterFocusPayload(slot: 2, version: 0x12, area: .voice,
+                                                           moduleID: 5, paramIndex: 3),
+                       [0x01, 0x3A, 0x12, 0x2F, 0x00, 0x01, 0x05, 0x03])
+        XCTAssertEqual(G2UsbProtocol.parameterFocusPayload(slot: 0, version: 1, area: .fx,
+                                                           moduleID: 200, paramIndex: 0),
+                       [0x01, 0x38, 0x01, 0x2F, 0x00, 0x00, 0xC8, 0x00])
+    }
+
     func testParameterPageFocusRequestPayloads() {
         XCTAssertEqual(G2UsbProtocol.parameterPageFocusRequestPayload(slot: 1, version: 0x12),
                        [0x01, 0x29, 0x12, 0x58])

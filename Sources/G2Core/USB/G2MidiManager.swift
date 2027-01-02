@@ -947,6 +947,16 @@ public actor G2MidiManager {
         parameterPage = page
     }
 
+    /// `S_SEL_PARAM` (0x2F) — puts a module and its parameter in focus on the G2. No answer and no
+    /// waiting, as in `setParameterLive`.
+    /// **Verified on a real G2 (firmware 1.62) 2027-01-02:** 7 of 7, `USBProbe --focustest-slot`.
+    public func focusParameter(slot: UInt8, area: PatchArea, moduleID: Int, paramIndex: Int) throws {
+        guard transport != nil else { throw G2UsbError.notConnected }
+        try sendFrame(G2UsbProtocol.parameterFocusPayload(
+            slot: slot, version: slotVersions[Int(slot)], area: area, moduleID: moduleID, paramIndex: paramIndex
+        ))
+    }
+
     /// `S_SEL_GLOBAL_PAGE` (0x1E) — to samo dla stron globalnych performance'u.
     /// Komunikat systemowy, bo molekuła należy do performance'u, nie do patcha.
     /// ⚠️ **Wciąż niesprawdzone na sprzęcie** — test 2026-09-09 objął sam przełącznik

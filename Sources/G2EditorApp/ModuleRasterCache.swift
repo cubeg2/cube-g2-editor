@@ -31,7 +31,7 @@ import SwiftUI
 /// `activeModuleID`, `focusedMorph`, `patch.morphs`, `momentaryFlash`,
 /// `vocoderSelectedPreset`, `seqNoteZoomLevel`, `seqNoteScrollOffset`,
 /// `octaveButtonFlash`, `faderButtonFlash`, `incDecHold`; od 2026-09-26 `knobStyle` i `panelShading`,
-/// od 2026-12-30 `theme`.
+/// od 2026-12-30 `theme`, od 2027-01-02 `buttonNames`.
 struct ModuleRasterKey: Equatable {
     var module: G2Module
     /// Wysokość efektywna (do sąsiada z dołu) — zmienia się, gdy sąsiad się przesunie.
@@ -51,6 +51,7 @@ struct ModuleRasterKey: Equatable {
     var knobStyle: KnobLook
     var panelShading: Bool
     var theme: CanvasTheme.Identity
+    var buttonNames: G2ButtonNames?
 
     struct FaderFlash: Equatable {
         var codeRef: Int

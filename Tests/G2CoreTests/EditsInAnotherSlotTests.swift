@@ -17,7 +17,7 @@ private final class RecordingTransport: G2Transport {
 
     func write(_ frame: inout [UInt8], endpoint _: UInt8, timeout _: UInt32) -> (code: Int32, length: Int32) {
         written.append(frame)
-        guard frame[5] != 0x40, frame[5] != 0x43 else { return (0, Int32(frame.count)) }
+        guard frame[5] != 0x40, frame[5] != 0x43, frame[5] != 0x2F else { return (0, Int32(frame.count)) }
         let body: [UInt8] = frame[5] == 0x37
             ? [0x01, 0x08, 0x40, 0x36, frame[6] & 0x03, 0x03]
             : [0x01, 0x0C, 0x00, 0x7F]
@@ -59,6 +59,9 @@ final class EditsInAnotherSlotTests: XCTestCase {
     private let addModule: UInt8 = 0x30
     private let deleteModule: UInt8 = 0x32
     private let setParam: UInt8 = 0x40
+    private let parameterFocus: UInt8 = 0x2F
+    private let patchDescription: UInt8 = 0x21
+    private let selectVariation: UInt8 = 0x6A
 
     private func connected() async -> (DeviceConnection, RecordingTransport) {
         let transport = RecordingTransport()
@@ -77,6 +80,46 @@ final class EditsInAnotherSlotTests: XCTestCase {
         await device.awaitStructureSyncForTesting()
         try await Task.sleep(nanoseconds: 300_000_000)
         await device.awaitStructureSyncForTesting()
+    }
+
+    /// A held arrow next to Voices: the G2 used to get every number on the way and went silent at each one.
+    func testAHeldVoicesArrowSendsOnlyWhereItStopped() async throws {
+        let (device, transport) = await connected()
+        for voices in 2 ... 9 {
+            var description = G2PatchDescription()
+            description.voices = voices
+            device.sendPatchDescription(slot: 0, description: description)
+        }
+        XCTAssertFalse(transport.commands.contains(patchDescription), "the picking may still go on")
+        try await Task.sleep(for: .seconds(1))
+
+        let sent = transport.written.filter { $0[5] == patchDescription }
+        XCTAssertEqual(sent.count, 1)
+        var last = G2PatchDescription()
+        last.voices = 9
+        let body = try PatchParser.descriptionSectionBody(last)
+        XCTAssertEqual(sent.first.map { Array($0.dropFirst(8).prefix(body.count)) }, body)
+    }
+
+    /// The fader and the Mutator play a tenth sound, which the description cannot name: the G2 went to variation 1
+    /// and its knobs no longer moved those on the screen.
+    func testVoicesKeepTheSoundOfTheFader() async throws {
+        let (device, transport) = await connected()
+        var description = G2PatchDescription()
+        description.variation = G2Patch.mutatorVariation
+        device.sendPatchDescription(slot: 0, description: description)
+        try await Task.sleep(for: .seconds(1))
+        let sent = transport.written.filter { [patchDescription, selectVariation].contains($0[5]) }
+        XCTAssertEqual(sent.map { $0[5] }, [patchDescription, selectVariation])
+        XCTAssertEqual(sent.last?[6], UInt8(G2Patch.mutatorVariation))
+    }
+
+    func testTheVoicesOfASlotGoOutBeforeTheG2LeavesIt() async {
+        let (device, transport) = await connected()
+        device.sendPatchDescription(slot: 0, description: G2PatchDescription())
+        await device.selectTargetSlot(3)
+        let order = transport.commands.filter { [patchDescription, selectSlot].contains($0) }
+        XCTAssertEqual(order, [patchDescription, selectSlot])
     }
 
     /// The click that puts modules into slot D also moves the focus there; the G2 hears of the focus a moment later.
@@ -105,6 +148,39 @@ final class EditsInAnotherSlotTests: XCTestCase {
         XCTAssertEqual(transport.written.map { $0[3] & 0x03 }, [1, 2])
         XCTAssertEqual(transport.commands, [setParam, setParam], "no change of slots on the way")
         XCTAssertEqual(device.activeSlot, 0)
+    }
+
+    /// One click reports the module twice (the knob, then the module): the G2 hears of it once.
+    func testAClickPutsTheModuleInFocusOnce() async throws {
+        let (device, transport) = await connected()
+        device.sendParameterFocus(slot: 0, area: .voice, moduleID: 4, paramIndex: 0)
+        device.sendParameterFocus(slot: 0, area: .voice, moduleID: 4, paramIndex: 2)
+        try await settle(device)
+        XCTAssertEqual(transport.commands, [parameterFocus])
+        XCTAssertEqual(transport.written.first.map { Array($0[6 ... 9]) }, [0, 1, 4, 2])
+    }
+
+    /// A new module is in focus at once, but the G2 has to get the module first.
+    func testTheFocusFollowsANewModule() async throws {
+        let (device, transport) = await connected()
+        device.syncStructure(slot: 0, patch: patch(modules: 1))
+        device.sendParameterFocus(slot: 0, area: .voice, moduleID: 1, paramIndex: 0)
+        try await settle(device)
+        let added = try XCTUnwrap(transport.commands.firstIndex(of: addModule))
+        let focused = try XCTUnwrap(transport.commands.firstIndex(of: parameterFocus))
+        XCTAssertLessThan(added, focused)
+    }
+
+    /// Nothing to turn in a module without parameters, and nothing at all in a deleted one.
+    func testModulesWithoutParametersAreNotPutInFocus() async throws {
+        let (device, transport) = await connected()
+        let shown = patch(modules: 1)
+        device.patchForSlot = { _ in shown }
+        device.sendParameterFocus(slot: 0, area: .voice, moduleID: 1, paramIndex: 0)
+        try await settle(device)
+        device.sendParameterFocus(slot: 0, area: .voice, moduleID: 9, paramIndex: 0)
+        try await settle(device)
+        XCTAssertFalse(transport.commands.contains(parameterFocus))
     }
 
     /// From a pack of `0x40` behind one header the G2 takes the first change only (#267).

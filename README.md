@@ -7,7 +7,7 @@ Cube G2 Editor keeps the familiar layout and workflow of the original G2 editor,
 so patches look and behave the way G2 players know them, and runs natively on
 current Macs.
 
-> **Version 1.0** is developed and tested on a real Nord Modular G2. If something
+> **Version 1.0.1** is developed and tested on a real Nord Modular G2. If something
 > doesn't work, looks wrong or feels awkward, please
 > [tell me](#feedback-and-bug-reports).
 >

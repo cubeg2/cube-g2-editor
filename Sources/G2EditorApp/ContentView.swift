@@ -362,6 +362,7 @@ struct ContentView: View {
         // `EditorKeyboardShortcuts`. Warstwa jest przezroczysta i nie łapie myszy.
         .background(EditorKeyboardShortcuts(state: state, viewState: viewState, device: device,
                                             selections: selections))
+        .background(CanvasShortcutButtons(state: state, viewState: viewState, selections: selections))
         // Esc zamyka wysuniętą szufladę i oddaje fokus canvasowi.
         .onExitCommand { withAnimation(.easeInOut(duration: 0.18)) { panels.close() } }
         // Biblioteka z obrazkami czeka przy starcie schowana, aż podglądy będą gotowe,

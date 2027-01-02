@@ -59,4 +59,24 @@ final class PasteAcrossNordsTests: XCTestCase {
         XCTAssertTrue(target.patch.modules(in: .voice).isEmpty)
         XCTAssertEqual(source.patch.modules(in: .voice), copied)
     }
+
+    /// ⌘C in slot A, ⌘V in slot C of the same G2, in both areas.
+    func testModulesGoFromSlotToSlot() throws {
+        for area in [PatchArea.voice, .fx] {
+            let state = PatchState()
+            state.startEmpty()
+            state.addModule(typeID: 7, area: area, column: 0, row: 0)
+            state.addModule(typeID: 7, area: area, column: 0, row: 5)
+            let original = state.patch.modules(in: area)
+            let content = try XCTUnwrap(G2ClipboardContent.make(modules: original, cables: [],
+                                                                ids: Set(original.map(\.id))))
+            state.selectedSlot = 2
+            XCTAssertEqual(state.pasteModules(content, area: area, column: 2, row: 1).count, 2)
+
+            let copies = state.slots[2].modules(in: area)
+            XCTAssertEqual(copies.map(\.parameterVariations), original.map(\.parameterVariations))
+            XCTAssertEqual(copies.map(\.column), [2, 2])
+            XCTAssertEqual(state.slots[0].modules(in: area), original)
+        }
+    }
 }

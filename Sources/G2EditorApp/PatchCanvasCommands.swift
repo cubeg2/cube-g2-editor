@@ -26,9 +26,13 @@ struct PatchCanvasCommands {
     var assignGlobalKnobToPage: ((_ moduleID: Int, _ paramIndex: Int, _ page: Int) -> Void)?
     var clearGlobalKnob: ((_ moduleID: Int, _ paramIndex: Int) -> Void)?
     var globalKnobIndexFor: ((_ moduleID: Int, _ paramIndex: Int) -> Int?)?
+    var globalKnobPagesUsed: (() -> [Bool])?
 
     /// „Assign ▸ Page X ▸ Multi Column" z menu modułu — wszystkie jego parametry naraz.
     var assignAllModuleParameters: ((_ moduleID: Int, _ page: Int, _ global: Bool) -> Void)?
+
+    /// "Edit Name…" of a button; `position` counts the buttons of a switch.
+    var renameButton: ((_ moduleID: Int, _ paramIndex: Int, _ position: Int, _ name: String) -> Void)?
 
     // MARK: - Parametr → MIDI CC
 
@@ -79,4 +83,6 @@ struct PatchCanvasCommands {
     var openSequenceEditor: ((_ moduleID: Int) -> Void)?
     /// A module became the clicked one — the open Sequence Editor follows sequencers.
     var moduleClicked: ((_ moduleID: Int) -> Void)?
+    /// A module or its control got the focus in the editor — the G2 follows.
+    var parameterFocused: ((_ moduleID: Int, _ paramIndex: Int) -> Void)?
 }

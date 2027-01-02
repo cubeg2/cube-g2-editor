@@ -66,6 +66,14 @@ final class DSPVoiceAllocationTests: XCTestCase {
         XCTAssertEqual(result.dsps.map { $0.filter { $0.area == .voice }.count }, [9, 9, 9])
         XCTAssertEqual(result.loads[0].memory, 120.0 / 128 * 100, accuracy: 0.01)
     }
+
+    /// ⌘-click on Voices: the most that fit, and not one voice taken from another slot.
+    func testMostVoicesThatFit() {
+        let slot = request(1, voiceRed: 500)
+        XCTAssertEqual(DSPVoiceAllocation.mostVoices(ofSlot: 0, requests: [slot], dspCount: 4), 8)
+        XCTAssertEqual(DSPVoiceAllocation.mostVoices(ofSlot: 0, requests: [slot, request(5, voiceRed: 500)], dspCount: 4), 3)
+        XCTAssertEqual(DSPVoiceAllocation.mostVoices(ofSlot: 0, requests: [request(6, voiceRed: 1400)], dspCount: 4), 1)
+    }
 }
 
 /// Prawdziwe performance'y z wynikiem emulatora firmware'u 1.62 (`+0x202` po `--loadperf`,

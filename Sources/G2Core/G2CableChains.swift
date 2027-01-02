@@ -68,6 +68,12 @@ public extension G2Cable {
         G2Connector(moduleID: toModule, index: toConnector, isOutput: false)
     }
 
+    init(from source: G2Connector, to destination: G2Connector, color: CableColor, area: PatchArea) {
+        self.init(fromModule: source.moduleID, fromConnector: source.index,
+                  toModule: destination.moduleID, toConnector: destination.index,
+                  color: color, area: area, sourceIsOutput: source.isOutput)
+    }
+
     /// Czy to ten sam kabel (bez porównywania koloru — ten wolno zmienić).
     func connectsSameAs(_ other: G2Cable) -> Bool {
         fromModule == other.fromModule && fromConnector == other.fromConnector
@@ -208,10 +214,12 @@ public extension G2Patch {
 
     // MARK: - Disconnect / Break / Delete
 
-    /// „Disconnect" — wyjmuje z łańcucha gniazdo docelowe tego kabla i **zszywa
-    /// łańcuch z powrotem**: to, co szło dalej z tego gniazda, dostaje sygnał
-    /// prosto ze źródła usuniętego kabla. Instrukcja: „Deletes the connection.
-    /// Any remaining cable chains will be rerouted."
+    /// „Disconnect" — wyjmuje z łańcucha gniazdo, do którego ten kabel **niesie sygnał**, i zszywa
+    /// łańcuch z powrotem: to, co szło dalej z tego gniazda, dostaje sygnał z drugiego końca.
+    /// Instrukcja: „Deletes the connection. Any remaining cable chains will be rerouted."
+    ///
+    /// The ends of an input-to-input cable say nothing about the signal: a cable pulled from a fed
+    /// input to a new one is stored the other way round.
     ///
     /// `keepOnward` — przepięcie, którego nie robić: kabel dalej w szereg zostaje
     /// wtedy, jak był. Korzysta z tego `disconnectCables(of:scope:in:)`, żeby nie
@@ -219,24 +227,85 @@ public extension G2Patch {
     mutating func disconnectCable(_ cable: G2Cable, in area: PatchArea,
                                   keepOnward: (G2Cable) -> Bool = { _ in false })
     {
-        let dropped = cable.destinationConnector
-        let source = cable.sourceConnector
+        let ends = signalEnds(of: cable, in: area)
         remove(cable: cable)
-
-        // Kable, które wychodziły z odpiętego gniazda dalej w szereg — przepinamy je
-        // na źródło. Kabel wejście→wejście w drugą stronę (X → dropped) zostawiamy:
-        // to on karmił gniazdo, które właśnie odpięliśmy.
-        let rest = cables(in: area).filter { $0.sourceConnector == dropped }
-        for onward in rest {
-            var rerouted = onward
-            rerouted.fromModule = source.moduleID
-            rerouted.fromConnector = source.index
-            rerouted.sourceIsOutput = source.isOutput
+        guard let (source, dropped) = ends else { return }
+        for onward in cables(in: area) {
+            let next: G2Connector
+            if onward.sourceConnector == dropped {
+                next = onward.destinationConnector
+            } else if onward.destinationConnector == dropped, !onward.sourceIsOutput {
+                next = onward.sourceConnector
+            } else {
+                continue
+            }
+            let rerouted = G2Cable(from: source, to: next, color: onward.color, area: area)
             if keepOnward(rerouted) { continue }
             remove(cable: onward)
-            // Bez duplikatów — źródło mogło już karmić ten sam cel.
-            if !cables(in: area).contains(where: { $0.connectsSameAs(rerouted) }) {
-                add(cable: rerouted)
+            addUnlessJoined(rerouted)
+        }
+    }
+
+    /// The end of a cable nearer to the output that feeds it, and the one the signal goes on to. Without an output
+    /// the cable keeps its own direction. `nil` — both inputs have the signal without this cable as well.
+    private func signalEnds(of cable: G2Cable, in area: PatchArea) -> (source: G2Connector, destination: G2Connector)? {
+        let ends = (cable.sourceConnector, cable.destinationConnector)
+        guard !cable.sourceIsOutput else { return ends }
+        let links = CableLinks(cables(in: area).filter { !$0.connectsSameAs(cable) })
+        func isFed(_ input: G2Connector) -> Bool {
+            links.firstCable(at: input).map { links.chain(containing: $0).contains(where: \.sourceIsOutput) } ?? false
+        }
+        guard isFed(ends.1) else { return ends }
+        return isFed(ends.0) ? nil : (ends.1, ends.0)
+    }
+
+    private mutating func addUnlessJoined(_ cable: G2Cable) {
+        let ends = Set([cable.sourceConnector, cable.destinationConnector])
+        guard ends.count == 2, !cables(in: cable.area).contains(where: {
+            Set([$0.sourceConnector, $0.destinationConnector]) == ends
+        }) else { return }
+        add(cable: cable)
+    }
+
+    /// Takes sockets out of their chains; what is left of a chain is joined again, so every other input keeps the
+    /// output it had. Manual: „If a module within a serial cable chain is removed, the remains of the cable chain
+    /// will be re-routed."
+    private mutating func detach(_ dropped: Set<G2Connector>, in area: PatchArea) {
+        let links = CableLinks(cables(in: area))
+        var handled = Set<Int>()
+        for (index, cable) in links.cables.enumerated() where !handled.contains(index) {
+            let chain = links.chain(containing: cable)
+            handled.formUnion(chain.compactMap(links.index))
+            guard chain.contains(where: { dropped.contains($0.sourceConnector) || dropped.contains($0.destinationConnector) })
+            else { continue }
+
+            var neighbours: [G2Connector: [G2Connector]] = [:]
+            var sockets: [G2Connector] = []
+            for link in chain {
+                for (end, other) in [(link.sourceConnector, link.destinationConnector),
+                                     (link.destinationConnector, link.sourceConnector)]
+                {
+                    if neighbours[end] == nil { sockets.append(end) }
+                    neighbours[end, default: []].append(other)
+                }
+                remove(cable: link)
+            }
+            let staying = sockets.filter { !dropped.contains($0) }
+            guard let root = staying.first(where: \.isOutput) ?? staying.first else { continue }
+
+            // From the output on; `from` is the last socket on the way that stays.
+            var visited: Set<G2Connector> = [root]
+            var queue = [(socket: root, from: root)]
+            while !queue.isEmpty {
+                let (socket, from) = queue.removeFirst()
+                for next in neighbours[socket] ?? [] where visited.insert(next).inserted {
+                    if dropped.contains(next) {
+                        queue.append((next, from))
+                    } else {
+                        if !next.isOutput { addUnlessJoined(G2Cable(from: from, to: next, color: cable.color, area: area)) }
+                        queue.append((next, next))
+                    }
+                }
             }
         }
     }
@@ -270,6 +339,13 @@ public extension G2Patch {
     mutating func disconnectCables(of moduleIDs: Set<Int>, scope: CableDisconnectScope,
                                    in area: PatchArea)
     {
+        if scope == .all {
+            detach(Set(cables(of: moduleIDs, scope: .all, in: area)
+                    .flatMap { [$0.sourceConnector, $0.destinationConnector] }
+                    .filter { moduleIDs.contains($0.moduleID) }), in: area)
+            recolorUnusedChains(in: area)
+            return
+        }
         let matches = { (cable: G2Cable) in scope.includes(cable, modules: moduleIDs) }
         // Każdy krok zmniejsza liczbę kabli o co najmniej jeden, więc pętla się kończy.
         while let cable = cables(in: area).first(where: matches) {
@@ -286,7 +362,10 @@ public extension G2Patch {
         while true {
             let left = cables(in: area).filter(isSelected)
             let last = left.first { candidate in
-                !left.contains { $0.sourceConnector == candidate.destinationConnector }
+                guard let end = signalEnds(of: candidate, in: area)?.destination else { return true }
+                return !left.contains {
+                    !$0.connectsSameAs(candidate) && ($0.sourceConnector == end || $0.destinationConnector == end)
+                }
             }
             guard let cable = last ?? left.first else { break }
             disconnectCable(cable, in: area)

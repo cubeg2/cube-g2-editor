@@ -24,6 +24,8 @@ extension PatchCanvasView {
                 }
             }
 
+            editNameItem(for: hit)
+
             Button("Default Value") {
                 guard let value = defaultValue(for: hit) else { return }
                 onParameterChange?(hit.moduleID, hit.paramIndex, value)
@@ -216,10 +218,12 @@ extension PatchCanvasView {
         let current = global
             ? commands.globalKnobIndexFor?(hit.moduleID, hit.paramIndex)
             : patch.knobIndex(location: area.rawValue, moduleID: hit.moduleID, paramIndex: hit.paramIndex)
+        let used = knobPagesUsed(global: global)
         Menu(global ? "Global Assign" : "Assign") {
             ForEach(0 ..< G2KnobPages.pageCount, id: \.self) { page in
+                let title = Self.pageMenuTitle(page, used: used[page])
                 let onThisPage = current.map { $0 / G2KnobPages.knobsPerPage == page } ?? false
-                Button(onThisPage ? "✓ \(Self.pageMenuTitle(page))" : Self.pageMenuTitle(page)) {
+                Button(onThisPage ? "✓ \(title)" : title) {
                     if global {
                         commands.assignGlobalKnobToPage?(hit.moduleID, hit.paramIndex, page)
                     } else {
@@ -284,8 +288,11 @@ extension PatchCanvasView {
 
             Menu("Color") {
                 ForEach(CableColor.allCases, id: \.self) { color in
-                    Button(color == cable.color ? "✓ \(color.displayName)" : color.displayName) {
+                    Button {
                         commands.setCableColor?(cable, color)
+                    } label: {
+                        Image(nsImage: color.menuDot)
+                        Text(color == cable.color ? "✓ \(color.displayName)" : color.displayName)
                     }
                 }
             }

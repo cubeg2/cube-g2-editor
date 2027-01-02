@@ -192,7 +192,9 @@ extension PatchCanvasView {
     /// przycisk — to samo trafienie decyduje, że przeciąganie z przycisku nie przesuwa
     /// modułu (decyzja użytkownika 2026-12-21).
     @discardableResult
-    func handleButtonTap(at point: CGPoint, screenPos: CGPoint = .zero, apply: Bool = true) -> Bool {
+    func handleButtonTap(at point: CGPoint, screenPos _: CGPoint = .zero, apply: Bool = true) -> Bool {
+        // The press itself has already moved it (`arrowPressGesture`).
+        if moduleArrow(at: point) != nil { return true }
         let ro = rowOffset
         let mods = modules
 
@@ -200,43 +202,6 @@ extension PatchCanvasView {
             guard let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID) else { continue }
             let rect = PatchLayout.moduleRect(module, def: moduleDefinition(module.typeID),
                                               rowOffset: ro, allModules: mods)
-
-            // ── Sequencer slider ▲/▼ buttons ──────────────────────────────────
-            for knob in ui.knobs where knob.type == .slider || knob.type == .seqSlider {
-                let fader = faderLayout(module: module, knob: knob, ui: ui, rect: rect)
-                let upRect = fader.up
-                let dnRect = fader.down
-                let cur = knob.codeRef < module.parameters.count ? module.parameters[knob.codeRef] : 0
-                let readout = SliderReadout(moduleID: module.id, paramIndex: knob.codeRef,
-                                            infoFunc: knob.infoFunc,
-                                            textField: linkedTextField(for: knob, in: ui))
-                if upRect.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    let newVal = min(127, cur + 1)
-                    onParameterChange?(module.id, knob.codeRef, newVal)
-                    showSeqSliderTooltip(readout, screenPos: screenPos)
-                    faderButtonFlash = (moduleID: module.id, codeRef: knob.codeRef, isUp: true)
-                    faderButtonFlashTask?.cancel()
-                    faderButtonFlashTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        faderButtonFlash = nil
-                    }
-                    return true
-                }
-                if dnRect.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    let newVal = max(0, cur - 1)
-                    onParameterChange?(module.id, knob.codeRef, newVal)
-                    showSeqSliderTooltip(readout, screenPos: screenPos)
-                    faderButtonFlash = (moduleID: module.id, codeRef: knob.codeRef, isUp: false)
-                    faderButtonFlashTask?.cancel()
-                    faderButtonFlashTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        faderButtonFlash = nil
-                    }
-                    return true
-                }
-            }
 
             // ── SeqNote piano strip + lupka (Graph:25) — klik cykluje zoom 0↔1↔2 ───
             for graph in ui.graphs where graph.graphFunc == 25 {
@@ -266,58 +231,6 @@ extension PatchCanvasView {
                 }
             }
 
-            // ── SeqNote: przyciski oktaw ▲▼ pod Graph:26 ──────────────────────
-            for graph in ui.graphs where graph.graphFunc == 26 {
-                guard !ui.seqNoteKnobs.isEmpty else { continue }
-                let lcdH = UIMetrics.textFieldHeight
-                let lcdY = rect.minY + graph.yPt
-                let lcdRect = CGRect(x: rect.minX + graph.xPt, y: lcdY,
-                                     width: graph.widthPt, height: lcdH)
-                let frames = octaveButtonFrames(under: lcdRect)
-                let upRect = frames.up
-                let dnRect = frames.down
-
-                let zl = seqNoteZoomLevel[module.id] ?? 1
-                let octaves = [3, 2, 1][max(0, min(2, zl))]
-                // Aktualny loNote: z offset lub auto-center (snapowany do C)
-                let curLo: Int
-                if let ov = seqNoteScrollOffset[module.id] {
-                    curLo = ov
-                } else {
-                    let nk = ui.seqNoteKnobs
-                    let np = nk.map { k in k.codeRef < module.parameters.count ? module.parameters[k.codeRef] : 60 }
-                    let (lo, _) = noteViewRange(params: np, zoomLevel: zl)
-                    curLo = lo
-                }
-                // Snapuj do C (wielokrotność 12), zakres C0(12)..C9(120)
-                let snapLo = max(12, (curLo / 12) * 12)
-
-                if upRect.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    let newLo = max(12, min(127 - octaves * 12, snapLo + 12))
-                    seqNoteScrollOffset[module.id] = newLo
-                    octaveButtonFlash = (moduleID: module.id, isUp: true)
-                    octaveButtonFlashTask?.cancel()
-                    octaveButtonFlashTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        octaveButtonFlash = nil
-                    }
-                    return true
-                }
-                if dnRect.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    let newLo = max(12, min(127 - octaves * 12, snapLo - 12))
-                    seqNoteScrollOffset[module.id] = newLo
-                    octaveButtonFlash = (moduleID: module.id, isUp: false)
-                    octaveButtonFlashTask?.cancel()
-                    octaveButtonFlashTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                        octaveButtonFlash = nil
-                    }
-                    return true
-                }
-            }
-
             // ── Vocoder: siedem presetów mapowania 16 pasm (Graph:22) ─────────
             for graph in ui.graphs where graph.graphFunc == 22 {
                 let presetRect = vocoderGraphRect(graph, ui: ui, moduleRect: rect)
@@ -331,33 +244,6 @@ extension PatchCanvasView {
                 }
                 vocoderSelectedPreset[module.id] = button
                 return true
-            }
-
-            // ── DrumSynth: wybór kompletnego presetu (Graph:46) ─────────────
-            for graph in ui.graphs where graph.graphFunc == 46 {
-                let selectorRect = CGRect(x: rect.minX + graph.xPt, y: rect.minY + graph.yPt,
-                                          width: graph.widthPt, height: graph.heightPt)
-                let buttons = drumSynthPresetButtonRects(in: selectorRect)
-                let current = drumSynthPresetIndex(for: module.parameters)
-
-                if buttons.up.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    // W oryginale pierwsze ▲ po ręcznej zmianie parametrów wraca do Kick 1.
-                    let next = min(DrumSynthPreset.data.count - 1, (current ?? -1) + 1)
-                    for (index, value) in DrumSynthPreset.data[next].values.enumerated() {
-                        onParameterChange?(module.id, index, value)
-                    }
-                    return true
-                }
-                if buttons.down.insetBy(dx: -1, dy: -1).contains(point) {
-                    guard apply else { return true }
-                    if let current, current > 0 {
-                        for (index, value) in DrumSynthPreset.data[current - 1].values.enumerated() {
-                            onParameterChange?(module.id, index, value)
-                        }
-                    }
-                    return true
-                }
             }
 
             // ── ButtonFlat ─────────────────────────────────────────────────────
@@ -913,6 +799,17 @@ extension PatchCanvasView {
         return hit.paramName
     }
 
+    /// Half of the strip under a knob: a click is one step, holding it goes on, and ⌘Z takes the whole press back.
+    private func knobArrow(_ symbol: String, width: CGFloat, height: CGFloat, step: @escaping () -> Void) -> some View {
+        RepeatPressButton(onPress: { onParameterGestureBegan?() }, onRelease: { onParameterGestureEnded?() }, action: step, label: {
+            Image(systemName: symbol)
+                .font(.system(size: height * 0.75))
+                .foregroundColor(.white)
+                .frame(width: width, height: height)
+                .background(Color(white: 0.30))
+        })
+    }
+
     @ViewBuilder
     var hoverOverlayView: some View {
         // Dymek po strzałkach ma pierwszeństwo przed tym spod kursora — mysz może stać
@@ -984,32 +881,14 @@ extension PatchCanvasView {
                 let br = CGRect(x: canvasRect.minX * zoom, y: canvasRect.minY * zoom,
                                 width: canvasRect.width * zoom, height: canvasRect.height * zoom)
                 let halfW = br.width / 2 - 1
+                let range = module.map { knobRange($0, hit.paramIndex) } ?? 0 ... 127
                 HStack(spacing: 1) {
-                    // Lewy przycisk = ▼ (dec, BVerhue aValue==0 → decrement)
-                    Button {
-                        let newVal = max(0, curVal - 1)
-                        onParameterChange?(hit.moduleID, hit.paramIndex, newVal)
-                    } label: {
-                        Image(systemName: "arrowtriangle.down.fill")
-                            .font(.system(size: br.height * 0.75))
-                            .foregroundColor(.white)
-                            .frame(width: halfW, height: br.height)
-                            .background(Color(white: 0.30))
+                    knobArrow("arrowtriangle.down.fill", width: halfW, height: br.height) {
+                        onParameterChange?(hit.moduleID, hit.paramIndex, max(range.lowerBound, curVal - 1))
                     }
-                    .buttonStyle(.plain)
-
-                    // Prawy przycisk = ▲ (inc)
-                    Button {
-                        let newVal = min(127, curVal + 1)
-                        onParameterChange?(hit.moduleID, hit.paramIndex, newVal)
-                    } label: {
-                        Image(systemName: "arrowtriangle.up.fill")
-                            .font(.system(size: br.height * 0.75))
-                            .foregroundColor(.white)
-                            .frame(width: halfW, height: br.height)
-                            .background(Color(white: 0.30))
+                    knobArrow("arrowtriangle.up.fill", width: halfW, height: br.height) {
+                        onParameterChange?(hit.moduleID, hit.paramIndex, min(range.upperBound, curVal + 1))
                     }
-                    .buttonStyle(.plain)
                 }
                 .background(Color(white: 0.20).opacity(0.9))
                 .cornerRadius(2)

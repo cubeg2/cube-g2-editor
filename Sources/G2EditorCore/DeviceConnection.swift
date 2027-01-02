@@ -378,6 +378,8 @@ public final class DeviceConnection {
     private var ignoreDeviceReloadsUntil = Date.distantPast
     /// Ostatnia zgłoszona zmiana strukturalna — następna czeka na nią (patrz `syncStructure`).
     private var structureSyncTask: Task<Void, Never>?
+    /// The last module clicked in the editor, on its way to the G2 (see `sendParameterFocus`).
+    private var parameterFocusTask: Task<Void, Never>?
     /// Structure changes queued or on their way.
     private var structureSyncsInFlight = 0
     /// Values set meanwhile, in order → `waitForStructure`.
@@ -871,6 +873,11 @@ public final class DeviceConnection {
 
     // MARK: - Przydział głosów
 
+    /// The voice mode picked last, waiting until the picking stops (`sendPatchDescription`).
+    @ObservationIgnored private var pendingDescription: (slot: Int, description: G2PatchDescription)?
+    @ObservationIgnored private var descriptionTask: Task<Void, Never>?
+    private static let descriptionDelay: Duration = .milliseconds(600)
+
     /// Pyta Norda, ile głosów dał slotom (`0x04` → `0x05`). Wołane przy łączeniu i po każdej
     /// zmianie, po której przydział może być inny (struktura `0x72`, nagłówek performance'u,
     /// grające sloty, tryb głosów). Zmiany przychodzą seriami, więc pytamy raz, pół sekundy
@@ -1228,6 +1235,7 @@ public final class DeviceConnection {
         var failure: String?
         await withLoadProgress("Saving to \(title)…") {
             do {
+                await sendPendingDescription()
                 let result = try await manager.storeToBank(slot: performance ? 4 : UInt8(slot), bank: bank,
                                                            patch: location, allowHardware: true)
                 guard G2UsbProtocol.storeSucceeded(result) else {
@@ -1414,6 +1422,7 @@ public final class DeviceConnection {
     }
 
     private func dropHeldEdits(slots: Range<Int>) {
+        if let pending = pendingDescription, slots.contains(pending.slot) { pendingDescription = nil }
         heldEdits.removeAll { slots.contains($0.slot) }
     }
 
@@ -1749,6 +1758,7 @@ public final class DeviceConnection {
     /// tego samego slotu (`SUB_COMMAND_SELECT_SLOT`), tak jak robi to oryginalny edytor.
     /// `wakesSilentSlot: false` = the slot was not clicked, ⌘Z led there (`PatchState.undo`): a muted slot stays muted.
     public func selectTargetSlot(_ slot: Int, wakesSilentSlot: Bool = true) async {
+        if let pending = pendingDescription, pending.slot != slot { await sendPendingDescription() }
         let slotChanged = activeSlot != slot
         activeSlot = slot
         if slotChanged { clearVisuals() }
@@ -2954,16 +2964,43 @@ public final class DeviceConnection {
     /// ✅ **Zweryfikowane na żywym sprzęcie 2026-09-18** (`USBProbe --descriptiontest-slot D`:
     /// wysłane 3/3 pola odczytane z powrotem ze slotu). Mierzone przy slocie wybranym
     /// na urządzeniu — stąd ten sam warunek `slot == activeSlot` co u sąsiadów.
+    ///
+    /// Each change of the voices makes the G2 share them out again and go silent for a moment, so
+    /// a held arrow sends only where it stopped, as the original editor does (Kuba, 2027-01-02).
     public func sendPatchDescription(slot: Int, description: G2PatchDescription) {
         if hold(slot: slot, key: [1], { $0.sendPatchDescription(slot: slot, description: description) }) { return }
         guard status == .connected, slot == activeSlot else { return }
-        Task {
-            do {
-                try await manager.setPatchDescription(slot: UInt8(slot), description: description)
-                scheduleVoiceRefresh()
-            } catch {
-                status = .error(error.localizedDescription)
+        pendingDescription = (slot, description)
+        descriptionTask?.cancel()
+        descriptionTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.descriptionDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.descriptionTask = nil
+            await self.sendPendingDescription()
+        }
+    }
+
+    /// Sends the last voice mode picked, if one still waits.
+    private func sendPendingDescription() async {
+        descriptionTask?.cancel()
+        descriptionTask = nil
+        guard let (slot, picked) = pendingDescription else { return }
+        pendingDescription = nil
+        if hold(slot: slot, key: [1], { $0.sendPatchDescription(slot: slot, description: picked) }) { return }
+        guard status == .connected, slot == activeSlot else { return }
+        var description = picked
+        // The section carries the variation too, and that may have changed since.
+        if let variation = patchForSlot?(slot)?.description.variation { description.variation = variation }
+        do {
+            try await manager.setPatchDescription(slot: UInt8(slot), description: description)
+            // The section has room for variations 1–8 only, so with the sound of the fader or the Mutator playing the
+            // G2 went to variation 1 and its knobs no longer moved those on the screen (Kuba, 2027-01-02).
+            if description.variation >= G2Patch.initVariation {
+                try await manager.selectVariation(slot: UInt8(slot), variation: description.variation)
             }
+            scheduleVoiceRefresh()
+        } catch {
+            status = .error(error.localizedDescription)
         }
     }
 
@@ -3118,6 +3155,33 @@ public final class DeviceConnection {
                 }
             } catch {
                 status = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    /// The module (and its parameter) clicked in the editor goes in focus on the G2 too, so in Patch mode
+    /// its knobs turn that module — the original does it on every selection (Patch (AddToSelection)).
+    ///
+    /// One click may report the same module twice, hence only the last one goes out. A module that has just been
+    /// added is sent first; one without parameters, or already deleted, is left out.
+    public func sendParameterFocus(slot: Int, area: PatchArea, moduleID: Int, paramIndex: Int) {
+        if hold(slot: slot, key: [7], {
+            $0.sendParameterFocus(slot: slot, area: area, moduleID: moduleID, paramIndex: paramIndex)
+        }) { return }
+        guard status == .connected, slot == activeSlot else { return }
+        parameterFocusTask?.cancel()
+        parameterFocusTask = Task { [weak self] in
+            await self?.structureSyncTask?.value
+            guard let self, !Task.isCancelled, self.status == .connected, slot == self.activeSlot else { return }
+            if let patch = self.patchForSlot?(slot) {
+                guard let module = patch.modules(in: area).first(where: { $0.id == moduleID }),
+                      !module.parameters.isEmpty else { return }
+            }
+            do {
+                try await self.manager.focusParameter(slot: UInt8(slot), area: area,
+                                                      moduleID: moduleID, paramIndex: paramIndex)
+            } catch {
+                self.status = .error(error.localizedDescription)
             }
         }
     }
@@ -3395,6 +3459,19 @@ public final class DeviceConnection {
         await upload(patches: [state.slots[slot]], activeSlot: slot, slotFiles: [state.slotFileData[slot]],
                      firstSlot: slot, lights: giveBack.map(SlotLights.restore) ?? .load)
         if status != .connected { awaitingDelivery = nil }
+        returnToBufferedSound(slot: slot, of: state)
+    }
+
+    /// A whole patch starts the G2 on one of variations 1–8. When the editor shows the sound of the fader or the
+    /// Mutator (or Init), the G2 gets it back, or the two play different variations.
+    private func returnToBufferedSound(slot: Int, of state: PatchState) {
+        guard state.slots.indices.contains(slot) else { return }
+        let patch = state.slots[slot]
+        switch patch.activeVariation {
+        case G2Patch.mutatorVariation: sendMutatorAudition(slot: slot, patch: patch, variation: patch.activeVariation)
+        case G2Patch.initVariation: sendVariation(slot: slot, variation: patch.activeVariation)
+        default: break
+        }
     }
 
     /// `performanceMode` — the mode to end up in when it is known (⌘Z gives back the one from
@@ -3407,6 +3484,7 @@ public final class DeviceConnection {
         await deliver(state, onlyFocusedSlot: onlyFocusedSlot, followDocument: followDocument,
                       performanceMode: performanceMode)
         await finishDelivery()
+        returnToBufferedSound(slot: state.selectedSlot, of: state)
     }
 
     private func deliver(_ state: PatchState, onlyFocusedSlot: Bool, followDocument: Bool,

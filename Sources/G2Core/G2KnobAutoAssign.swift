@@ -136,16 +136,18 @@ public enum G2KnobAutoAssign {
         let score: Double
         /// Miejsce modułu w patchu — rozstrzyga remis wag.
         let order: Int
-        /// Parametry do przypięcia, w kolejności z modułu.
+        /// Parametry do przypięcia, w kolejności gałek (`ModuleKnobOrder`).
         let params: [Int]
         /// Gałki siły modulacji z sygnałem na wejściu, spoza `params`.
         var modulation: [Int] = []
+        let knobOrder: [Int]
         let paramNames: [String]
 
-        /// Wszystko w kolejności z modułu; gdy nie mieści się na jednej stronie — główne najpierw.
+        /// Wszystko w kolejności gałek; gdy nie mieści się na jednej stronie — główne najpierw.
         var allParams: [Int] {
             let all = params + modulation
-            return all.count > G2KnobPages.knobsPerPage ? all : all.sorted()
+            return all.count > G2KnobPages.knobsPerPage ? all : knobOrder.filter(all.contains)
+                + all.filter { !knobOrder.contains($0) }
         }
 
         var withoutModulation: Candidate {
@@ -188,21 +190,36 @@ public enum G2KnobAutoAssign {
                 guard score >= minimumScore else { continue }
 
                 let main = Set(weights?.main ?? [])
-                let params = def.paramNames.indices.filter { index in
+                let chosen = def.paramNames.indices.filter { index in
                     options.depth == .all || main.isEmpty || main.contains(def.paramNames[index])
                 }
+                let params = inKnobOrder(chosen, typeID: module.typeID, count: def.paramNames.count)
                 guard !params.isEmpty else { continue }
                 let candidate = Candidate(area: area, moduleID: module.id, typeName: def.shortName,
                                           modulePage: def.page, group: group, score: score, order: order,
                                           params: params,
                                           modulation: drivenModulation(of: module, graph: graph)
                                               .filter { !params.contains($0) },
+                                          knobOrder: ModuleKnobOrder.parameters(ofModuleType: module.typeID,
+                                                                                count: def.paramNames.count),
                                           paramNames: def.paramNames)
                 result.append(candidate)
             }
         }
         // Stabilnie: równe wagi zostają w kolejności z patcha (najpierw Voice, potem FX).
         return result.sorted { ($0.score, -$0.order) > ($1.score, -$1.order) }
+    }
+
+    /// The chosen parameters in knob order. A button whose knob is chosen too comes along with it;
+    /// chosen without its knob, it gets a place of its own at the end.
+    private static func inKnobOrder(_ chosen: [Int], typeID: Int, count: Int) -> [Int] {
+        let order = ModuleKnobOrder.parameters(ofModuleType: typeID, count: count)
+        let alone = chosen.filter { button in
+            !order.contains(button) && !chosen.contains {
+                $0 != button && ModuleParameterLinks.buttonParameter(moduleTypeID: typeID, knobParameter: $0) == button
+            }
+        }
+        return order.filter(chosen.contains) + alone
     }
 
     /// Gałki siły modulacji, do których wejścia dochodzi sygnał — bez niego nic nie robią.

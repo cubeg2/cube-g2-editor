@@ -603,6 +603,9 @@ private enum NordBridge {
         state.onParameterPageChange = { [device] slot, page, global in
             device.sendParameterPage(slot: slot, page: page, global: global)
         }
+        state.onParameterFocusChange = { [device] slot, area, moduleID, paramIndex in
+            device.sendParameterFocus(slot: slot, area: area, moduleID: moduleID, paramIndex: paramIndex)
+        }
         state.onGlobalParameterPagesChange = { [device] enabled in
             device.sendGlobalPages(enabled)
         }

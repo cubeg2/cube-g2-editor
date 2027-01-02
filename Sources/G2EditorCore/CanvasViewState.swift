@@ -96,13 +96,6 @@ public final class CanvasViewState {
         visibleAreas.contains(area)
     }
 
-    /// Czy klawisze kanwy (⌘C, ⌘V, ⌘A, Delete) należą do tego obszaru. Gdy widać oba, skrót
-    /// może mieć tylko jeden właściciel: SwiftUI oddaje go jednej z dwóch kanw, nie patrząc
-    /// na kursor, i ⌘V trafiało do niewłaściwej (zgłoszenie Kuby 2026-12-23).
-    public func ownsShortcuts(_ area: PatchArea) -> Bool {
-        !isSplit || selectedArea == area
-    }
-
     /// Klik w przycisk Voice albo FX. Wyłączyć się nie da ostatniego widocznego —
     /// pusta kanwa nie ma czego pokazać.
     public func toggleArea(_ area: PatchArea) {

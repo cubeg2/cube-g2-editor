@@ -207,9 +207,10 @@ extension PatchCanvasView {
     }
 
     private func moduleAssignMenu(for id: Int, global: Bool) -> some View {
-        Menu(global ? "Global Assign" : "Assign") {
+        let used = knobPagesUsed(global: global)
+        return Menu(global ? "Global Assign" : "Assign") {
             ForEach(0 ..< G2KnobPages.pageCount, id: \.self) { page in
-                Button(Self.pageMenuTitle(page)) {
+                Button(Self.pageMenuTitle(page, used: used[page])) {
                     commands.assignAllModuleParameters?(id, page, global)
                 }
             }
@@ -219,8 +220,14 @@ extension PatchCanvasView {
 
     /// Etykieta strony w menu: „A1 · Osc" — litera i numer jak na panelu, nazwa grupy
     /// dla orientacji (Knob Floater Overview rysuje jedno pod drugim).
-    static func pageMenuTitle(_ page: Int) -> String {
-        "\(G2KnobPages.pageLabel(page)) · \(G2KnobPages.groupName(ofPage: page))"
+    /// "(used)" = something is assigned on that page already, as in the original editor.
+    static func pageMenuTitle(_ page: Int, used: Bool) -> String {
+        "\(G2KnobPages.pageLabel(page)) · \(G2KnobPages.groupName(ofPage: page))\(used ? " (used)" : "")"
+    }
+
+    func knobPagesUsed(global: Bool) -> [Bool] {
+        guard global else { return patch.knobPagesUsed }
+        return commands.globalKnobPagesUsed?() ?? Array(repeating: false, count: G2KnobPages.pageCount)
     }
 
     @ViewBuilder
@@ -283,19 +290,6 @@ extension PatchCanvasView {
     }
 
     // MARK: - Delete
-
-    /// Delete / Backspace: zaznaczone kable odpina jak „Disconnect", zaznaczone moduły kasuje.
-    /// Gdy zaznaczone są same kable, aktywny moduł zostaje — bez tego Delete na kablach
-    /// kasowałby przy okazji ostatnio kliknięty moduł.
-    func deleteSelection() {
-        let cablesToDrop = selectedCables
-        if !cablesToDrop.isEmpty {
-            selectedCables.removeAll()
-            commands.disconnectCables?(cablesToDrop)
-            guard !selectedModuleIDs.isEmpty else { return }
-        }
-        deleteSelectedModules()
-    }
 
     /// Usuwa zaznaczoną grupę albo pojedynczy moduł wskazany z menu/aktywnego stanu.
     func deleteSelectedModules(targetID: Int? = nil) {

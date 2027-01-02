@@ -32,12 +32,6 @@ struct DisplaySettingsTab: View {
     @AppStorage(OctaveShiftControl.storageKey) private var showOctaveShift = false
     @AppStorage(HelpTips.storageKey) private var showHelpTips = true
 
-    @AppStorage(DragGhostStyle.storageKey) private var dragGhostStyle = DragGhostStyle.picture.rawValue
-    @AppStorage(DragGhostLook.opacityKey) private var dragGhostOpacity = DragGhostLook.defaultOpacity
-    @AppStorage(DragGhostLook.darkenKey) private var dragGhostDarken = DragGhostLook.defaultDarken
-    @AppStorage(DragGhostLook.frameWidthKey) private var dragGhostFrameWidth = DragGhostLook.defaultFrameWidth
-    @AppStorage(DragGhostFrameColor.storageKey) private var dragGhostFrameColor = DragGhostFrameColor.defaultColor.rawValue
-
     private static let column = cardWidth(3)
 
     private var isLight: Bool {
@@ -62,7 +56,7 @@ struct DisplaySettingsTab: View {
                         }
                         VStack(spacing: cardSpacing) {
                             windowCard
-                            dragCard
+                            FramesCard(look: look, width: Self.column)
                         }
                     }
                 }
@@ -234,12 +228,14 @@ struct DisplaySettingsTab: View {
 
     private var windowCard: some View {
         SettingsCard(title: "Window", width: Self.column) {
-            choice($appearance, AppAppearance.allCases.map { ($0.rawValue, $0.title) })
-                .onChange(of: appearance) { SettingsWindow.applyAppearance(appearance) }
-                .help("System follows the light or dark mode set in macOS.")
-            Toggle(isLight ? "3D buttons and screens" : "3D screens", isOn: $panelShading)
-                .help(isLight ? "Raised buttons and sunken screens on the modules and panels."
-                    : "Sunken screens on the modules. On the panels also raised buttons.")
+            HStack(spacing: 14) {
+                choice($appearance, AppAppearance.allCases.map { ($0.rawValue, $0.title) })
+                    .onChange(of: appearance) { SettingsWindow.applyAppearance(appearance) }
+                    .help("System follows the light or dark mode set in macOS.")
+                Toggle("3D look", isOn: $panelShading)
+                    .help(isLight ? "Raised buttons and sunken screens on the modules and panels."
+                        : "Sunken screens on the modules. On the panels also raised buttons.")
+            }
             HStack(spacing: 14) {
                 Toggle("Octave buttons", isOn: $showOctaveShift)
                     .help("The patch's Octave Shift with − and + in the top bar, between Variations and Morph Groups. "
@@ -247,54 +243,6 @@ struct DisplaySettingsTab: View {
                 Toggle("Button tips", isOn: $showHelpTips)
                     .onChange(of: showHelpTips) { HelpTips.apply(shown: showHelpTips) }
                     .help("Shows what a button does when the mouse rests on it.")
-            }
-        }
-    }
-
-    // MARK: - Module While Dragging
-
-    private var dragCard: some View {
-        SettingsCard(title: "Module While Dragging", width: Self.column) {
-            choice($dragGhostStyle, DragGhostStyle.allCases.map { ($0.rawValue, $0.title) })
-                .help("How a module looks over the patch while you drag it from the library.")
-            if dragGhostStyle == DragGhostStyle.picture.rawValue {
-                dragGhostLook
-            }
-        }
-    }
-
-    /// Suwaki grafiki przeciąganego modułu i obok mała próbka — moduł widać nad patchem
-    /// tylko w trakcie przeciągania, więc bez niej ustawiałoby się na ślepo.
-    private var dragGhostLook: some View {
-        // Równo do dołu: kropki z kolorem ramki stoją w linii z suwakiem jej grubości.
-        HStack(alignment: .bottom, spacing: 10) {
-            Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 9) {
-                GridRow {
-                    label("Opacity")
-                    Slider(value: $dragGhostOpacity, in: DragGhostLook.opacityRange)
-                        .onSliderDoubleClick { dragGhostOpacity = DragGhostLook.defaultOpacity }
-                        .help("Lower: more of the patch shows through the module.")
-                }
-                GridRow {
-                    label("Darken")
-                    Slider(value: $dragGhostDarken, in: DragGhostLook.darkenRange)
-                        .onSliderDoubleClick { dragGhostDarken = DragGhostLook.defaultDarken }
-                        .help("Higher: a darker module.")
-                }
-                GridRow {
-                    label("Frame")
-                    // Bez `step`, bo wtedy macOS dorysowuje kreski; zaokrągla sam zapis.
-                    Slider(value: Binding(get: { dragGhostFrameWidth }, set: {
-                        dragGhostFrameWidth = ($0 / DragGhostLook.frameWidthStep).rounded() * DragGhostLook.frameWidthStep
-                    }), in: DragGhostLook.frameWidthRange)
-                        .onSliderDoubleClick { dragGhostFrameWidth = DragGhostLook.defaultFrameWidth }
-                        .help("How thick the frame is. All the way left: no frame.")
-                }
-            }
-            .controlSize(.small)
-            VStack(spacing: 6) {
-                DragGhostSwatch()
-                DragGhostFrameDots(selection: $dragGhostFrameColor)
             }
         }
     }

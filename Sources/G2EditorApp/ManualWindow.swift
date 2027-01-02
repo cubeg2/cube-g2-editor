@@ -441,13 +441,11 @@ private struct ManualWindowRoot: View {
     }
 
     private func hitButton(_ symbol: String, _ help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        RepeatPressButton(interval: PressRepeat.listInterval, action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .help(help)
     }
 }

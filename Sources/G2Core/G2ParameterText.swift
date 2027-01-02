@@ -29,7 +29,7 @@ public enum G2ParameterText {
     /// Kolejność: własne pole tekstowe parametru → nadruk przycisku → funkcja gałki →
     /// pole, w którym parametr jest tylko zależnością (strojenie dokładne bez własnej
     /// gałki) → sama liczba.
-    public static func value(paramIndex: Int, value: Int, module: G2Module) -> String {
+    public static func value(paramIndex: Int, value: Int, module: G2Module, names: G2ButtonNames? = nil) -> String {
         let ui = ModuleUIDatabase.shared.uiDef(forID: module.typeID)
         let knob = ui?.knobs.first { $0.codeRef == paramIndex }
         // Funkcja tekstu czyta parametry z modułu — `value` ma wygrać także wtedy, gdy
@@ -42,7 +42,7 @@ public enum G2ParameterText {
             let text = fieldText(field, module: module)
             if !text.isEmpty { return text }
         }
-        if let button = buttonOptions(moduleTypeID: module.typeID, paramIndex: paramIndex) {
+        if let button = buttonOptions(moduleTypeID: module.typeID, paramIndex: paramIndex, names: names) {
             return button.text(for: value)
         }
         if let knob {
@@ -121,7 +121,8 @@ public enum G2ParameterText {
 
     /// Czym przełącza się parametr, jeśli jest przyciskiem: nadruki z panelu
     /// (`Off`/`On`, `Saw`…) albo liczba stanów selektora ikon. `nil` = gałka lub pole.
-    public static func buttonOptions(moduleTypeID: Int, paramIndex: Int) -> ButtonOptions? {
+    /// `names`: własne nazwy z patcha — stoją wtedy zamiast nadruku, jak na panelu i ekranie Norda.
+    public static func buttonOptions(moduleTypeID: Int, paramIndex: Int, names: G2ButtonNames? = nil) -> ButtonOptions? {
         guard let ui = ModuleUIDatabase.shared.uiDef(forID: moduleTypeID) else { return nil }
         // 2-Out „Dest": sześć przycisków w trzech parach, a nad parami stoją osobne napisy
         // Out / Fx / Bus — sam nadruk przycisku („1/2") nie mówi, o którą parę chodzi.
@@ -146,6 +147,7 @@ public enum G2ParameterText {
             if button.orientation == "Vertical" {
                 labels.reverse()
             }
+            if let own = names?.names(of: paramIndex), own.count == count { labels = own }
             return ButtonOptions(count: count, labels: labels, infoFunc: button.infoFunc)
         }
         if let selector = ui.partSelectors.first(where: { $0.usesParameter && $0.codeRef == paramIndex }) {
@@ -161,7 +163,8 @@ public enum G2ParameterText {
             guard !button.text.isEmpty, !isPower else {
                 return ButtonOptions(count: 2, labels: ["Off", "On"], infoFunc: 0)
             }
-            return ButtonOptions(count: 2, labels: [button.text, button.text], infoFunc: 0, isSwitch: true)
+            let text = names?.names(of: paramIndex)?.first ?? button.text
+            return ButtonOptions(count: 2, labels: [text, text], infoFunc: 0, isSwitch: true)
         }
         return nil
     }

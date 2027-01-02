@@ -686,8 +686,6 @@ struct PatchCanvasView: View {
     /// Tryb podglądu — wyłącza NSViewRepresentable overlay (DropTarget) i nakładki interakcji.
     /// Używany przez ImageRenderer przy generowaniu drag image.
     var isPreviewMode: Bool = false
-    /// Czy ⌘C, ⌘V, ⌘A i Delete są tej kanwy — patrz `CanvasViewState.ownsShortcuts`.
-    var ownsShortcuts = true
     /// Callback wywoływany gdy użytkownik zmieni wartość parametru przeciągając knob.
     var onParameterChange: ((_ moduleID: Int, _ paramIndex: Int, _ newValue: Int) -> Void)?
     /// Zmiana chwilowa (przycisk Push) — wartość wraca sama, więc nie trafia na stos undo.
@@ -832,6 +830,9 @@ struct PatchCanvasView: View {
     // BVButtonIncDec (+/-): przytrzymanie → auto-powtarzanie kroku (patrz incDecPressGesture)
     @State var incDecHold: IncDecHoldState?
     @State var incDecRepeatTask: Task<Void, Never>?
+    // ▲▼ of faders, octaves and drum presets while held (`arrowPressGesture`)
+    @State var arrowHold: ArrowHold?
+    @State var arrowRepeatTask: Task<Void, Never>?
     // Przycisk Push (np. On w SwOnOffM): wciśnięty do puszczenia myszy (patrz pushPressGesture)
     @State var pushHold: (moduleID: Int, codeRef: Int)?
     /// Przeciąganie po krokach sekwencera ustawia je na jedną wartość (patrz `stepPaintBegin`).
@@ -851,12 +852,17 @@ struct PatchCanvasView: View {
         nonmutating set {
             selection.activeID = newValue
             // The open Sequence Editor follows the clicked sequencer.
-            if let newValue { commands.moduleClicked?(newValue) }
+            if let newValue {
+                commands.moduleClicked?(newValue)
+                focusOnDevice(newValue)
+            }
         }
     }
 
     /// Kontrolka, której dotyczą strzałki — patrz `PatchCanvasView+KeyNavigation.swift`.
     @State var focusedParam: ParameterFocus?
+    /// Strzałki są w użyciu, więc ich gałka ma ramkę. Mysz i gałka kręcona na Nordzie ją zdejmują.
+    @State var showsKeyFocus = false
     /// Gałki ruszone na Nordzie i kiedy — ramkę mają przez `deviceTouchHold` sekund.
     @State var deviceTouchedAt: [ParameterFocus: Date] = [:]
     /// Zdejmuje ramki z gałek, których Nord już nie rusza.
@@ -866,7 +872,6 @@ struct PatchCanvasView: View {
     @State var keyHintTask: Task<Void, Never>?
     /// Pole wpisywania wartości gałki (dwuklik albo „Enter Value…").
     @State var valueEntry: ValueEntryState?
-    @State var valueEntryText: String = ""
     // Edycja nazwy modułu (double-click na pasek nagłówka)
     @State var editingModuleID: Int?
     @State var editingText: String = ""
@@ -1052,14 +1057,15 @@ struct PatchCanvasView: View {
             // Rename tylko przez menu kontekstowe (brak double-tap — unikamy opóźnienia single-tap)
             .onTapGesture { location in
                 onCanvasPress?()
+                showsKeyFocus = false
                 let lp = CGPoint(x: location.x / zoom, y: location.y / zoom)
                 if placePendingPaste(at: lp) { return }
                 // Zamknij edytor nazwy klikając poza nim; kontynuuj obsługę kliknięcia
                 if editingModuleID != nil {
                     commitNameEdit()
                 }
-                // Kliknięcie obok pola wartości zamyka je bez zmian, jak Esc.
-                valueEntry = nil
+                // Kliknięcie obok pola wartości zamyka je bez zmian, jak Esc; nazwa przycisku zostaje wpisana.
+                closeValueEntry()
                 if let module = modules.reversed().first(where: { candidate in
                     let rect = PatchLayout.moduleRect(
                         candidate,
@@ -1173,6 +1179,7 @@ struct PatchCanvasView: View {
             // Umieszczenie go wewnątrz `.gesture(...)` przejmowało każdy mouseDown na Canvasie
             // i blokowało zwykłe przyciski, radio-buttony oraz inne elementy klikalne.
             .simultaneousGesture(incDecPressGesture)
+            .simultaneousGesture(arrowPressGesture)
             .simultaneousGesture(pushPressGesture)
 
             // Wskaźniki i diody na żywo — osobna, przezroczysta kanwa nad panelami.
@@ -1312,6 +1319,7 @@ struct PatchCanvasView: View {
         }
         .frame(width: canvasSize.width, height: canvasSize.height)
         .onChange(of: zoom) { _, _ in scheduleRasterZoomCommit() }
+        .onChange(of: arrowHold) { _, hold in repeatHeldArrow(hold) }
         // Gałka kręcona na Nordzie dostaje focus jak po kliknięciu.
         .onChange(of: selection.quickAddRequests) { beginQuickAdd() }
         .onDisappear { quickAdd?.close() }
@@ -1326,14 +1334,6 @@ struct PatchCanvasView: View {
             }
         }
         .contextMenu { contextMenuItems }
-        .background {
-            // Tylko na prawdziwej kanwie. Podgląd modułu w bibliotece to też `PatchCanvasView`,
-            // a ukryty przycisk ze skrótem działa w każdym widoku okna — ⌘C trafiało do
-            // podglądu bez zaznaczenia i nic nie kopiowało, więc ⌘V wklejało stary schowek.
-            if !isPreviewMode, ownsShortcuts {
-                canvasShortcutButtons
-            }
-        }
         // Drop obsługiwany przez DropTargetRepresentable (AppKit NSDraggingDestination).
         // Powód: SwiftUI .onDrop wywoływało updateDraggingItemsForDrop i zmniejszało
         // drag image wbrew naszym intencjom. Własny NSView daje pełną kontrolę.
@@ -1347,6 +1347,7 @@ struct PatchCanvasView: View {
         // CanvasZoomPanNSView w PatchCanvasInteractionBridge.swift.
         .overlay(zoomPanOverlayView)
         .overlay(findOverlayView)
+        .overlay(clickedModuleOverlayView)
         .overlay(selectionOverlayView)
         .overlay(overlayLabelsView)
         .overlay(parameterFocusOverlay)
@@ -1405,36 +1406,6 @@ struct PatchCanvasView: View {
         }
     }
 
-    /// Delete, ⌘C, ⌘V, ⌘A kanwy — niewidoczne przyciski ze skrótami.
-    @ViewBuilder
-    private var canvasShortcutButtons: some View {
-        // Delete / Backspace — usuwa całe zaznaczenie albo aktywny moduł.
-        Button("") { deleteSelection() }
-            .keyboardShortcut(.delete, modifiers: [])
-            .opacity(0).allowsHitTesting(false)
-
-        Button("") { deleteSelection() }
-            .keyboardShortcut(.deleteForward, modifiers: [])
-            .opacity(0).allowsHitTesting(false)
-
-        // ⌘C — kopiuj zaznaczone moduły (lub aktywny jeśli brak zaznaczenia)
-        Button("") { copySelectedModules() }
-            .keyboardShortcut("c", modifiers: .command)
-            .opacity(0).allowsHitTesting(false)
-
-        // ⌘V — wklej ze schowka
-        Button("") {
-            beginPendingPaste()
-        }
-        .keyboardShortcut("v", modifiers: .command)
-        .opacity(0).allowsHitTesting(false)
-
-        // ⌘A — zaznacz wszystkie moduły bieżącego obszaru (Voice/FX)
-        Button("") { selectedModuleIDs = Set(modules.map(\.id)) }
-            .keyboardShortcut("a", modifiers: .command)
-            .opacity(0).allowsHitTesting(false)
-    }
-
     /// Duch przeciąganego Building Blocku (miernik DSP jedzie w obrazku wiersza listy).
     @ViewBuilder
     private var blockGhostOverlayView: some View {
@@ -1479,7 +1450,7 @@ struct PatchCanvasView: View {
         if !isPreviewMode {
             CanvasRightClickRepresentable(zoom: zoom, onDoubleClick: { point in
                 // Dwuklik w otwartym polu zaznacza słowo — to sprawa pola.
-                guard valueEntry == nil, let hit = findKnob(at: point) else { return false }
+                guard valueEntry == nil, !isArrow(at: point), let hit = findKnob(at: point) else { return false }
                 beginValueEntry(moduleID: hit.moduleID, paramIndex: hit.paramIndex)
                 return true
             })
@@ -1519,9 +1490,17 @@ struct PatchCanvasView: View {
     @ViewBuilder
     private var selectionOverlayView: some View {
         if !isPreviewMode, !selectedModuleIDs.isEmpty {
-            MarchingAnts(rects: selectionFrameRects(), color: theme.selectionFrame.opacity(0.9),
-                         lineWidth: 0.8, dash: [3, 2], speed: 8, zoom: zoom)
-                .allowsHitTesting(false)
+            CanvasFrames(.selected, around: frameRects(of: selectedModuleIDs), cornerRadius: 0, zoom: zoom)
+        }
+    }
+
+    /// A selected module keeps its dashed frame only: two frames on one outline would blur together.
+    @ViewBuilder
+    private var clickedModuleOverlayView: some View {
+        if !isPreviewMode, let activeModuleID, !selectedModuleIDs.contains(activeModuleID),
+           case let rects = frameRects(of: [activeModuleID]), !rects.isEmpty
+        {
+            CanvasFrames(.clicked, around: rects, zoom: zoom)
         }
     }
 
@@ -1608,7 +1587,6 @@ extension PatchCanvasView: Equatable {
             && lhs.slot == rhs.slot
             && lhs.minSize == rhs.minSize
             && lhs.isPreviewMode == rhs.isPreviewMode
-            && lhs.ownsShortcuts == rhs.ownsShortcuts
             && lhs.hiddenColors == rhs.hiddenColors
             && lhs.cableShakeSeed == rhs.cableShakeSeed
             && lhs.signalFlowStart == rhs.signalFlowStart

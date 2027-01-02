@@ -50,7 +50,7 @@ struct SequencePresetsMenu: RestingPatchView {
         let cursor = memory.presetCursor[editor.target]
         let groups = ready.compactMap(\.group).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         HStack(spacing: 4) {
-            TopBarButton(content: .icon("chevron.left")) { step(-1, entries) }.help("Previous preset")
+            TopBarButton(content: .icon("chevron.left"), repeats: true) { step(-1, entries) }.help("Previous preset")
             Menu(cursor.flatMap { entries.indices.contains($0) ? entries[$0].name : nil } ?? "Presets") {
                 ForEach(ready.indices.filter { ready[$0].group == nil }, id: \.self) { item($0, entries) }
                 ForEach(groups, id: \.self) { group in
@@ -71,7 +71,7 @@ struct SequencePresetsMenu: RestingPatchView {
             .controlSize(.small)
             .frame(width: 104)
             .help("Ready-made patterns. Locked steps stay; one ⌘Z brings the old pattern back.")
-            TopBarButton(content: .icon("chevron.right")) { step(1, entries) }.help("Next preset")
+            TopBarButton(content: .icon("chevron.right"), repeats: true) { step(1, entries) }.help("Next preset")
             TopBarButton(content: .text("Save")) {
                 name = ""
                 saving = true

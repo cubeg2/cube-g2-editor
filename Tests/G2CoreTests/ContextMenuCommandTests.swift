@@ -88,11 +88,69 @@ final class ContextMenuCommandTests: XCTestCase {
                                                  toPage: 0, global: false)
         }
 
-        XCTAssertEqual(assigned, 8, "EnvADSR ma osiem parametrów i wszystkie mają wylądować")
-        let pages = Set((0 ..< 8).compactMap {
+        XCTAssertEqual(assigned, 6, "OutputType and NR sit under the Shape and Attack knobs")
+        let attackToKBAndShape = [1, 2, 3, 4, 6, 0].map {
             state.knobIndex(location: location, moduleID: 1, paramIndex: $0)
-        }.map { $0 / G2KnobPages.knobsPerPage })
-        XCTAssertEqual(pages, [0, 1], "cztery na resztę A1, cztery na A2")
+        }
+        XCTAssertEqual(attackToKBAndShape, [4, 5, 6, 7, 8, 9], "Attack first; four on the rest of A1, two on A2")
+    }
+
+    /// xav, 2027-01-02: Resonance ended up on a second page.
+    func testAWholeFilterFitsOnOnePage() {
+        let state = makeState()
+        let fltNord = 51
+        state.slots[0].voiceModules.append(makeModule(id: 4, typeID: fltNord, area: .voice))
+        undoStep(on: state) {
+            XCTAssertEqual(state.assignAllParameters(ofModule: 4, area: .voice, toPage: 9, global: false), 8)
+        }
+        let knobs = [0, 1, 7, 8, 4, 9, 5, 6].map {
+            state.knobIndex(location: PatchArea.voice.rawValue, moduleID: 4, paramIndex: $0)
+        }
+        XCTAssertEqual(knobs, Array(72 ..< 80), "Freq first, Res and the rest on the same page")
+    }
+
+    /// "(used)" in the Assign menus: the patch and the performance each have pages of their own.
+    func testPagesWithAnAssignmentAreMarkedAsUsed() {
+        let state = makeState()
+        func pages(_ used: [Bool]) -> [Int] {
+            used.indices.filter { used[$0] }
+        }
+        for knob in state.slots[0].knobAssignments.indices {
+            state.slots[0].clearKnob(index: knob)
+        }
+        XCTAssertEqual(pages(state.slots[0].knobPagesUsed), [])
+        XCTAssertEqual(pages(state.globalKnobPagesUsed), [])
+        undoStep(on: state) { _ = state.assignKnob(toPage: 4, location: 1, moduleID: 1, paramIndex: 0) }
+        XCTAssertEqual(pages(state.slots[0].knobPagesUsed), [4])
+        XCTAssertEqual(pages(state.globalKnobPagesUsed), [])
+        undoStep(on: state) { _ = state.assignGlobalKnob(toPage: 14, location: 1, moduleID: 1, paramIndex: 0) }
+        XCTAssertEqual(pages(state.globalKnobPagesUsed), [14])
+        undoStep(on: state) { state.clearGlobalKnob(location: 1, moduleID: 1, paramIndex: 0) }
+        XCTAssertEqual(pages(state.globalKnobPagesUsed), [])
+    }
+
+    /// xav, 2027-01-02: each Mute under the knob of its own channel.
+    func testMixerLevelsBringTheirMuteButtons() throws {
+        let mixer = try XCTUnwrap(ModuleDatabase.module(shortName: "Mix4-1C"))
+        let order = ModuleKnobOrder.parameters(ofModuleType: mixer.id, count: mixer.paramNames.count)
+        XCTAssertEqual(order.map { mixer.paramNames[$0] }, ["Lev1", "Lev2", "Lev3", "Lev4", "Pad", "ExpLin"])
+        let buttons = order.prefix(4).map {
+            ModuleParameterLinks.buttonParameter(moduleTypeID: mixer.id, knobParameter: $0)
+                .map { mixer.paramNames[$0] }
+        }
+        XCTAssertEqual(buttons, ["On1", "On2", "On3", "On4"])
+    }
+
+    /// No parameter gets lost: each one has a knob of its own or sits under one.
+    func testEveryParameterIsReachable() {
+        for module in ModuleDatabase.all where !module.paramNames.isEmpty {
+            let order = ModuleKnobOrder.parameters(ofModuleType: module.id, count: module.paramNames.count)
+            let under = order.compactMap {
+                ModuleParameterLinks.buttonParameter(moduleTypeID: module.id, knobParameter: $0)
+            }
+            XCTAssertEqual(Set(order).count, order.count, module.shortName)
+            XCTAssertEqual(Set(order).union(under), Set(module.paramNames.indices), module.shortName)
+        }
     }
 
     /// Globalne strony performance'u to osobna mapa — przypisanie na jednej nie
@@ -177,6 +235,26 @@ final class ContextMenuCommandTests: XCTestCase {
         XCTAssertEqual(pasted, 2, "jedno źródło obsadza całą zaznaczoną grupę tego typu")
         XCTAssertEqual(state.patch.voiceModules[0].parameters, source.parameters)
         XCTAssertEqual(state.patch.voiceModules[1].parameters, source.parameters)
+    }
+
+    /// ⌘C, another variation, ⌘E: each module gets its own values, the first variation stays.
+    func testPasteParamsBringsValuesToAnotherVariation() throws {
+        let state = makeState()
+        let first = [11, 22, 33, 44, 55, 0, 1, 0], second = [1, 2, 3, 4, 5, 1, 0, 1]
+        for index in first.indices {
+            state.slots[0].setParameter(moduleID: 1, paramIndex: index, value: first[index], in: .voice, variation: 0)
+            state.slots[0].setParameter(moduleID: 2, paramIndex: index, value: second[index], in: .voice, variation: 0)
+        }
+        let content = try XCTUnwrap(G2ClipboardContent.make(modules: state.patch.voiceModules, cables: [], ids: [1, 2]))
+        state.slots[0].setActiveVariation(3)
+        let untouched = state.patch.voiceModules[0].parameters
+        XCTAssertNotEqual(untouched, first)
+
+        undoStep(on: state) { _ = state.pasteParameters(content, into: [2], area: .voice) }
+
+        XCTAssertEqual(state.patch.voiceModules[1].parameters, second, "its own values, not those of module 1")
+        XCTAssertEqual(state.patch.voiceModules[0].parameters, untouched, "not selected")
+        XCTAssertEqual(state.patch.voiceModules[1].parameterVariations[0], second)
     }
 
     /// Moduł innego typu zostaje nietknięty.

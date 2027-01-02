@@ -121,7 +121,8 @@ public struct G2MorphOverview: Equatable, Sendable {
                 value = module.parameters.indices.contains(key.paramIndex) ? module.parameters[key.paramIndex] : 0
                 maxValue = max(1, ParameterRangeDatabase
                     .range(moduleTypeID: module.typeID, codeRef: key.paramIndex)?.upperBound ?? 127)
-                text = { G2ParameterText.value(paramIndex: key.paramIndex, value: $0, module: module) }
+                let names = patch.buttonNames(of: module, in: area)
+                text = { G2ParameterText.value(paramIndex: key.paramIndex, value: $0, module: module, names: names) }
             } else if PatchArea(rawValue: key.location) == nil,
                       let setting = G2PatchSetting.allCases.first(where: {
                           $0.module == key.moduleID && $0.param == key.paramIndex

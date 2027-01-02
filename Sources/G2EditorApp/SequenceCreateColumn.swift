@@ -835,9 +835,9 @@ struct CreateStepper<Content: View>: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            TopBarButton(content: .icon("chevron.left")) { step(-1) }
+            TopBarButton(content: .icon("chevron.left"), repeats: true) { step(-1) }
             content.menuStyle(.button).controlSize(.small).frame(maxWidth: .infinity)
-            TopBarButton(content: .icon("chevron.right")) { step(1) }
+            TopBarButton(content: .icon("chevron.right"), repeats: true) { step(1) }
         }
     }
 }

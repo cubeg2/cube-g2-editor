@@ -43,6 +43,12 @@ public enum G2KnobPages {
     public static func knobIndex(page: Int, slot: Int) -> Int {
         page * knobsPerPage + slot
     }
+
+    static func pagesUsed(_ isUsed: (_ knob: Int) -> Bool) -> [Bool] {
+        (0 ..< pageCount).map { page in
+            (0 ..< knobsPerPage).contains { isUsed(knobIndex(page: page, slot: $0)) }
+        }
+    }
 }
 
 // MARK: - Jedno przypisanie
@@ -140,6 +146,11 @@ public extension G2Patch {
         return previous
     }
 
+    /// Which pages already hold an assignment: "(used)" in the Assign menus, as in the original editor.
+    var knobPagesUsed: [Bool] {
+        G2KnobPages.pagesUsed { knobAssignment(at: $0) != nil }
+    }
+
     /// Pierwsza wolna gałka na stronie — `nil`, gdy strona pełna.
     func firstFreeKnob(onPage page: Int) -> Int? {
         (0 ..< G2KnobPages.knobsPerPage)
@@ -149,6 +160,10 @@ public extension G2Patch {
 }
 
 public extension G2PerformanceSettings {
+    var globalKnobPagesUsed: [Bool] {
+        G2KnobPages.pagesUsed { globalKnobAssignments.indices.contains($0) && globalKnobAssignments[$0] != nil }
+    }
+
     func globalKnobIndex(slot: Int, location: UInt8, moduleID: Int, paramIndex: Int) -> Int? {
         globalKnobAssignments.firstIndex {
             $0?.slot == slot && $0?.location == location && $0?.moduleID == moduleID

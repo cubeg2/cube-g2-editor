@@ -45,12 +45,12 @@ struct PatchFindBar: View {
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
                 .frame(width: 62, alignment: .trailing)
-            TopBarButton(content: .icon("chevron.left"), isEnabled: !matches.isEmpty) { step(forward: false) }
+            TopBarButton(content: .icon("chevron.left"), isEnabled: !matches.isEmpty, repeats: true) { step(forward: false) }
                 .help("Previous module (⇧Enter)")
-            TopBarButton(content: .icon("chevron.right"), isEnabled: !matches.isEmpty) { step(forward: true) }
+            TopBarButton(content: .icon("chevron.right"), isEnabled: !matches.isEmpty, repeats: true) { step(forward: true) }
                 .help("Next module (Enter)")
             TopBarButton(content: .text("Select All"), isEnabled: !matches.isEmpty) { selectAll(matches) }
-                .help("Select every module found")
+                .help("Select the modules found in this area")
             Button { viewState.closeFind() } label: { Image(systemName: "xmark") }
                 .buttonStyle(.borderless)
                 .help("Close (Esc)")
@@ -79,12 +79,12 @@ struct PatchFindBar: View {
         fieldFocused = true
     }
 
-    /// The found modules become the selection of their canvas; the bar has done its job.
+    /// The found modules become the selection, in one area: the one in use, or the other when nothing was found there.
     private func selectAll(_ matches: [PatchFind.Match]) {
-        for area in [PatchArea.voice, .fx] {
-            let selection = selections.selection(for: area)
-            selection.clear()
-            selection.moduleIDs = Set(matches.filter { $0.area == area }.map(\.moduleID))
+        let used = viewState.selectedArea
+        if let area = matches.contains(where: { $0.area == used }) ? used : matches.first?.area {
+            selections.clear()
+            selections.selection(for: area).moduleIDs = Set(matches.filter { $0.area == area }.map(\.moduleID))
         }
         viewState.closeFind()
     }

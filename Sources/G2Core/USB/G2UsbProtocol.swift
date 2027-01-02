@@ -183,6 +183,8 @@ public enum G2UsbProtocol {
     /// w oknie Parameter Pages, i dostajemy z powrotem, gdy naciśnie przycisk na froncie.
     public static let subResponseParameterPageFocus: UInt8 = 0x2D
     public static let subResponseGlobalParameterPageFocus: UInt8 = 0x1E
+    /// Param Focus Dump (0x2F) — the focused module and parameter (see `parameterFocusPayload`).
+    public static let subResponseParameterFocus: UInt8 = 0x2F
     /// Zegar główny zmieniony NA FRONCIE Norda — ten sam numer i ten sam układ bajtów
     /// co komenda wychodząca (`masterClockPayload`), tak jak przy ruchu gałki (0x40).
     public static let subResponseMasterClock: UInt8 = 0x3F
@@ -1189,6 +1191,20 @@ public enum G2UsbProtocol {
     public static func parameterPageFocusPayload(slot: UInt8, version: UInt8, page: Int) -> [UInt8] {
         [commandTag, commandReqSlot(slot), version, subResponseParameterPageFocus,
          UInt8(page & 0x7F)]
+    }
+
+    /// `S_SEL_PARAM` (0x2F) — **which module and parameter is in focus**. In the G2's Patch mode
+    /// (PATCH button) the eight knobs follow that module, without any knob assignments.
+    ///
+    /// Param Focus Dump (WriteStream) writes `0, area, module, parameter`; BVerhue sends the same four
+    /// bytes with `CMD_NO_RESP + CMD_SLOT`, so there is no answer to wait for. Clavia sends parameter 0
+    /// for a selected module and the parameter itself for a clicked control.
+    /// **Verified on a real G2 (firmware 1.62) 2027-01-02:** 7 of 7, `USBProbe --focustest-slot`.
+    public static func parameterFocusPayload(slot: UInt8, version: UInt8, area: PatchArea,
+                                             moduleID: Int, paramIndex: Int) -> [UInt8]
+    {
+        [commandTag, commandNoRespSlot(slot), version, subResponseParameterFocus,
+         0, area.rawValue, UInt8(moduleID & 0xFF), UInt8(paramIndex & 0x7F)]
     }
 
     /// `S_SEL_GLOBAL_PAGE` (0x1E) — to samo dla stron GLOBALNYCH performance'u.
